@@ -265,6 +265,14 @@ enum Msg {
     /// A background job of `doc` has a note for the model (it ended, or
     /// waits for input).
     JobNote(DocId),
+    /// A `/compact` finished; the conversation is shorter now.
+    Compacted {
+        doc: DocId,
+        messages: Vec<Message>,
+        before: u64,
+        after: u64,
+        by: String,
+    },
     /// The run ended; the messages are the full conversation after it.
     Done {
         doc: DocId,
@@ -280,6 +288,8 @@ struct Worker {
     msgs: Receiver<Msg>,
     /// Each conversation's background jobs, across its turns.
     doc_jobs: DocJobs,
+    /// Back in from work that runs outside a run (compaction).
+    out: Sender<Msg>,
 }
 
 type DocJobs = Arc<std::sync::Mutex<HashMap<DocId, Arc<shroom_js::Jobs>>>>;
@@ -312,6 +322,7 @@ impl Worker {
         let (outbox, msgs) = mpsc::channel::<Msg>();
         let doc_jobs = DocJobs::default();
         let shared = doc_jobs.clone();
+        let out = outbox.clone();
         thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -409,6 +420,7 @@ impl Worker {
             jobs,
             msgs,
             doc_jobs,
+            out,
         }
     }
 }
@@ -1291,6 +1303,7 @@ pub(crate) enum Command {
     Stop,
     Quit,
     Rewind,
+    Compact,
     Help,
     Settings,
     ApiKey,
@@ -2235,6 +2248,13 @@ impl Chat {
                 Msg::Update(update) => self.apply(update),
                 Msg::Agent(event) => self.agent_event(event),
                 Msg::JobNote(doc) => self.job_note(doc),
+                Msg::Compacted {
+                    doc,
+                    messages,
+                    before,
+                    after,
+                    by,
+                } => self.compacted(doc, messages, before, after, by),
                 Msg::Done {
                     doc,
                     result,
@@ -3171,6 +3191,7 @@ impl Chat {
         entries.extend([
             Self::palette_row(Command::CopyCode),
             Self::palette_row(Command::Rewind),
+            Self::palette_row(Command::Compact),
             Self::palette_row(Command::Help),
             Self::palette_row(Command::Settings),
             Self::palette_row(Command::ApiKey),
@@ -3185,6 +3206,103 @@ impl Chat {
             entries.push((Command::Session(session.id), label));
         }
         self.menu(entries, Pick::Commands);
+    }
+
+    /// `/compact`: fold the conversation into a summary now, on a thread of
+    /// its own, and swap it in when it comes back.
+    ///
+    /// Automatic compaction waits for 80% of the window; this is the same
+    /// machinery with no threshold, for a session that got heavy before the
+    /// window filled.
+    fn compact_now(&mut self) {
+        if self.clock.generating() {
+            self.notice = Some("wait for the answer to finish".into());
+            return;
+        }
+        let Some(doc) = self.client.app().selected().map(|doc| doc.id) else {
+            return;
+        };
+        let Some(messages) = self
+            .conversations
+            .get(&doc)
+            .cloned()
+            .or_else(|| self.load_conversation(doc))
+        else {
+            self.notice = Some("nothing to compact yet".into());
+            return;
+        };
+        // A short conversation summarised is a loss: no details, same size.
+        if shroom_backend::compact::estimate(&messages) < 2_000 {
+            self.notice = Some("nothing to compact yet · this session is small".into());
+            return;
+        }
+        let model = match self.entry().and_then(Entry::model) {
+            Some(model) => model,
+            None => fallback_model(&self.settings.model),
+        };
+        let summarizers = self.summarizers(model.clone());
+        let agent = Agent::new(model).context(
+            self.settings.model.clone(),
+            self.entry().map_or(0, |entry| entry.context),
+            summarizers,
+            self.compactor.clone(),
+        );
+        let out = self.worker.out.clone();
+        thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let mut messages = messages;
+            let outcome = runtime.block_on(async { agent.compact(&mut messages).await });
+            let _ = out.send(Msg::Compacted {
+                doc,
+                messages,
+                before: outcome.before,
+                after: outcome.after,
+                by: outcome.by,
+            });
+        });
+        self.notice = Some("compacting…".into());
+    }
+
+    /// A `/compact` came back: the conversation is shorter, and that is what
+    /// the next turn sends.
+    fn compacted(
+        &mut self,
+        doc: DocId,
+        messages: Vec<Message>,
+        before: u64,
+        after: u64,
+        by: String,
+    ) {
+        let limit = self.compactor.limit(
+            &self.settings.model,
+            self.entry().map_or(0, |entry| entry.context),
+        );
+        self.context.insert(
+            doc,
+            shroom_backend::compact::estimate(&messages) as f64 / limit as f64,
+        );
+        self.save_conversation(doc, &messages);
+        self.conversations.insert(doc, messages);
+        let note = Segment::Note {
+            title: format!(
+                "context compacted · {} → {} tokens",
+                tokens(before),
+                tokens(after)
+            ),
+            summary: format!("by {by}"),
+        };
+        let line = serialize(&[note]);
+        self.append_to(doc, &line);
+        self.notice = Some(format!(
+            "✓ compacted · {} → {} tokens",
+            tokens(before),
+            tokens(after)
+        ));
     }
 
     /// `/settings`: how the answer is made — how much it thinks, whether the
@@ -3303,6 +3421,7 @@ impl Chat {
             }
             Command::Quit => return Outcome::Quit,
             Command::Rewind => self.open_rewind(),
+            Command::Compact => self.compact_now(),
             Command::Help => self.open_help(),
             Command::Settings => self.open_settings(),
             Command::ApiKey => self.open_key(),
@@ -7045,6 +7164,49 @@ mod key_tests {
                 spec.name
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compact_is_a_command_that_knows_when_there_is_nothing_to_do() {
+        let (mut chat, dir) = chat();
+        assert!(chat.run_slash("/compact"), "it is a command, not text");
+        let notice = chat.notice.clone().unwrap_or_default();
+        assert!(notice.contains("nothing to compact"), "{notice:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_finished_compaction_replaces_the_conversation() {
+        let (mut chat, dir) = chat();
+        let doc = sessions(&chat)[0];
+        use shroom_ai::{Content, Message};
+        chat.conversations.insert(
+            doc,
+            vec![
+                Message::user("first"),
+                Message::assistant(vec![Content::Text { text: "ok".into() }]),
+            ],
+        );
+        chat.compacted(
+            doc,
+            vec![Message::user("a summary")],
+            9_000,
+            400,
+            "digest".into(),
+        );
+        assert_eq!(
+            chat.conversations.get(&doc).map(Vec::len),
+            Some(1),
+            "the next turn sends the summary"
+        );
+        let transcript = chat.client.view().transcript;
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.contains("context compacted")),
+            "{transcript:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

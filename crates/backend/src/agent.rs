@@ -485,6 +485,30 @@ impl Agent {
         );
     }
 
+    /// Fold the whole conversation into one summary now, whatever its size:
+    /// the `/compact` command. Nothing is sent to the model afterwards.
+    pub async fn compact(&self, messages: &mut Vec<Message>) -> compact::Outcome {
+        let fixed = self.fixed();
+        let before = compact::estimate(messages) + fixed;
+        let usual = (compact::TARGET * self.limit() as f64) as u64;
+        // Half of what it is now, or the usual target where that is smaller:
+        // a forced compaction has to land below where it started.
+        let target = usual.min(before / 2).max(fixed + 1);
+        // Level 1: a fresh summary of everything (level 0 would reuse a
+        // background summary that may only cover the first half).
+        self.compactor
+            .shrink(
+                messages,
+                target,
+                fixed,
+                1,
+                &self.summarizers,
+                &self.client,
+                Some(&self.prefix()),
+            )
+            .await
+    }
+
     /// One model turn, retried on transient failures with backoff (honoring
     /// the provider's retry-after) and on empty replies. A context overflow
     /// never reaches the caller while compaction can still help: the limit is
