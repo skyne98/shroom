@@ -3187,15 +3187,15 @@ impl Chat {
         self.menu(entries, Pick::Commands);
     }
 
-    /// `/settings`: what outlives a message — the model, how much it thinks,
-    /// whether reasoning shows, who writes compaction summaries, who pays.
+    /// `/settings`: how the answer is made — how much it thinks, whether the
+    /// reasoning shows, who writes compaction summaries, who pays.
     ///
-    /// A shorter list than the menu, and the only way to the compaction models:
-    /// they are a setting, not a command.
+    /// Not the model: switching it is a choice about the whole session, not a
+    /// knob, and it keeps its own key (ctrl+l) and its own row in the menu.
+    /// Compaction models are here, and only here: they are a setting.
     fn open_settings(&mut self) {
         self.slash = false;
-        let mut entries = vec![Self::palette_row(Command::Models)];
-        entries.extend(self.thinking_rows());
+        let mut entries = self.thinking_rows();
         entries.push(self.folding_row());
         entries.push((
             Command::CompactionModels,
@@ -7070,6 +7070,10 @@ mod key_tests {
         assert!(
             labels.iter().all(|label| !label.starts_with("/compaction")),
             "{labels:?}"
+        );
+        assert!(
+            labels.iter().all(|label| !label.starts_with("/model")),
+            "the model is not a setting: {labels:?}"
         );
         // Choosing it still gets to the compaction models.
         let at = chat
