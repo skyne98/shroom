@@ -265,9 +265,13 @@ enum Msg {
     /// A background job of `doc` has a note for the model (it ended, or
     /// waits for input).
     JobNote(DocId),
-    /// A `/compact` finished; the conversation is shorter now.
+    /// A compaction run on its own thread finished. `trigger` is "manual"
+    /// (`/compact`) or "idle" (written while nothing ran, kept until used).
     Compacted {
+        trigger: &'static str,
         doc: DocId,
+        /// Fingerprint of the messages that were summarized.
+        hash: u64,
         messages: Vec<Message>,
         before: u64,
         after: u64,
@@ -1038,6 +1042,43 @@ fn serialize(segments: &[Segment]) -> String {
     out
 }
 
+/// The row a compaction leaves. `trigger` says who asked for it: a run that
+/// crossed the threshold, `/compact`, or the summary written while idle.
+fn compaction_note(before: u64, after: u64, by: &str, trigger: &str) -> Segment {
+    let what = match trigger {
+        "manual" => "compacted on request",
+        "idle" => "compacted while idle",
+        _ => "context compacted",
+    };
+    Segment::Note {
+        title: format!("{what} · {} → {} tokens", tokens(before), tokens(after)),
+        summary: format!("by {by}"),
+    }
+}
+
+/// A summary written while a session was idle, waiting for a turn that still
+/// matches the conversation it was made from.
+struct Precompacted {
+    hash: u64,
+    messages: Vec<Message>,
+    before: u64,
+    after: u64,
+    by: String,
+}
+
+/// A cheap fingerprint of a conversation, to notice it moved: the summary
+/// written while idle is only good for the exact messages it summarized.
+fn conversation_hash(messages: &[Message]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for message in messages {
+        serde_json::to_string(message)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// The session's stored transcript as model context (used when the exact
 /// conversation is not in memory, e.g. after a restart). Answer text and
 /// reasoning come back; tool logs stay out (they are summaries, not results).
@@ -1347,6 +1388,10 @@ pub struct Chat {
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
+    /// Summaries written while a session was idle, keyed by the fingerprint of
+    /// the conversation they were made from. Used by the next turn, else
+    /// dropped.
+    precompacted: HashMap<DocId, Precompacted>,
     usage: Usage,
     cost: f64,
     catalog: Catalog,
@@ -1509,6 +1554,7 @@ impl Chat {
             live_doc: None,
             cancel: None,
             conversations: HashMap::new(),
+            precompacted: HashMap::new(),
             data_dir: dir.clone(),
             project,
             usage: Usage::default(),
@@ -2249,12 +2295,14 @@ impl Chat {
                 Msg::Agent(event) => self.agent_event(event),
                 Msg::JobNote(doc) => self.job_note(doc),
                 Msg::Compacted {
+                    trigger,
                     doc,
+                    hash,
                     messages,
                     before,
                     after,
                     by,
-                } => self.compacted(doc, messages, before, after, by),
+                } => self.compacted(trigger, doc, hash, messages, before, after, by),
                 Msg::Done {
                     doc,
                     result,
@@ -2357,14 +2405,7 @@ impl Chat {
                 summary: "summarizing".into(),
             }),
             AgentUpdate::Compacted { before, after, by } => {
-                let note = Segment::Note {
-                    title: format!(
-                        "context compacted · {} → {} tokens",
-                        tokens(before),
-                        tokens(after)
-                    ),
-                    summary: format!("by {by}"),
-                };
+                let note = compaction_note(before, after, &by, "auto");
                 match self
                     .live
                     .iter_mut()
@@ -2627,6 +2668,8 @@ impl Chat {
         // A stop leaves the notes for the next run, which reads them first.
         if !cancelled {
             self.wake_jobs();
+            // Heavy and now quiet: write the next compaction ahead of time.
+            self.precompute_idle(doc);
         }
     }
 
@@ -3236,6 +3279,14 @@ impl Chat {
             self.notice = Some("nothing to compact yet · this session is small".into());
             return;
         }
+        self.spawn_compaction("manual", doc, messages);
+        self.notice = Some("compacting…".into());
+    }
+
+    /// Summarize `messages` on a thread of its own and post the result back.
+    /// `hash` is the fingerprint of what was summarized, so an idle summary
+    /// is only used for the conversation it actually saw.
+    fn spawn_compaction(&self, trigger: &'static str, doc: DocId, mut messages: Vec<Message>) {
         let model = match self.entry().and_then(Entry::model) {
             Some(model) => model,
             None => fallback_model(&self.settings.model),
@@ -3255,29 +3306,88 @@ impl Chat {
             else {
                 return;
             };
-            let mut messages = messages;
+            let hash = conversation_hash(&messages);
             let outcome = runtime.block_on(async { agent.compact(&mut messages).await });
             let _ = out.send(Msg::Compacted {
+                trigger,
                 doc,
+                hash,
                 messages,
                 before: outcome.before,
                 after: outcome.after,
                 by: outcome.by,
             });
         });
-        self.notice = Some("compacting…".into());
+    }
+
+    /// Nothing is running and the conversation is heavy: write the summary a
+    /// compaction would need, so the next turn starts from it instead of
+    /// paying for it then. Dropped if the conversation moves before that.
+    fn precompute_idle(&mut self, doc: DocId) {
+        if self.clock.generating() || self.precompacted.contains_key(&doc) {
+            return;
+        }
+        let Some(messages) = self.conversations.get(&doc).cloned() else {
+            return;
+        };
+        let limit = self.compactor.limit(
+            &self.settings.model,
+            self.entry().map_or(0, |entry| entry.context),
+        );
+        // Worth it only where the next long turn would have to compact anyway.
+        let heavy = (limit as f64 * shroom_backend::compact::SWAP) as u64;
+        if shroom_backend::compact::estimate(&messages) < heavy {
+            return;
+        }
+        self.spawn_compaction("idle", doc, messages);
+    }
+
+    /// The summary written while `doc` was idle, if it still matches. Leaves
+    /// its row in the transcript and drops a stale one.
+    fn take_precompacted(&mut self, doc: DocId, messages: &mut Vec<Message>) {
+        let Some(idle) = self.precompacted.remove(&doc) else {
+            return;
+        };
+        if idle.hash != conversation_hash(messages) {
+            return;
+        }
+        *messages = idle.messages;
+        let note = compaction_note(idle.before, idle.after, &idle.by, "idle");
+        let line = serialize(&[note]);
+        self.append_to(doc, &line);
+        self.notice = Some(format!(
+            "✓ compacted while idle · {} → {} tokens",
+            tokens(idle.before),
+            tokens(idle.after)
+        ));
     }
 
     /// A `/compact` came back: the conversation is shorter, and that is what
     /// the next turn sends.
     fn compacted(
         &mut self,
+        trigger: &'static str,
         doc: DocId,
+        hash: u64,
         messages: Vec<Message>,
         before: u64,
         after: u64,
         by: String,
     ) {
+        // An idle summary is only a promise: keep it for the next turn.
+        if trigger == "idle" {
+            self.precompacted.insert(
+                doc,
+                Precompacted {
+                    hash,
+                    messages,
+                    before,
+                    after,
+                    by,
+                },
+            );
+            return;
+        }
         let limit = self.compactor.limit(
             &self.settings.model,
             self.entry().map_or(0, |entry| entry.context),
@@ -3288,14 +3398,7 @@ impl Chat {
         );
         self.save_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
-        let note = Segment::Note {
-            title: format!(
-                "context compacted · {} → {} tokens",
-                tokens(before),
-                tokens(after)
-            ),
-            summary: format!("by {by}"),
-        };
+        let note = compaction_note(before, after, &by, trigger);
         let line = serialize(&[note]);
         self.append_to(doc, &line);
         self.notice = Some(format!(
@@ -3919,6 +4022,7 @@ impl Chat {
         }
         self.conversations.remove(&id);
         self.context.remove(&id);
+        self.precompacted.remove(&id);
         self.agents.remove(&id);
         let _ = std::fs::remove_file(self.conversation_path(id));
         // ponytail: subagents still running keep going and may save once
@@ -4250,6 +4354,8 @@ impl Chat {
                 .load_conversation(doc)
                 .unwrap_or_else(|| history(&self.client.view().transcript)),
         };
+        // A summary written while this session was idle, if nothing moved.
+        self.take_precompacted(doc, &mut messages);
         let prompt = if resume {
             "continue".to_string()
         } else {
@@ -6998,7 +7104,7 @@ mod motion_tests {
 /// through `Chat::key` like both clients.
 #[cfg(test)]
 mod key_tests {
-    use super::{Chat, Key, Mode, Mods, Outcome, Pick};
+    use super::{Chat, Key, Mode, Mods, Outcome, Pick, Precompacted, conversation_hash};
     use shroom_core::Action;
 
     const CTRL: Mods = Mods {
@@ -7189,7 +7295,9 @@ mod key_tests {
             ],
         );
         chat.compacted(
+            "manual",
             doc,
+            0,
             vec![Message::user("a summary")],
             9_000,
             400,
@@ -7204,7 +7312,42 @@ mod key_tests {
         assert!(
             transcript
                 .iter()
-                .any(|line| line.contains("context compacted")),
+                .any(|line| line.contains("compacted on request")),
+            "{transcript:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_idle_summary_is_used_only_by_the_conversation_it_saw() {
+        let (mut chat, dir) = chat();
+        let doc = sessions(&chat)[0];
+        use shroom_ai::Message;
+        let original = vec![Message::user("first"), Message::user("second")];
+        let idle = || Precompacted {
+            hash: conversation_hash(&original),
+            messages: vec![Message::user("a summary")],
+            before: 9_000,
+            after: 400,
+            by: "digest".into(),
+        };
+        chat.precompacted.insert(doc, idle());
+        // The conversation moved: the summary is dropped, not used.
+        let mut moved = original.clone();
+        moved.push(Message::user("third"));
+        chat.take_precompacted(doc, &mut moved);
+        assert_eq!(moved.len(), 3, "a stale summary is not swapped in");
+        assert!(!chat.precompacted.contains_key(&doc));
+
+        chat.precompacted.insert(doc, idle());
+        let mut same = original.clone();
+        chat.take_precompacted(doc, &mut same);
+        assert_eq!(same.len(), 1, "the idle summary is what the turn sends");
+        let transcript = chat.client.view().transcript;
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.contains("compacted while idle")),
             "{transcript:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
