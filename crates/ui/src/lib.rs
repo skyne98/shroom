@@ -4,6 +4,7 @@
 //! rows out, so a behaviour change happens once here instead of twice.
 
 pub mod chat;
+mod command;
 pub mod editor;
 pub mod highlight;
 pub mod layout;

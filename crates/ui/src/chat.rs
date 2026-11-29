@@ -24,6 +24,7 @@ use shroom_client::Client;
 use shroom_core::Action;
 use shroom_core::DocId;
 
+use crate::command;
 use crate::editor::Editor;
 use crate::layout::{self, ACCENT, DIM, Laid, Paint, Row, TEXT, run};
 use crate::motion::{self, Ease, Key as Anim, MENU_CLOSED_SCALE, Motions, Spring};
@@ -1274,7 +1275,7 @@ enum Pick {
 
 /// What a command palette entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
+pub(crate) enum Command {
     Sessions,
     NewSession,
     RenameSession,
@@ -1341,6 +1342,9 @@ pub struct Chat {
     model_keys: Vec<String>,
     /// Commands behind the palette's items (item id = index).
     commands: Vec<Command>,
+    /// The picker was opened by a `/` in the box, so running a command spends
+    /// the slash instead of leaving it as draft text.
+    slash: bool,
     /// A session waiting for `y` to be deleted.
     confirm: Option<DocId>,
     /// The model list was asked for before the catalog arrived.
@@ -1499,6 +1503,7 @@ impl Chat {
             pick: Pick::Sessions,
             model_keys: Vec::new(),
             commands: Vec::new(),
+            slash: false,
             confirm: None,
             models_wanted: false,
             bars_hovered: [false; 3],
@@ -3103,6 +3108,9 @@ impl Chat {
             }
             Pick::Commands => {
                 self.mode = Mode::Chat;
+                if std::mem::take(&mut self.slash) {
+                    self.editor = Editor::default();
+                }
                 return match self.commands.get(id as usize).copied() {
                     Some(command) => self.run_command(command),
                     None => Outcome::Redraw,
@@ -3129,8 +3137,37 @@ impl Chat {
         Outcome::Redraw
     }
 
+    /// What `/name` in the box means. False leaves the text alone for the
+    /// model, which is how `/usr/bin/env` stays a path.
+    fn run_slash(&mut self, text: &str) -> bool {
+        let Some((spec, _args)) = command::parse(text) else {
+            return false;
+        };
+        self.run_command(spec.run);
+        true
+    }
+
+    /// The `/` menu: every command by name, the same picker the palette uses.
+    fn open_slash(&mut self) {
+        self.commands = command::ALL.iter().map(|spec| spec.run).collect();
+        let items = command::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| Item {
+                id: index as u64,
+                label: spec.label(),
+            })
+            .collect();
+        self.picker.set_items(items);
+        self.picker.clear();
+        self.pick = Pick::Commands;
+        self.slash = true;
+        self.mode = Mode::Picker;
+    }
+
     /// The command palette: every action, sessions too; type to fuzzy-find.
     fn open_palette(&mut self) {
+        self.slash = false;
         use Command::*;
         let mut entries: Vec<(Command, String)> = vec![
             (Sessions, "Switch session…\tctrl+s".into()),
@@ -3247,12 +3284,13 @@ impl Chat {
 
     /// Every key and what the marks on screen mean, searchable (f1).
     fn open_help(&mut self) {
-        let lines: [(&str, &str); 24] = [
+        let lines: [(&str, &str); 25] = [
             ("Send the message", "enter"),
             ("New line in the message", "shift+enter"),
             ("Stop the answer", "esc"),
             ("Rewind to an earlier prompt", "esc esc"),
             ("All commands", "ctrl+p"),
+            ("Slash commands in the box", "/"),
             ("Switch session", "ctrl+s"),
             ("New session", "ctrl+n"),
             ("Rename this session", "f2"),
@@ -3913,6 +3951,12 @@ impl Chat {
             }
             // Terminals without the kitty protocol send ctrl+backspace as ^H.
             Key::Char('h') if ctrl => editor.backspace(true),
+            // A leading slash opens the command menu; the slash stays in the
+            // box so an unknown name (a path) can still be typed out and sent.
+            Key::Char('/') if editor.is_empty() => {
+                editor.insert("/");
+                self.open_slash();
+            }
             Key::Char(character) if !ctrl => editor.insert(character.encode_utf8(&mut [0; 4])),
             Key::Enter if shift || alt => editor.insert("\n"),
             Key::Enter => self.send(),
@@ -3978,6 +4022,12 @@ impl Chat {
 
     fn send(&mut self) {
         let prompt = self.editor.text().trim().to_string();
+        // `/name` runs a command; an unknown name is ordinary text, so a path
+        // or a pasted line still reaches the model unchanged.
+        if self.run_slash(&prompt) {
+            self.editor = Editor::default();
+            return;
+        }
         let viewed = self.client.app().selected().map(|doc| doc.id);
         // Enter on an empty box after a failure or a stop: carry on.
         // Also after a restart: the last answer in the chat is a failure note.
@@ -6894,6 +6944,50 @@ mod key_tests {
         chat.key(Key::Char('p'), CTRL);
         typed(&mut chat, "quit");
         assert!(matches!(chat.key(Key::Enter, NONE), Outcome::Quit));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_slash_opens_the_commands_by_name() {
+        let (mut chat, dir) = chat();
+        chat.key(Key::Char('/'), NONE);
+        assert_eq!((chat.mode, chat.pick), (Mode::Picker, Pick::Commands));
+        let labels: Vec<String> = chat
+            .picker
+            .matches()
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.starts_with("/help ")),
+            "{labels:?}"
+        );
+        typed(&mut chat, "sessions");
+        chat.key(Key::Enter, NONE);
+        assert_eq!(chat.pick, Pick::Sessions, "enter ran the command");
+        assert!(
+            chat.editor.is_empty(),
+            "the slash was spent, not left as draft"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_typed_command_runs_and_an_unknown_one_stays_text() {
+        let (mut chat, dir) = chat();
+        // Esc out of the menu keeps the slash, so the name can be typed out.
+        chat.key(Key::Char('/'), NONE);
+        chat.key(Key::Esc, NONE);
+        typed(&mut chat, "help");
+        assert_eq!(chat.editor.text(), "/help");
+        chat.key(Key::Enter, NONE);
+        assert_eq!(chat.pick, Pick::Help, "the command ran instead of sending");
+        assert!(chat.editor.is_empty());
+
+        // A path is not a command: it stays in the box for the model.
+        assert!(!chat.run_slash("/usr/bin/env python"));
+        assert!(!chat.run_slash("/nope"));
+        assert!(chat.run_slash("/quit"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
