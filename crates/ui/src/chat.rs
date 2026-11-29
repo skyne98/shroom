@@ -1322,6 +1322,10 @@ struct InputSpot {
 pub const COLUMN: usize = 110;
 
 /// Prompt rows shown at most; more scroll inside the box.
+/// How often the usage card asks again while it is on screen: the windows
+/// move slowly, and a stray request costs nothing.
+const USAGE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
 const INPUT_ROWS: usize = 6;
 /// What the empty prompt suggests.
 pub const PLACEHOLDER: &str = "Do anything…";
@@ -1410,7 +1414,12 @@ pub struct Chat {
     /// The last account usage read, when it was read, and whether the card
     /// is on screen.
     account: Option<shroom_ai::usage::Usage>,
+    /// When a reading last came back, and when one was last asked for
+    /// (a failed ask waits the interval out too).
+    account_read: Option<std::time::Instant>,
     account_at: Option<std::time::Instant>,
+    /// A fetch is in flight: never two at once.
+    account_asking: bool,
     account_shown: bool,
     /// Summaries written while a session was idle, keyed by the fingerprint of
     /// the conversation they were made from. Used by the next turn, else
@@ -1580,7 +1589,9 @@ impl Chat {
             conversations: HashMap::new(),
             precompacted: HashMap::new(),
             account: None,
+            account_read: None,
             account_at: None,
+            account_asking: false,
             account_shown: false,
             data_dir: dir.clone(),
             project,
@@ -2314,6 +2325,11 @@ impl Chat {
                 self.notice = None;
                 self.open_models();
             }
+        }
+        // The card is on screen: keep it true, one ask per interval.
+        if self.usage_due() {
+            self.usage_fetch();
+            changed = true;
         }
         while let Ok(msg) = self.worker.msgs.try_recv() {
             changed = true;
@@ -3293,18 +3309,33 @@ impl Chat {
         self.menu(entries, Pick::Commands);
     }
 
-    /// `/usage`: ask the provider what is left of the plan or the credit, on
-    /// a thread of its own (no provider answers this inside a request).
+    /// `/usage`: show the card, hide it, or bring a stale one up to date.
     fn usage_now(&mut self) {
-        // Twice in a minute: the card is fresh, so the second one hides it.
-        let fresh = self
-            .account_at
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60));
-        if self.account_shown && fresh {
+        if self.account_shown && !self.usage_due() && !self.account_asking {
             self.account_shown = false;
             self.notice = Some("usage hidden · /usage shows it again".into());
             return;
         }
+        self.usage_fetch();
+    }
+
+    /// Is the card on screen? Then its reading is refreshed every
+    /// [`USAGE_REFRESH`], one ask at a time, however long the window sits
+    /// open. Also true before the first reading, so the card fills in.
+    fn usage_due(&self) -> bool {
+        if !self.account_shown || self.account_asking {
+            return false;
+        }
+        self.account_at
+            .is_none_or(|at| at.elapsed() >= USAGE_REFRESH)
+    }
+
+    /// Ask the provider what is left of the plan or the credit, on a thread of
+    /// its own (no provider answers this inside a request).
+    fn usage_fetch(&mut self) {
+        // The attempt counts even when it cannot start, or the tick would
+        // retry it on every frame.
+        self.account_at = Some(std::time::Instant::now());
         let Some(entry) = self.entry() else {
             self.notice = Some("no model chosen · ctrl+l picks one".into());
             return;
@@ -3317,6 +3348,7 @@ impl Chat {
         }
         let key = entry.key_env().and_then(|name| std::env::var(name).ok());
         let out = self.worker.out.clone();
+        self.account_asking = true;
         thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3327,22 +3359,35 @@ impl Chat {
             let usage = runtime.block_on(shroom_ai::usage::fetch(&provider, key.as_deref()));
             let _ = out.send(Msg::Usage(usage));
         });
-        self.notice = Some(format!("asking {name}…"));
+        // A refresh keeps whatever is on screen; only the first ask says so.
+        if self.account.is_none() {
+            self.notice = Some(format!("asking {name}…"));
+        }
     }
 
     /// The account answered: rate limits with their reset times, or the credit.
     /// Shown as the corner card, not in the transcript.
     fn show_usage(&mut self, result: Result<shroom_ai::usage::Usage, String>) {
+        self.account_asking = false;
         match result {
             Ok(usage) => {
-                self.notice = Some(usage.headline());
+                // A refresh is silent: the card is already there, and the
+                // status line belongs to whatever the user just did.
+                if !self.account_shown {
+                    self.notice = Some(usage.headline());
+                }
                 self.account = Some(usage);
-                self.account_at = Some(std::time::Instant::now());
+                self.account_read = Some(std::time::Instant::now());
+                self.account_at = self.account_read;
                 self.account_shown = true;
             }
+            // A refresh that fails keeps the card it had (the age row says how
+            // old it is); only a first ask with nothing to show gives up.
             Err(why) => {
                 self.notice = Some(why);
-                self.account_shown = false;
+                if self.account.is_none() {
+                    self.account_shown = false;
+                }
             }
         }
     }
@@ -3360,8 +3405,8 @@ impl Chat {
             format!("{} · {plan}", usage.provider)
         };
         let mut rows = usage.lines();
-        // A card left on screen goes stale: say how stale.
-        if let Some(at) = self.account_at {
+        // Between refreshes the card says how old its reading is.
+        if let Some(at) = self.account_read {
             let secs = at.elapsed().as_secs();
             if secs >= 60 {
                 rows.push(format!("checked {}", shroom_ai::usage::words(secs * 1_000)));
@@ -7226,7 +7271,9 @@ mod motion_tests {
 /// through `Chat::key` like both clients.
 #[cfg(test)]
 mod key_tests {
-    use super::{Chat, Key, Mode, Mods, Outcome, Pick, Precompacted, conversation_hash};
+    use super::{
+        Chat, Key, Mode, Mods, Outcome, Pick, Precompacted, USAGE_REFRESH, conversation_hash,
+    };
     use shroom_core::Action;
 
     const CTRL: Mods = Mods {
@@ -7425,6 +7472,41 @@ mod key_tests {
         // Fresh, so the same command hides the card instead of asking again.
         assert!(chat.run_slash("/usage"));
         assert!(chat.frame(60, 24).widget.is_none(), "hidden");
+        assert!(!chat.usage_due(), "a hidden card asks nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_card_asks_again_once_a_minute_has_passed() {
+        let (mut chat, dir) = chat();
+        let usage = shroom_ai::usage::Usage {
+            provider: "anthropic".into(),
+            plan: None,
+            windows: vec![shroom_ai::usage::Window {
+                name: "5 hour".into(),
+                used: 10.0,
+                resets: None,
+            }],
+            credit: None,
+            note: None,
+        };
+        chat.show_usage(Ok(usage));
+        assert!(chat.frame(60, 24).widget.is_some());
+        assert!(!chat.usage_due(), "just read, nothing to ask");
+
+        // A minute on: due, and the card says its reading is that old.
+        chat.account_at = Some(std::time::Instant::now() - USAGE_REFRESH);
+        chat.account_read = chat.account_at;
+        assert!(chat.usage_due());
+        let card = chat.frame(60, 24).widget.unwrap();
+        assert!(card.rows.last().unwrap().starts_with("checked"), "{card:?}");
+
+        // Poll asks once, then waits again (no model here: the ask records
+        // the attempt and says why it could not start).
+        assert!(chat.poll());
+        assert!(!chat.poll(), "one ask per interval, not one per frame");
+        // A failed refresh keeps the card it had.
+        assert!(chat.frame(60, 24).widget.is_some(), "still up");
         let _ = std::fs::remove_dir_all(dir);
     }
 
