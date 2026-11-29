@@ -338,7 +338,12 @@ mod tests {
         let keys: Vec<String> = catalog.entries.iter().map(Entry::key).collect();
         assert_eq!(
             keys,
-            ["compat/m1", "compat/m2", "compat/m3", "deepseek/deepseek-flash"],
+            [
+                "compat/m1",
+                "compat/m2",
+                "compat/m3",
+                "deepseek/deepseek-flash"
+            ],
             "no tools / no endpoint skipped"
         );
         let flash = catalog.find("deepseek-flash").unwrap();

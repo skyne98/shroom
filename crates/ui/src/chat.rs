@@ -265,6 +265,8 @@ enum Msg {
     /// A background job of `doc` has a note for the model (it ended, or
     /// waits for input).
     JobNote(DocId),
+    /// An account's usage came back (from `/usage`, or after a rate limit).
+    Usage(Result<shroom_ai::usage::Usage, String>),
     /// A compaction run on its own thread finished. `trigger` is "manual"
     /// (`/compact`) or "idle" (written while nothing ran, kept until used).
     Compacted {
@@ -1211,7 +1213,11 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
             format!("{provider} account is out of credit · top up, or ctrl+l other model")
         }
         Kind::RateLimit => {
-            format!("{provider} still rate limiting after retries · wait a minute, enter retries")
+            if provider == "anthropic" && shroom_ai::claude::active() {
+                format!("your Claude plan is used up · enter retries · /usage shows when it resets")
+            } else {
+                format!("{provider} still rate limiting · wait a minute, enter retries")
+            }
         }
         Kind::Overloaded => {
             format!("{provider} is overloaded right now · enter retries · ctrl+l other model")
@@ -1344,6 +1350,7 @@ pub(crate) enum Command {
     Stop,
     Quit,
     Rewind,
+    Usage,
     Compact,
     Help,
     Settings,
@@ -2294,6 +2301,7 @@ impl Chat {
                 Msg::Update(update) => self.apply(update),
                 Msg::Agent(event) => self.agent_event(event),
                 Msg::JobNote(doc) => self.job_note(doc),
+                Msg::Usage(usage) => self.show_usage(usage),
                 Msg::Compacted {
                     trigger,
                     doc,
@@ -2623,6 +2631,8 @@ impl Chat {
         self.clock.finish();
         let cancelled = matches!(&result, Err(err) if err.kind == Kind::Cancelled);
         let mut body = serialize(&segments);
+        // Out of allowance: find out when it resets, instead of a bare 429.
+        let mut rate_limited = false;
         match &result {
             Ok(run) => {
                 self.cost += run.cost.total;
@@ -2635,6 +2645,7 @@ impl Chat {
             }
             Err(err) => {
                 let key = self.entry().and_then(Entry::key_env).map(String::from);
+                rate_limited = err.kind == Kind::RateLimit;
                 let line = friendly_error(err, &self.settings.model, key.as_deref());
                 // In the chat, where it stays; the status line keeps its
                 // hints (enter continues) instead of repeating it.
@@ -2644,6 +2655,9 @@ impl Chat {
                     self.key_wanted = true;
                 }
             }
+        }
+        if rate_limited && shroom_ai::claude::active() {
+            self.usage_now();
         }
         if !changed.is_empty() {
             body.push_str(&changes_line(&changed));
@@ -3241,6 +3255,7 @@ impl Chat {
         entries.extend([
             Self::palette_row(Command::CopyCode),
             Self::palette_row(Command::Rewind),
+            Self::palette_row(Command::Usage),
             Self::palette_row(Command::Compact),
             Self::palette_row(Command::Help),
             Self::palette_row(Command::Settings),
@@ -3256,6 +3271,69 @@ impl Chat {
             entries.push((Command::Session(session.id), label));
         }
         self.menu(entries, Pick::Commands);
+    }
+
+    /// `/usage`: ask the provider what is left of the plan or the credit, on
+    /// a thread of its own (no provider answers this inside a request).
+    fn usage_now(&mut self) {
+        let Some(entry) = self.entry() else {
+            self.notice = Some("no model chosen · ctrl+l picks one".into());
+            return;
+        };
+        let provider = entry.provider.clone();
+        let name = entry.provider_name.clone();
+        if !entry.available() {
+            self.notice = Some(format!("{name} has no key set · ctrl+k adds one"));
+            return;
+        }
+        let key = entry.key_env().and_then(|name| std::env::var(name).ok());
+        let out = self.worker.out.clone();
+        thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let usage = runtime.block_on(shroom_ai::usage::fetch(&provider, key.as_deref()));
+            let _ = out.send(Msg::Usage(usage));
+        });
+        self.notice = Some(format!("asking {name}…"));
+    }
+
+    /// The account answered: rate limits with their reset times, or the credit.
+    fn show_usage(&mut self, result: Result<shroom_ai::usage::Usage, String>) {
+        let lines = match result {
+            Ok(usage) => {
+                let plan = usage.plan.clone().unwrap_or_default();
+                let label = if plan.is_empty() {
+                    usage.provider.clone()
+                } else {
+                    format!("{} · {plan}", usage.provider)
+                };
+                self.notice = Some(usage.headline());
+                usage
+                    .lines()
+                    .into_iter()
+                    .map(|line| format!("{label} · {line}"))
+                    .collect()
+            }
+            Err(why) => {
+                self.notice = Some(why.clone());
+                vec![why]
+            }
+        };
+        let Some(doc) = self.client.app().selected().map(|doc| doc.id) else {
+            return;
+        };
+        for line in lines {
+            let note = Segment::Note {
+                title: line,
+                summary: String::new(),
+            };
+            let text = serialize(&[note]);
+            self.append_to(doc, &text);
+        }
     }
 
     /// `/compact`: fold the conversation into a summary now, on a thread of
@@ -3531,6 +3609,7 @@ impl Chat {
             }
             Command::Quit => return Outcome::Quit,
             Command::Rewind => self.open_rewind(),
+            Command::Usage => self.usage_now(),
             Command::Compact => self.compact_now(),
             Command::Help => self.open_help(),
             Command::Settings => self.open_settings(),
@@ -7277,6 +7356,36 @@ mod key_tests {
                 spec.name
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn usage_is_a_command_and_its_answer_is_a_row_per_line() {
+        let (mut chat, dir) = chat();
+        assert!(chat.run_slash("/usage"));
+        // No model with an endpoint chosen: the notice says what is missing.
+        let notice = chat.notice.clone().unwrap_or_default();
+        assert!(!notice.is_empty(), "it always answers");
+        let usage = shroom_ai::usage::Usage {
+            provider: "anthropic".into(),
+            plan: Some("max".into()),
+            windows: vec![shroom_ai::usage::Window {
+                name: "5 hour".into(),
+                used: 46.0,
+                resets: None,
+            }],
+            credit: None,
+            note: None,
+        };
+        chat.show_usage(Ok(usage));
+        let transcript = chat.client.view().transcript;
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.contains("anthropic · max · 5 hour · 46% used")),
+            "{transcript:?}"
+        );
+        assert_eq!(chat.notice.as_deref(), Some("5 hour · 46% used"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

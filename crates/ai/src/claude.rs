@@ -196,7 +196,7 @@ fn save(path: &Path, tokens: &Tokens) -> Result<(), String> {
 }
 
 /// The bearer token for the next call, refreshed first when it expired.
-async fn token() -> Result<String, String> {
+pub(crate) async fn token() -> Result<String, String> {
     if let Some(token) = env_token() {
         return Ok(token);
     }

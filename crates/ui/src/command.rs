@@ -134,6 +134,14 @@ pub static ALL: &[Spec] = &[
         run: Command::Rewind,
     },
     Spec {
+        name: "usage",
+        aliases: &["limits", "credits"],
+        args: None,
+        about: "What's left: rate limits, reset times, credit",
+        key: "",
+        run: Command::Usage,
+    },
+    Spec {
         name: "compact",
         aliases: &["summarize"],
         args: None,

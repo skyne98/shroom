@@ -44,6 +44,7 @@ pub mod catalog;
 pub mod claude;
 mod faux;
 pub mod image;
+pub mod usage;
 
 pub use image::Image;
 
