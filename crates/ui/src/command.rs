@@ -32,14 +32,20 @@ impl Spec {
     /// The menu row: `/model <name>  Switch model…` and the key after a tab
     /// (the picker splits the label on it).
     pub fn label(&self) -> String {
+        self.label_about(self.about)
+    }
+
+    /// The same row with a blurb the chat works out per frame ("Fold
+    /// reasoning", "Show reasoning"): the name and key never change.
+    pub fn label_about(&self, about: &str) -> String {
         let args = match self.args {
             Some(args) => format!(" {args}"),
             None => String::new(),
         };
         if self.key.is_empty() {
-            format!("/{}{args}  {}", self.name, self.about)
+            format!("/{}{args}  {about}", self.name)
         } else {
-            format!("/{}{args}  {}\t{}", self.name, self.about, self.key)
+            format!("/{}{args}  {about}\t{}", self.name, self.key)
         }
     }
 
@@ -49,24 +55,24 @@ impl Spec {
     }
 }
 
-/// Every typed command, in menu order.
+/// The command a row of the one menu (`/` or ctrl+p) runs, if it has a name
+/// that can be typed. The rows without one — the thinking levels, the sessions
+/// themselves — exist only in the menu.
+pub fn spec(run: Command) -> Option<&'static Spec> {
+    ALL.iter().find(|spec| spec.run == run)
+}
+
+/// Every typed command, in the menu's order (stop only joins it while
+/// something is running, and the rows with nothing to type sit between).
 ///
-/// Only the ones that take no argument: `/thinking <level>` and the session
-/// jumps are built per frame in the palette, where the current level is known.
+/// Plain names only, no arguments yet: `/thinking <level>` and the session
+/// jumps are built per frame, where the current level and sessions are known.
 pub static ALL: &[Spec] = &[
-    Spec {
-        name: "help",
-        aliases: &["keys"],
-        args: None,
-        about: "Keys and symbols",
-        key: "f1",
-        run: Command::Help,
-    },
     Spec {
         name: "sessions",
         aliases: &["s"],
         args: None,
-        about: "Switch session",
+        about: "Switch session…",
         key: "ctrl+s",
         run: Command::Sessions,
     },
@@ -82,17 +88,17 @@ pub static ALL: &[Spec] = &[
         name: "model",
         aliases: &["models"],
         args: None,
-        about: "Switch model",
+        about: "Switch model…",
         key: "ctrl+l",
         run: Command::Models,
     },
     Spec {
-        name: "rewind",
+        name: "thinking",
         aliases: &[],
         args: None,
-        about: "Back to an earlier prompt",
-        key: "esc esc",
-        run: Command::Rewind,
+        about: "Next thinking level",
+        key: "shift+tab",
+        run: Command::NextEffort,
     },
     Spec {
         name: "reasoning",
@@ -103,12 +109,52 @@ pub static ALL: &[Spec] = &[
         run: Command::ToggleThinking,
     },
     Spec {
+        name: "compaction",
+        aliases: &["compact"],
+        args: None,
+        about: "Choose compaction models…",
+        key: "ctrl+k in models",
+        run: Command::CompactionModels,
+    },
+    Spec {
         name: "copy",
         aliases: &[],
         args: None,
         about: "Copy the last code block",
         key: "ctrl+y",
         run: Command::CopyCode,
+    },
+    Spec {
+        name: "rewind",
+        aliases: &[],
+        args: None,
+        about: "Rewind to an earlier prompt…",
+        key: "esc esc",
+        run: Command::Rewind,
+    },
+    Spec {
+        name: "help",
+        aliases: &["keys"],
+        args: None,
+        about: "Keys and symbols",
+        key: "f1",
+        run: Command::Help,
+    },
+    Spec {
+        name: "key",
+        aliases: &[],
+        args: None,
+        about: "Enter an API key…",
+        key: "ctrl+k",
+        run: Command::ApiKey,
+    },
+    Spec {
+        name: "login",
+        aliases: &["claude"],
+        args: None,
+        about: "Log in to Claude (Pro/Max)…",
+        key: "",
+        run: Command::ClaudeLogin,
     },
     Spec {
         name: "sidebar",
@@ -122,7 +168,7 @@ pub static ALL: &[Spec] = &[
         name: "rename",
         aliases: &[],
         args: None,
-        about: "Rename this session",
+        about: "Rename this session…",
         key: "f2",
         run: Command::RenameSession,
     },
@@ -130,17 +176,9 @@ pub static ALL: &[Spec] = &[
         name: "delete",
         aliases: &[],
         args: None,
-        about: "Delete this session",
+        about: "Delete this session…",
         key: "ctrl+w",
         run: Command::DeleteSession,
-    },
-    Spec {
-        name: "key",
-        aliases: &[],
-        args: None,
-        about: "Enter an API key",
-        key: "ctrl+k",
-        run: Command::ApiKey,
     },
     Spec {
         name: "stop",

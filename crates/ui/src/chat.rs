@@ -3147,37 +3147,23 @@ impl Chat {
         true
     }
 
-    /// The `/` menu: every command by name, the same picker the palette uses.
-    fn open_slash(&mut self) {
-        self.commands = command::ALL.iter().map(|spec| spec.run).collect();
-        let items = command::ALL
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| Item {
-                id: index as u64,
-                label: spec.label(),
-            })
-            .collect();
-        self.picker.set_items(items);
-        self.picker.clear();
-        self.pick = Pick::Commands;
-        self.slash = true;
-        self.mode = Mode::Picker;
-    }
-
-    /// The command palette: every action, sessions too; type to fuzzy-find.
+    /// The one menu: ctrl+p anywhere, `/` at the start of an empty box.
+    ///
+    /// Rows that can be typed show their slash name first, so the row you click
+    /// and the words you type are the same command. What has no name to type
+    /// — the thinking levels, the sessions themselves — is only in here.
     fn open_palette(&mut self) {
         self.slash = false;
-        use Command::*;
-        let mut entries: Vec<(Command, String)> = vec![
-            (Sessions, "Switch session…\tctrl+s".into()),
-            (NewSession, "New session\tctrl+n".into()),
-            (Models, "Switch model…\tctrl+l".into()),
-            (NextEffort, "Thinking: next level\tshift+tab".into()),
-        ];
+        let mut entries: Vec<(Command, String)> = Vec::new();
         if self.clock.generating() {
-            entries.insert(0, (Stop, "Stop the answer\tesc".into()));
+            entries.push(Self::palette_row(Command::Stop));
         }
+        entries.extend([
+            Self::palette_row(Command::Sessions),
+            Self::palette_row(Command::NewSession),
+            Self::palette_row(Command::Models),
+            Self::palette_row(Command::NextEffort),
+        ]);
         let current = self.effort();
         let levels = self
             .entry()
@@ -3190,7 +3176,7 @@ impl Chat {
                 ""
             };
             entries.push((
-                Effort(level),
+                Command::Effort(level),
                 format!("Thinking: {}\t{mark}", level.label()),
             ));
         }
@@ -3199,28 +3185,23 @@ impl Chat {
         } else {
             "Show"
         };
+        let folding = format!("{reasoning} reasoning and tool calls");
         entries.extend([
-            (
-                ToggleThinking,
-                format!("{reasoning} reasoning and tool calls\tctrl+o"),
-            ),
-            (
-                CompactionModels,
-                "Choose compaction models…\tctrl+k in models".into(),
-            ),
-            (CopyCode, "Copy last code block\tctrl+y".into()),
-            (Rewind, "Rewind to an earlier prompt…\tesc esc".into()),
-            (Help, "Keys and symbols\tf1".into()),
-            (ApiKey, "Enter an API key…\tctrl+k".into()),
-            (ClaudeLogin, "Log in to Claude (Pro/Max)…".into()),
-            (Sidebar, "Show or hide the sidebar\tctrl+b".into()),
-            (RenameSession, "Rename this session…\tf2".into()),
-            (DeleteSession, "Delete this session…\tctrl+w".into()),
-            (Quit, "Quit\tctrl+q".into()),
+            Self::palette_row_about(Command::ToggleThinking, &folding),
+            Self::palette_row(Command::CompactionModels),
+            Self::palette_row(Command::CopyCode),
+            Self::palette_row(Command::Rewind),
+            Self::palette_row(Command::Help),
+            Self::palette_row(Command::ApiKey),
+            Self::palette_row(Command::ClaudeLogin),
+            Self::palette_row(Command::Sidebar),
+            Self::palette_row(Command::RenameSession),
+            Self::palette_row(Command::DeleteSession),
+            Self::palette_row(Command::Quit),
         ]);
         let sessions = self.sessions();
         for (session, label) in sessions.iter().zip(self.session_labels(&sessions)) {
-            entries.push((Session(session.id), label));
+            entries.push((Command::Session(session.id), label));
         }
         self.commands = entries.iter().map(|(command, _)| *command).collect();
         let items = entries
@@ -3235,6 +3216,18 @@ impl Chat {
         self.picker.clear();
         self.pick = Pick::Commands;
         self.mode = Mode::Picker;
+    }
+
+    /// A menu row for a command with a name: `/stop  Stop the answer\tesc`.
+    fn palette_row(command: Command) -> (Command, String) {
+        let spec = command::spec(command).expect("a menu row with no slash name");
+        (command, spec.label())
+    }
+
+    /// The same, with a blurb worked out per frame.
+    fn palette_row_about(command: Command, about: &str) -> (Command, String) {
+        let spec = command::spec(command).expect("a menu row with no slash name");
+        (command, spec.label_about(about))
     }
 
     fn run_command(&mut self, command: Command) -> Outcome {
@@ -3284,13 +3277,12 @@ impl Chat {
 
     /// Every key and what the marks on screen mean, searchable (f1).
     fn open_help(&mut self) {
-        let lines: [(&str, &str); 25] = [
+        let lines: [(&str, &str); 24] = [
             ("Send the message", "enter"),
             ("New line in the message", "shift+enter"),
             ("Stop the answer", "esc"),
             ("Rewind to an earlier prompt", "esc esc"),
-            ("All commands", "ctrl+p"),
-            ("Slash commands in the box", "/"),
+            ("All commands, or / to type one", "ctrl+p"),
             ("Switch session", "ctrl+s"),
             ("New session", "ctrl+n"),
             ("Rename this session", "f2"),
@@ -3951,11 +3943,12 @@ impl Chat {
             }
             // Terminals without the kitty protocol send ctrl+backspace as ^H.
             Key::Char('h') if ctrl => editor.backspace(true),
-            // A leading slash opens the command menu; the slash stays in the
-            // box so an unknown name (a path) can still be typed out and sent.
+            // A leading slash opens the same menu ctrl+p does; the slash stays
+            // in the box so an unknown name (a path) can still be typed and sent.
             Key::Char('/') if editor.is_empty() => {
                 editor.insert("/");
-                self.open_slash();
+                self.open_palette();
+                self.slash = true;
             }
             Key::Char(character) if !ctrl => editor.insert(character.encode_utf8(&mut [0; 4])),
             Key::Enter if shift || alt => editor.insert("\n"),
@@ -6933,7 +6926,7 @@ mod key_tests {
         assert_eq!((chat.mode, chat.pick), (Mode::Picker, Pick::Commands));
         typed(&mut chat, "nse");
         let first = chat.picker.matches()[0].label.clone();
-        assert!(first.starts_with("New session"), "{first}");
+        assert!(first.starts_with("/new "), "{first}");
         // Something in the current session, so "new" really makes one.
         chat.dispatch(Action::Append(crate::user_turn("hello")));
         let before = sessions(&chat).len();
@@ -6969,6 +6962,42 @@ mod key_tests {
             chat.editor.is_empty(),
             "the slash was spent, not left as draft"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_palette_and_the_slash_menu_are_one_list() {
+        let (mut chat, dir) = chat();
+        chat.key(Key::Char('p'), CTRL);
+        let palette: Vec<String> = chat
+            .picker
+            .matches()
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        chat.key(Key::Esc, NONE);
+        chat.key(Key::Char('/'), NONE);
+        let slash: Vec<String> = chat
+            .picker
+            .matches()
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        assert_eq!(palette, slash, "one menu, whichever way it is opened");
+        // Everything that can be typed is in it, under its own name.
+        for spec in crate::command::ALL {
+            // Stop is only in the menu while something runs; nothing to stop
+            // is not an action.
+            if spec.name == "stop" {
+                continue;
+            }
+            let name = format!("/{}  ", spec.name);
+            assert!(
+                palette.iter().any(|label| label.starts_with(&name)),
+                "{} is not in the menu: {palette:?}",
+                spec.name
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
