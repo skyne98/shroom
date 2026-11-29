@@ -13,6 +13,7 @@
 use crate::chat::Command;
 
 /// One slash command.
+#[derive(Debug)]
 pub struct Spec {
     /// Without the slash.
     pub name: &'static str,
@@ -49,9 +50,9 @@ impl Spec {
         }
     }
 
-    /// Whether `name` (already lowercased) is this command.
+    /// Whether `name` (already lowercased) is one of this command's aliases.
     fn answers_to(&self, name: &str) -> bool {
-        self.name == name || self.aliases.contains(&name)
+        self.aliases.contains(&name)
     }
 }
 
@@ -109,12 +110,12 @@ pub static ALL: &[Spec] = &[
         run: Command::ToggleThinking,
     },
     Spec {
-        name: "compaction",
-        aliases: &["compact"],
+        name: "settings",
+        aliases: &["options", "config"],
         args: None,
-        about: "Choose compaction models…",
-        key: "ctrl+k in models",
-        run: Command::CompactionModels,
+        about: "Change a setting…",
+        key: "",
+        run: Command::Settings,
     },
     Spec {
         name: "copy",
@@ -214,8 +215,17 @@ pub fn parse(text: &str) -> Option<(&'static Spec, &str)> {
         return None;
     }
     let name = name.to_ascii_lowercase();
-    let spec = ALL.iter().find(|spec| spec.answers_to(&name))?;
-    Some((spec, rest[end..].trim()))
+    Some((find(ALL, &name)?, rest[end..].trim()))
+}
+
+/// The command called `name`, or failing that the one listing it as an alias.
+///
+/// A name always beats another command's alias: adding `/config` later must
+/// not silently take `/config` away from whatever promised it first. (Two
+/// commands sharing a name is caught by a test, not by luck of the order.)
+fn find<'a>(table: &'a [Spec], name: &str) -> Option<&'a Spec> {
+    let named = table.iter().find(|spec| spec.name == name);
+    named.or_else(|| table.iter().find(|spec| spec.answers_to(name)))
 }
 
 #[cfg(test)]
@@ -241,6 +251,54 @@ mod tests {
     fn aliases_and_case_fold() {
         assert_eq!(parsed("/S"), Some(("sessions", "")));
         assert_eq!(parsed("/MODELS"), Some(("model", "")));
+    }
+
+    #[test]
+    fn a_name_beats_another_commands_alias() {
+        let table = [
+            Spec {
+                name: "config",
+                aliases: &[],
+                args: None,
+                about: "The config command",
+                key: "",
+                run: Command::Help,
+            },
+            Spec {
+                name: "settings",
+                aliases: &["config"],
+                args: None,
+                about: "Listed as config too",
+                key: "",
+                run: Command::Settings,
+            },
+        ];
+        assert_eq!(find(&table, "config").unwrap().name, "config");
+        assert_eq!(find(&table, "settings").unwrap().name, "settings");
+        assert!(find(&table, "nope").is_none());
+    }
+
+    #[test]
+    fn settings_answers_to_its_aliases() {
+        assert_eq!(parsed("/settings"), Some(("settings", "")));
+        assert_eq!(parsed("/options"), Some(("settings", "")));
+        assert_eq!(parsed("/config"), Some(("settings", "")));
+        assert_eq!(
+            parsed("/compaction"),
+            None,
+            "compaction is a settings row now"
+        );
+    }
+
+    #[test]
+    fn no_two_commands_share_a_way_to_be_typed() {
+        let mut seen: Vec<&str> = Vec::new();
+        for spec in ALL {
+            for name in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
+                assert!(!seen.contains(&name), "{name} is claimed twice");
+                seen.push(name);
+            }
+        }
     }
 
     #[test]

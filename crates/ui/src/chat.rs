@@ -1271,6 +1271,8 @@ enum Pick {
     Key,
     /// What to restore of the prompt picked in [`Pick::Rewind`].
     RewindHow,
+    /// The things that outlive a message: model, thinking, keys (`/settings`).
+    Settings,
 }
 
 /// What a command palette entry does.
@@ -1290,6 +1292,7 @@ pub(crate) enum Command {
     Quit,
     Rewind,
     Help,
+    Settings,
     ApiKey,
     ClaudeLogin,
     Sidebar,
@@ -3106,7 +3109,7 @@ impl Chat {
                 }
                 return Outcome::Redraw;
             }
-            Pick::Commands => {
+            Pick::Commands | Pick::Settings => {
                 self.mode = Mode::Chat;
                 if std::mem::take(&mut self.slash) {
                     self.editor = Editor::default();
@@ -3162,36 +3165,14 @@ impl Chat {
             Self::palette_row(Command::Sessions),
             Self::palette_row(Command::NewSession),
             Self::palette_row(Command::Models),
-            Self::palette_row(Command::NextEffort),
         ]);
-        let current = self.effort();
-        let levels = self
-            .entry()
-            .map(|entry| entry.efforts.clone())
-            .unwrap_or_default();
-        for level in levels {
-            let mark = if Some(level) == current {
-                "current"
-            } else {
-                ""
-            };
-            entries.push((
-                Command::Effort(level),
-                format!("Thinking: {}\t{mark}", level.label()),
-            ));
-        }
-        let reasoning = if self.settings.details {
-            "Fold"
-        } else {
-            "Show"
-        };
-        let folding = format!("{reasoning} reasoning and tool calls");
+        entries.extend(self.thinking_rows());
+        entries.push(self.folding_row());
         entries.extend([
-            Self::palette_row_about(Command::ToggleThinking, &folding),
-            Self::palette_row(Command::CompactionModels),
             Self::palette_row(Command::CopyCode),
             Self::palette_row(Command::Rewind),
             Self::palette_row(Command::Help),
+            Self::palette_row(Command::Settings),
             Self::palette_row(Command::ApiKey),
             Self::palette_row(Command::ClaudeLogin),
             Self::palette_row(Command::Sidebar),
@@ -3203,6 +3184,65 @@ impl Chat {
         for (session, label) in sessions.iter().zip(self.session_labels(&sessions)) {
             entries.push((Command::Session(session.id), label));
         }
+        self.menu(entries, Pick::Commands);
+    }
+
+    /// `/settings`: what outlives a message — the model, how much it thinks,
+    /// whether reasoning shows, who writes compaction summaries, who pays.
+    ///
+    /// A shorter list than the menu, and the only way to the compaction models:
+    /// they are a setting, not a command.
+    fn open_settings(&mut self) {
+        self.slash = false;
+        let mut entries = vec![Self::palette_row(Command::Models)];
+        entries.extend(self.thinking_rows());
+        entries.push(self.folding_row());
+        entries.push((
+            Command::CompactionModels,
+            "Choose compaction models…\tctrl+k in models".into(),
+        ));
+        entries.extend([
+            Self::palette_row(Command::ApiKey),
+            Self::palette_row(Command::ClaudeLogin),
+        ]);
+        self.menu(entries, Pick::Settings);
+    }
+
+    /// The thinking rows: the next level up, then every level, current marked.
+    fn thinking_rows(&self) -> Vec<(Command, String)> {
+        let current = self.effort();
+        let levels = self
+            .entry()
+            .map(|entry| entry.efforts.clone())
+            .unwrap_or_default();
+        let mut rows = vec![Self::palette_row(Command::NextEffort)];
+        for level in levels {
+            let mark = if Some(level) == current {
+                "current"
+            } else {
+                ""
+            };
+            rows.push((
+                Command::Effort(level),
+                format!("Thinking: {}\t{mark}", level.label()),
+            ));
+        }
+        rows
+    }
+
+    /// "Fold reasoning and tool calls" or "Show …", as it reads right now.
+    fn folding_row(&self) -> (Command, String) {
+        let reasoning = if self.settings.details {
+            "Fold"
+        } else {
+            "Show"
+        };
+        let about = format!("{reasoning} reasoning and tool calls");
+        Self::palette_row_about(Command::ToggleThinking, &about)
+    }
+
+    /// Puts rows in the picker and opens it on the one after them.
+    fn menu(&mut self, entries: Vec<(Command, String)>, pick: Pick) {
         self.commands = entries.iter().map(|(command, _)| *command).collect();
         let items = entries
             .into_iter()
@@ -3214,7 +3254,7 @@ impl Chat {
             .collect();
         self.picker.set_items(items);
         self.picker.clear();
-        self.pick = Pick::Commands;
+        self.pick = pick;
         self.mode = Mode::Picker;
     }
 
@@ -3264,6 +3304,7 @@ impl Chat {
             Command::Quit => return Outcome::Quit,
             Command::Rewind => self.open_rewind(),
             Command::Help => self.open_help(),
+            Command::Settings => self.open_settings(),
             Command::ApiKey => self.open_key(),
             Command::ClaudeLogin => return self.open_claude_login(),
             Command::Sidebar => self.toggle_sidebar(),
@@ -3906,7 +3947,8 @@ impl Chat {
             | Pick::Rewind
             | Pick::RewindHow
             | Pick::Help
-            | Pick::Key => None,
+            | Pick::Key
+            | Pick::Settings => None,
         }
     }
 
@@ -4864,6 +4906,7 @@ impl Chat {
                 Pick::Sessions => "sessions",
                 Pick::Models => "models",
                 Pick::Commands => "commands",
+                Pick::Settings => "settings",
                 Pick::Rename => "rename",
                 Pick::Rewind => "rewind to before",
                 Pick::RewindHow => "rewind",
@@ -6984,6 +7027,10 @@ mod key_tests {
             .map(|i| i.label.clone())
             .collect();
         assert_eq!(palette, slash, "one menu, whichever way it is opened");
+        assert!(
+            !palette.iter().any(|label| label.starts_with("/compaction")),
+            "compaction is a setting, not a command: {palette:?}"
+        );
         // Everything that can be typed is in it, under its own name.
         for spec in crate::command::ALL {
             // Stop is only in the menu while something runs; nothing to stop
@@ -6998,6 +7045,45 @@ mod key_tests {
                 spec.name
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_is_a_menu_of_its_own() {
+        let (mut chat, dir) = chat();
+        chat.editor.insert("/settings");
+        chat.key(Key::Enter, NONE);
+        assert_eq!((chat.mode, chat.pick), (Mode::Picker, Pick::Settings));
+        assert!(chat.editor.is_empty(), "the command cleared the box");
+        let labels: Vec<String> = chat
+            .picker
+            .matches()
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("compaction models")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().all(|label| !label.starts_with("/compaction")),
+            "{labels:?}"
+        );
+        // Choosing it still gets to the compaction models.
+        let at = chat
+            .picker
+            .matches()
+            .iter()
+            .position(|item| item.label.contains("compaction models"))
+            .unwrap();
+        chat.picker.select(at);
+        chat.key(Key::Enter, NONE);
+        // No catalog in a test dir, so the models list waits; the row ran.
+        assert_eq!(chat.mode, Mode::Chat);
+        let notice = chat.notice.clone().unwrap_or_default();
+        assert!(notice.contains("model"), "the row ran: {notice:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
