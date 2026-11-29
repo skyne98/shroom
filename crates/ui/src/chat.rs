@@ -2404,6 +2404,13 @@ impl Chat {
                 title: COMPACTING.into(),
                 summary: "summarizing".into(),
             }),
+            AgentUpdate::Shed { calls, freed } => self.live.push(Segment::Note {
+                title: format!(
+                    "dropped {calls} old tool results · {} tokens freed",
+                    tokens(freed)
+                ),
+                summary: "run them again if you need them".into(),
+            }),
             AgentUpdate::Compacted { before, after, by } => {
                 let note = compaction_note(before, after, &by, "auto");
                 match self

@@ -106,6 +106,12 @@ pub enum Update {
     Job(String),
     /// Images the programs read: the model sees them next, the user now.
     Shown(Vec<shroom_ai::Image>),
+    /// Old tool results were dropped to save context: `calls` of them, about
+    /// `freed` tokens.
+    Shed {
+        calls: usize,
+        freed: u64,
+    },
     /// The history was compacted from about `before` to `after` tokens.
     Compacted {
         before: u64,
@@ -441,7 +447,16 @@ impl Agent {
     /// summary past PREPARE, swap it in past SWAP.
     async fn fit(&self, messages: &mut Vec<Message>, updates: &UnboundedSender<Update>) {
         let limit = self.limit() as f64;
-        let used = (compact::estimate(messages) + self.fixed()) as f64;
+        let mut used = (compact::estimate(messages) + self.fixed()) as f64;
+        // Old tool results go before anything is summarized: no model call,
+        // and often enough on its own that the summary never happens.
+        if used >= compact::PREPARE * limit {
+            let (calls, freed) = compact::shed(messages);
+            if calls > 0 {
+                used = (compact::estimate(messages) + self.fixed()) as f64;
+                send(updates, Update::Shed { calls, freed });
+            }
+        }
         if used >= compact::SWAP * limit {
             self.shrink(messages, updates, 0).await;
         } else if used >= compact::PREPARE * limit {

@@ -1,8 +1,11 @@
 //! Context compaction: a long conversation stays under the model's window
 //! and the user never sees a context error.
 //!
-//! - At [`PREPARE`] of the limit a summary of everything so far starts in the
-//!   background, on a dedicated summarizer model (the main model if none).
+//! - At [`PREPARE`] of the limit the oldest tool results are first replaced
+//!   with a line saying so ([shed]): no model call, and often enough on its
+//!   own that no summary is ever needed.
+//! - Then a summary of everything so far starts in the background, on a
+//!   dedicated summarizer model (the main model if none).
 //! - At [`SWAP`] the history becomes one user message (the summary plus the
 //!   earlier user messages verbatim) followed by every message since.
 //! - An overflow error teaches the real limit (saved per model), so the same
@@ -293,6 +296,54 @@ pub fn estimate(messages: &[Message]) -> u64 {
         })
         .sum();
     chars as u64 / CHARS_PER_TOKEN + 4 * messages.len() as u64
+}
+
+/// Tool results smaller than this are not worth a cache break.
+const SHED_MIN_CHARS: usize = 500;
+
+/// The largest power of two at most `n`.
+fn doubling(n: usize) -> usize {
+    if n < 1 {
+        0
+    } else if n.is_power_of_two() {
+        n
+    } else {
+        n.next_power_of_two() / 2
+    }
+}
+
+/// Drop the oldest tool results: in a long session they are most of the
+/// bytes and the least worth keeping, and unlike a summary it costs no model
+/// call. Only results before a boundary that moves in doublings of the
+/// conversation's length are touched, so the prompt cache is rewritten once
+/// per doubling rather than once per turn (the dropped text is replaced in
+/// place, so a result is dropped at most once).
+///
+/// Returns how many results were dropped, and the tokens that freed.
+pub fn shed(messages: &mut [Message]) -> (usize, u64) {
+    let cut = doubling(messages.len() / 2);
+    let mut dropped = 0;
+    let mut freed = 0;
+    for message in &mut messages[..cut] {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for content in &mut message.content {
+            let Content::Text { text } = content else {
+                continue;
+            };
+            if text.len() < SHED_MIN_CHARS {
+                continue;
+            }
+            freed += estimate_text(text);
+            *text = format!(
+                "[tool result dropped to save context · {:.1}k chars; run it again if you need it]",
+                text.len() as f64 / 1000.0
+            );
+            dropped += 1;
+        }
+    }
+    (dropped, freed)
 }
 
 /// Rough tokens of a plain string.
@@ -618,6 +669,56 @@ mod tests {
 
     fn assistant(text: &str) -> Message {
         Message::assistant(vec![Content::Text { text: text.into() }])
+    }
+
+    #[test]
+    fn old_tool_results_are_dropped_once_and_the_boundary_only_doubles() {
+        let big = |id: &str| Message::tool(id, "x".repeat(3_000));
+        let mut messages: Vec<Message> = (0..100)
+            .map(|i| {
+                if i % 2 == 0 {
+                    big(&format!("{i}"))
+                } else {
+                    assistant("ok")
+                }
+            })
+            .collect();
+        let (dropped, freed) = shed(&mut messages);
+        // Every tool result before the 32nd message (16 of them) went; the
+        // rest, including all of the recent half, stayed.
+        assert_eq!(dropped, 16);
+        assert!(freed > 15_000, "{freed}");
+        assert!(
+            messages[0].text().contains("3.0k chars"),
+            "{:?}",
+            messages[0].text()
+        );
+        assert_eq!(messages[40].text().len(), 3_000, "the tail is untouched");
+        // Another turn does not move the boundary: nothing more is dropped.
+        messages.push(big("101"));
+        let (again, _) = shed(&mut messages);
+        assert_eq!(again, 0, "the cache break is amortized over many turns");
+        // Doubling the conversation moves it, and dropped results stay small.
+        while messages.len() < 128 {
+            messages.push(assistant("ok"));
+        }
+        let (doubled, _) = shed(&mut messages);
+        assert_eq!(doubled, 16, "the next block, and not the 16 already gone");
+    }
+
+    #[test]
+    fn small_tool_results_are_left_alone() {
+        let mut messages = vec![
+            Message::tool("1", "short".repeat(10)),
+            assistant("ok"),
+            Message::tool("2", "y".repeat(5_000)),
+        ];
+        let (dropped, _) = shed(&mut messages);
+        assert_eq!(
+            dropped, 0,
+            "four messages: the boundary is too near the start"
+        );
+        assert_eq!(messages[0].text(), "short".repeat(10));
     }
 
     #[test]

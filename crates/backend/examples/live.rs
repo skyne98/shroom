@@ -68,6 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     println!("\n↻ {reason} · retry {attempt}/{max} in {secs:.0}s")
                 }
+                Update::Shed { calls, freed } => {
+                    println!("\n⌫ dropped {calls} old tool results · {freed} tokens freed")
+                }
                 Update::Compacted { before, after, by } => {
                     println!("\n⟲ compacted {before} → {after} tokens · {by}")
                 }
