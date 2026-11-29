@@ -75,9 +75,9 @@ impl Usage {
                 .unwrap_or_default();
             return format!("{window} · resets in {}", words(at - now));
         }
-        self.credit
-            .clone()
-            .or_else(|| self.lines().first().cloned())
+        self.lines()
+            .first()
+            .cloned()
             .unwrap_or_else(|| "nothing to report".into())
     }
 }

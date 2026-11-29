@@ -205,6 +205,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     popup_open = true;
                     draw_popup(frame, area, popup);
                 }
+                if let Some(widget) = screen.widget {
+                    draw_widget(frame, area, widget);
+                }
             })?;
             if let Some(kitty) = pictures.as_mut() {
                 // A popup covers the transcript: pictures would draw over it.
@@ -292,6 +295,40 @@ fn draw_bar(buf: &mut ratatui::buffer::Buffer, area: Rect, bar: &shroom_ui::layo
             cell.set_symbol("┃").set_fg(rgb(NIGHT.faint));
         }
     }
+}
+
+/// The corner card (usage): a bordered box pinned to the top right, over the
+/// rows, so the transcript keeps its full width.
+fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::Widget) {
+    let widest = widget
+        .rows
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(widget.title.chars().count());
+    let width = (widest as u16 + 4).clamp(12, area.width);
+    let height = (widget.rows.len() as u16 + 2).clamp(3, area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(width + 2),
+        y: area.y + 1,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(format!(" {} ", widget.title))
+        .title_style(Style::new().fg(rgb(NIGHT.dim)))
+        .border_style(Style::new().fg(rgb(NIGHT.dim)))
+        .style(Style::new().bg(rgb(NIGHT.bg)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let rows: Vec<Line> = widget
+        .rows
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, Style::new().fg(rgb(NIGHT.text)))))
+        .collect();
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
 /// Any popup: centered bordered box, rows painted like the main grid.

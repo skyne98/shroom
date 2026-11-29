@@ -117,11 +117,23 @@ pub struct Frame {
     pub bars: Vec<layout::Bar>,
     /// Overlay (session picker), drawn centered over the rows.
     pub popup: Option<Popup>,
+    /// A small card pinned to the top-right corner (the usage meter), drawn
+    /// over the rows by clients that have a canvas.
+    pub widget: Option<Widget>,
     /// Images on screen: clients that can draw pictures (the window, kitty)
     /// paint them over these cells; others show the half-block rows. Rows
     /// are screen rows (a picture cut by the edge reports its visible part
     /// with `skip` rows hidden above); `fade` is its opacity, 0..1.
     pub pictures: Vec<Shown>,
+}
+
+/// A small card pinned to a corner of the window: the usage meter. Plain
+/// strings, so every client can draw it (a terminal as a bordered box, the
+/// window as a floating panel).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget {
+    pub title: String,
+    pub rows: Vec<String>,
 }
 
 /// A card behind a block of transcript rows.
@@ -1395,6 +1407,11 @@ pub struct Chat {
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
+    /// The last account usage read, when it was read, and whether the card
+    /// is on screen.
+    account: Option<shroom_ai::usage::Usage>,
+    account_at: Option<std::time::Instant>,
+    account_shown: bool,
     /// Summaries written while a session was idle, keyed by the fingerprint of
     /// the conversation they were made from. Used by the next turn, else
     /// dropped.
@@ -1562,6 +1579,9 @@ impl Chat {
             cancel: None,
             conversations: HashMap::new(),
             precompacted: HashMap::new(),
+            account: None,
+            account_at: None,
+            account_shown: false,
             data_dir: dir.clone(),
             project,
             usage: Usage::default(),
@@ -3276,6 +3296,15 @@ impl Chat {
     /// `/usage`: ask the provider what is left of the plan or the credit, on
     /// a thread of its own (no provider answers this inside a request).
     fn usage_now(&mut self) {
+        // Twice in a minute: the card is fresh, so the second one hides it.
+        let fresh = self
+            .account_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60));
+        if self.account_shown && fresh {
+            self.account_shown = false;
+            self.notice = Some("usage hidden · /usage shows it again".into());
+            return;
+        }
         let Some(entry) = self.entry() else {
             self.notice = Some("no model chosen · ctrl+l picks one".into());
             return;
@@ -3302,38 +3331,43 @@ impl Chat {
     }
 
     /// The account answered: rate limits with their reset times, or the credit.
+    /// Shown as the corner card, not in the transcript.
     fn show_usage(&mut self, result: Result<shroom_ai::usage::Usage, String>) {
-        let lines = match result {
+        match result {
             Ok(usage) => {
-                let plan = usage.plan.clone().unwrap_or_default();
-                let label = if plan.is_empty() {
-                    usage.provider.clone()
-                } else {
-                    format!("{} · {plan}", usage.provider)
-                };
                 self.notice = Some(usage.headline());
-                usage
-                    .lines()
-                    .into_iter()
-                    .map(|line| format!("{label} · {line}"))
-                    .collect()
+                self.account = Some(usage);
+                self.account_at = Some(std::time::Instant::now());
+                self.account_shown = true;
             }
             Err(why) => {
-                self.notice = Some(why.clone());
-                vec![why]
+                self.notice = Some(why);
+                self.account_shown = false;
             }
-        };
-        let Some(doc) = self.client.app().selected().map(|doc| doc.id) else {
-            return;
-        };
-        for line in lines {
-            let note = Segment::Note {
-                title: line,
-                summary: String::new(),
-            };
-            let text = serialize(&[note]);
-            self.append_to(doc, &text);
         }
+    }
+
+    /// The corner card, when `/usage` has shown one.
+    fn usage_card(&self) -> Option<Widget> {
+        if !self.account_shown {
+            return None;
+        }
+        let usage = self.account.as_ref()?;
+        let plan = usage.plan.clone().unwrap_or_default();
+        let title = if plan.is_empty() {
+            usage.provider.clone()
+        } else {
+            format!("{} · {plan}", usage.provider)
+        };
+        let mut rows = usage.lines();
+        // A card left on screen goes stale: say how stale.
+        if let Some(at) = self.account_at {
+            let secs = at.elapsed().as_secs();
+            if secs >= 60 {
+                rows.push(format!("checked {}", shroom_ai::usage::words(secs * 1_000)));
+            }
+        }
+        Some(Widget { title, rows })
     }
 
     /// `/compact`: fold the conversation into a summary now, on a thread of
@@ -4986,6 +5020,7 @@ impl Chat {
             .collect();
         self.hits = hits;
         let popup = self.animate_popup(cols);
+        let widget = self.usage_card();
         let mut frame = Frame {
             cards,
             welcome,
@@ -5004,6 +5039,7 @@ impl Chat {
             cursors,
             bars,
             popup,
+            widget,
             pictures,
         };
         center(&mut frame, margin);
@@ -7360,12 +7396,14 @@ mod key_tests {
     }
 
     #[test]
-    fn usage_is_a_command_and_its_answer_is_a_row_per_line() {
+    fn usage_is_a_command_that_shows_a_card_and_hides_it_again() {
         let (mut chat, dir) = chat();
-        assert!(chat.run_slash("/usage"));
+        assert!(chat.run_slash("/usage"), "it is a command, not text");
         // No model with an endpoint chosen: the notice says what is missing.
         let notice = chat.notice.clone().unwrap_or_default();
         assert!(!notice.is_empty(), "it always answers");
+        assert!(chat.frame(60, 24).widget.is_none(), "no card yet");
+
         let usage = shroom_ai::usage::Usage {
             provider: "anthropic".into(),
             plan: Some("max".into()),
@@ -7374,18 +7412,19 @@ mod key_tests {
                 used: 46.0,
                 resets: None,
             }],
-            credit: None,
+            credit: Some("$12.00 left".into()),
             note: None,
         };
         chat.show_usage(Ok(usage));
-        let transcript = chat.client.view().transcript;
-        assert!(
-            transcript
-                .iter()
-                .any(|line| line.contains("anthropic · max · 5 hour · 46% used")),
-            "{transcript:?}"
-        );
+        let card = chat.frame(60, 24).widget.expect("the card is drawn");
+        assert_eq!(card.title, "anthropic · max");
+        assert!(card.rows[0].contains("5 hour"), "{:?}", card.rows);
+        assert!(card.rows[1].contains("$12.00 left"), "{:?}", card.rows);
         assert_eq!(chat.notice.as_deref(), Some("5 hour · 46% used"));
+
+        // Fresh, so the same command hides the card instead of asking again.
+        assert!(chat.run_slash("/usage"));
+        assert!(chat.frame(60, 24).widget.is_none(), "hidden");
         let _ = std::fs::remove_dir_all(dir);
     }
 

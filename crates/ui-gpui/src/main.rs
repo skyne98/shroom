@@ -1553,6 +1553,11 @@ impl Render for Root {
                 .unwrap_or_default();
             popup(view, hints, m, &ui, cx).into_any_element()
         });
+        // The usage meter floats over the window's top right corner.
+        let card = frame
+            .widget
+            .take()
+            .map(|card| usage_card(card, m).into_any_element());
         let body = chat_body(
             frame,
             chrome.clone(),
@@ -1601,8 +1606,49 @@ impl Render for Root {
             .on_drop(cx.listener(Self::on_drop))
             .children(side)
             .child(main)
+            .children(card)
             .children(dialog)
     }
+}
+
+/// The usage meter: a floating card in the top right corner, under the
+/// dialog layer so a picker still covers it.
+fn usage_card(card: shroom_ui::chat::Widget, m: Metrics) -> gpui::AnyElement {
+    let z = m.zoom;
+    let title = div()
+        .text_size(px(11. * z))
+        .text_color(color(M3.on_surface_variant))
+        .child(card.title);
+    let rows: Vec<_> = card
+        .rows
+        .into_iter()
+        .map(|row| {
+            div()
+                .text_size(px(12. * z))
+                .text_color(color(M3.on_surface))
+                .child(row)
+        })
+        .collect();
+    div()
+        .id("usage-card")
+        .role(gpui::Role::Status)
+        .aria_label("Account usage")
+        .absolute()
+        .top(px(HEADER + PAD * z))
+        .right(px(PAD * z))
+        .flex()
+        .flex_col()
+        .gap(px(m3::space::S75 * z))
+        .px(px(14. * z))
+        .py(px(10. * z))
+        .rounded(px(shape::MEDIUM * z))
+        .bg(color(M3.surface_container_lowest))
+        .border_1()
+        .border_color(color(M3.outline_variant))
+        .shadow(m3_state::shadows(3., z, M3.shadow))
+        .child(title)
+        .children(rows)
+        .into_any_element()
 }
 
 /// The composer's text field across the body (from its left padding, px):
