@@ -395,14 +395,30 @@ impl Worker {
                     images: images.clone(),
                 };
                 let host = agents.host(doc.to_string(), spec);
-                let agent = Agent::new(model)
-                    .effort(effort)
-                    .context(key, window, summarizers, compactor.clone())
-                    .inbox(steer)
-                    .host(host, AGENT_DOCS)
-                    .jobs(jobs_of(&shared, doc, &outbox))
-                    .cache_key(format!("shroom-{doc}"))
-                    .images(images.clone());
+                // A subscription model (agy) calls the js tool over MCP. Its
+                // handler waits for this turn's agent, which is built from the
+                // model, so the handler is created first and bound after.
+                let (js, bound) = shroom_backend::JsTool::new(cancel.clone());
+                let model = if model.is_agy() {
+                    model.with_agy(
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                        shroom_backend::js_mcp_tools(),
+                        Arc::new(js),
+                    )
+                } else {
+                    model
+                };
+                let agent = Arc::new(
+                    Agent::new(model)
+                        .effort(effort)
+                        .context(key, window, summarizers, compactor.clone())
+                        .inbox(steer)
+                        .host(host, AGENT_DOCS)
+                        .jobs(jobs_of(&shared, doc, &outbox))
+                        .cache_key(format!("shroom-{doc}"))
+                        .images(images.clone()),
+                );
+                let _ = bound.set(agent.clone());
                 let (result, messages) = runtime.block_on(async {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let run = async move {
@@ -446,10 +462,14 @@ impl Worker {
 /// models.dev list: the disk cache at once, a fresh copy when it is stale.
 fn catalog_feed(cache: PathBuf) -> Receiver<Catalog> {
     let (tx, rx) = mpsc::channel();
-    // The user's own providers (a local gateway) join the list.
+    // The user's own providers (a local gateway) join the list, and the
+    // Gemini subscription models agy lists for this login.
     let local = cache.with_file_name("providers.json");
     thread::spawn(move || {
-        let catalog = Catalog::load(&cache).unwrap_or_default().with_local(&local);
+        let catalog = Catalog::load(&cache)
+            .unwrap_or_default()
+            .with_local(&local)
+            .with_agy(&agy_models());
         if !catalog.entries.is_empty() {
             let _ = tx.send(catalog);
         }
@@ -459,10 +479,19 @@ fn catalog_feed(cache: PathBuf) -> Receiver<Catalog> {
                 .build()
             && let Ok(catalog) = runtime.block_on(Catalog::refresh(&cache))
         {
-            let _ = tx.send(catalog.with_local(&local));
+            let _ = tx.send(catalog.with_local(&local).with_agy(&agy_models()));
         }
     });
     rx
+}
+
+/// The output of `agy models`, or nothing when agy is not installed.
+fn agy_models() -> String {
+    std::process::Command::new("agy")
+        .arg("models")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// What the user picked, kept across restarts.
@@ -910,6 +939,7 @@ fn fallback_model(key: &str) -> Model {
     match key.split_once(['/', ':']) {
         Some(("anthropic", id)) => Model::anthropic(id),
         Some(("openai", id)) => Model::openai(id),
+        Some((shroom_ai::agy::PROVIDER, id)) => Model::agy(id),
         Some((_, id)) => Model::deepseek(id),
         None => Model::deepseek(key),
     }
