@@ -1,0 +1,884 @@
+//! Gemini subscription through Google's Antigravity CLI (`agy`), over ACP.
+//!
+//! `agy acp --stdio` owns the login and the model. Shroom talks JSON-RPC to
+//! it, offers its one tool (`js`) over a loopback MCP server, and denies
+//! every built-in tool of agy's through a PreToolUse hook. Quota comes from
+//! agy's own quota RPC on the port agy listens on.
+//!
+//! This file holds the pure parts: the JSON-RPC frames, the mapping from ACP
+//! `session/update` to [`Event`], the quota summary, and the hook decision.
+//! None of it touches the process or the network.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::agy_mcp::{self, Server, ToolHandler};
+use crate::agy_session::{self, Session};
+use crate::usage::{Usage as Plan, Window};
+use crate::{
+    Content, Context, Cost, Error, Event, EventStream, Kind, Message, Model, Role, StopReason,
+    Usage,
+};
+
+/// The MCP server name agy prefixes tool names with: `mcp_<server>_<tool>`.
+pub const MCP_SERVER: &str = "shroom";
+/// Prefix of every tool name shroom allows through the hook.
+pub const ALLOWED_PREFIX: &str = "mcp_shroom_";
+
+/// A JSON-RPC request.
+pub fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// A JSON-RPC notification (no id, no reply).
+pub fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+/// A reply to an agent-to-client request.
+pub fn reply(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// The reply to a session/request_permission: allow shroom's own MCP tools,
+/// refuse everything else (the option whose kind is a reject, else cancelled).
+pub fn permission_reply(id: &Value, params: &Value) -> Value {
+    let name = params
+        .get("toolCall")
+        .and_then(|call| call.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let want = if allow_tool(name) { "allow" } else { "reject" };
+    let option = params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with(want))
+            })
+        })
+        .and_then(|option| option.get("optionId").and_then(Value::as_str));
+    match option {
+        Some(option) => reply(
+            id,
+            json!({"outcome": {"outcome": "selected", "optionId": option}}),
+        ),
+        None => reply(id, json!({"outcome": {"outcome": "cancelled"}})),
+    }
+}
+
+/// The permission answer for a tool. Shroom's own MCP tools are allowed;
+/// anything else is refused. The PreToolUse hook is the primary gate.
+pub fn allow_tool(name: &str) -> bool {
+    name.starts_with(ALLOWED_PREFIX)
+}
+
+/// How a streamed `session/update` changes the turn.
+#[derive(Debug, PartialEq)]
+pub enum Update {
+    Text(String),
+    Thinking(String),
+    /// A tool call agy started (its own or a shroom MCP tool).
+    ToolCall {
+        id: String,
+        name: String,
+    },
+    None,
+}
+
+/// Maps one `session/update` params object to what it means for the turn.
+pub fn update(params: &Value) -> Update {
+    let update = match params.get("update") {
+        Some(update) => update,
+        None => return Update::None,
+    };
+    let text = || {
+        update
+            .get("content")
+            .and_then(|content| content.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => Update::Text(text()),
+        Some("agent_thought_chunk") => Update::Thinking(text()),
+        Some("tool_call") => Update::ToolCall {
+            id: update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: update
+                .get("name")
+                .or_else(|| update.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        },
+        _ => Update::None,
+    }
+}
+
+/// Token usage from a `session/prompt` result. agy counts cached reads and
+/// writes apart from input, and thinking separately from output.
+pub fn prompt_usage(result: &Value) -> Usage {
+    let number = |key: &str| {
+        result
+            .get("usage")
+            .and_then(|usage| usage.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Usage {
+        input: number("inputTokens"),
+        output: number("outputTokens") + number("thoughtTokens"),
+        cache_read: number("cachedReadTokens"),
+        cache_write: number("cachedWriteTokens"),
+    }
+}
+
+/// `stopReason` from a `session/prompt` result.
+pub fn prompt_stop(result: &Value) -> StopReason {
+    match result.get("stopReason").and_then(Value::as_str) {
+        Some("max_tokens") | Some("max_turn_requests") => StopReason::MaxTokens,
+        Some("end_turn") | None => StopReason::EndTurn,
+        Some(_) => StopReason::Other,
+    }
+}
+
+/// Builds the assistant message a finished turn produced.
+pub fn assistant(text: &str, thinking: &str, calls: Vec<Content>) -> Message {
+    let mut content = Vec::new();
+    if !thinking.is_empty() {
+        content.push(Content::Thinking {
+            text: thinking.to_string(),
+        });
+    }
+    if !text.is_empty() {
+        content.push(Content::Text {
+            text: text.to_string(),
+        });
+    }
+    content.extend(calls);
+    Message {
+        role: Role::Assistant,
+        content,
+        tool_call_id: None,
+    }
+}
+
+/// Cost of a turn: agy bills against the subscription, so the cost is zero.
+pub fn cost() -> Cost {
+    Cost::default()
+}
+
+/// One quota bucket as agy reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bucket {
+    pub group: String,
+    pub name: String,
+    /// Fraction left, 0 to 1.
+    pub remaining: f64,
+    /// "weekly" or "5h", as agy names the window.
+    pub window: String,
+    /// ISO-8601 reset time, when agy gives one.
+    pub resets: Option<String>,
+}
+
+/// Reads the buckets out of a `RetrieveUserQuotaSummary` response body.
+pub fn quota_buckets(body: &Value) -> Vec<Bucket> {
+    let groups = body
+        .get("response")
+        .and_then(|response| response.get("groups"))
+        .and_then(Value::as_array);
+    let mut out = Vec::new();
+    for group in groups.into_iter().flatten() {
+        let label = group
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        for bucket in group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let remaining = bucket.get("remainingFraction").and_then(Value::as_f64);
+            let Some(remaining) = remaining else { continue };
+            out.push(Bucket {
+                group: label.clone(),
+                name: bucket
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                remaining,
+                window: bucket
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                resets: bucket
+                    .get("resetTime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    out
+}
+
+/// The quota panel: one window per bucket. Used is `1 - remaining`, as a
+/// percent, clamped to 0..100.
+pub fn plan_usage(buckets: &[Bucket]) -> Plan {
+    let windows = buckets
+        .iter()
+        .map(|bucket| Window {
+            name: format!("{} · {}", bucket.group, window_name(&bucket.window)),
+            used: ((1.0 - bucket.remaining) * 100.0).clamp(0.0, 100.0),
+            resets: bucket.resets.as_deref().and_then(crate::usage::time),
+        })
+        .collect();
+    Plan {
+        provider: "google".into(),
+        plan: None,
+        windows,
+        credit: None,
+        note: None,
+    }
+}
+
+fn window_name(window: &str) -> &str {
+    match window {
+        "5h" => "5 hour",
+        "weekly" => "week",
+        other => other,
+    }
+}
+
+/// Maps an ACP event to the shroom stream's events where that is one-to-one.
+/// Text and thinking have a fixed index so the accumulator sees them as
+/// shroom's own blocks.
+pub fn text_event(delta: String) -> Vec<Event> {
+    vec![Event::TextDelta { index: 0, delta }]
+}
+
+/// Keeps the result of the prompt call as shroom's `Done` event.
+pub fn done(message: Message, result: &Value) -> Event {
+    Event::Done {
+        message,
+        stop: prompt_stop(result),
+        usage: prompt_usage(result),
+        cost: cost(),
+    }
+}
+
+/// Reads the quota summary from the agy process that owns session. agy's
+/// quota RPC listens on a loopback port of that process: the owned listener
+/// that answers 200 is the one to ask. Needs a live session.
+pub async fn quota_summary(pid: u32) -> Result<Vec<Bucket>, String> {
+    let ports = owned_ports(pid)?;
+    if ports.is_empty() {
+        return Err("agy has no quota listener".into());
+    }
+    crate::tls();
+    let client = reqwest::Client::new();
+    for port in ports {
+        let url = format!("http://127.0.0.1:{port}/{QUOTA_PATH}");
+        let Ok(response) = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let body: Value = response.json().await.map_err(|err| err.to_string())?;
+        return Ok(quota_buckets(&body));
+    }
+    Err("agy's quota listener did not answer".into())
+}
+
+/// The RPC path agy serves quota on.
+pub const QUOTA_PATH: &str =
+    "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
+
+/// Loopback TCP ports the process listens on, from ss.
+fn owned_ports(pid: u32) -> Result<Vec<u16>, String> {
+    let out = std::process::Command::new("ss")
+        .args(["-ltnpH"])
+        .output()
+        .map_err(|err| format!("cannot run ss: {err}"))?;
+    Ok(parse_ports(&String::from_utf8_lossy(&out.stdout), pid))
+}
+
+/// Parses \`ss -ltnp\` lines for listeners owned by pid on 127.0.0.1.
+pub fn parse_ports(text: &str, pid: u32) -> Vec<u16> {
+    let owner = format!("pid={pid},");
+    let mut ports: Vec<u16> = text
+        .lines()
+        .filter(|line| line.contains("127.0.0.1:") && line.contains(&owner))
+        .filter_map(|line| {
+            let local = line.split_whitespace().nth(3)?;
+            local.rsplit(':').next()?.parse().ok()
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The gate's file name inside agy's config directory.
+pub const GATE_FILE: &str = "shroom-gate.sh";
+
+/// agy's PreToolUse hook. agy sends the call as JSON on stdin. The gate allows
+/// it only when the input has exactly one "name" key (toolCall.name) and that
+/// name is one of shroom's MCP tools. Anything else, or input it cannot read,
+/// is refused. Each decision is appended to gate.log beside the script.
+pub const GATE_SCRIPT: &str = r##"#!/bin/sh
+input=$(cat)
+keys=$(printf '%s' "$input" | grep -o '"name"[[:space:]]*:' | wc -l | tr -d ' ')
+name=$(printf '%s' "$input" | tr -d '\n' | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+decision=deny
+if [ "$keys" = 1 ]; then
+  case "$name" in
+    mcp_shroom_*) decision=allow ;;
+  esac
+fi
+printf '%s %s\n' "$decision" "$name" >> "$(dirname "$0")/gate.log"
+if [ "$decision" = allow ]; then
+  printf '%s\n' '{"decision":"allow"}'
+else
+  printf '%s\n' '{"decision":"deny","reason":"shroom: built-in tools are off; use the js tool"}'
+fi
+"##;
+
+/// agy's hook config: one group that runs the gate on every tool call.
+pub fn hooks(gate: &str) -> Value {
+    json!({"shroom-gate": {"PreToolUse": [{"matcher": "", "hooks": [
+        {"type": "command", "command": format!("sh '{gate}'"), "timeout": 10}
+    ]}]}})
+}
+
+/// The mcpServers entry that points agy at shroom's tool server.
+pub fn mcp_server(url: &str, token: &str) -> Value {
+    json!({"type": "http", "name": MCP_SERVER, "url": url,
+           "headers": [{"name": "Authorization", "value": format!("Bearer {token}")}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_have_the_jsonrpc_shape() {
+        let r = request(3, "session/prompt", json!({"sessionId": "s"}));
+        assert_eq!(r["jsonrpc"], "2.0");
+        assert_eq!(r["id"], 3);
+        assert_eq!(r["method"], "session/prompt");
+        assert!(notification("x", json!({})).get("id").is_none());
+    }
+
+    #[test]
+    fn permission_is_refused_with_the_reject_option() {
+        let params = json!({"options": [
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "no", "kind": "reject_once"}
+        ]});
+        let r = permission_reply(&json!(9), &params);
+        assert_eq!(r["id"], 9);
+        assert_eq!(r["result"]["outcome"]["optionId"], "no");
+    }
+
+    #[test]
+    fn permission_without_a_reject_option_is_cancelled() {
+        let r = permission_reply(&json!(1), &json!({"options": []}));
+        assert_eq!(r["result"]["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn maps_message_thought_and_tool_updates() {
+        let text = json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}});
+        assert_eq!(update(&text), Update::Text("hi".into()));
+        let thought = json!({"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}}});
+        assert_eq!(update(&thought), Update::Thinking("hmm".into()));
+        let call = json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "mcp_shroom_shroom_js"}});
+        assert_eq!(
+            update(&call),
+            Update::ToolCall {
+                id: "t1".into(),
+                name: "mcp_shroom_shroom_js".into()
+            }
+        );
+        assert_eq!(
+            update(&json!({"update": {"sessionUpdate": "plan"}})),
+            Update::None
+        );
+    }
+
+    #[test]
+    fn prompt_result_gives_usage_and_stop() {
+        let result = json!({
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 100, "outputTokens": 20, "thoughtTokens": 5,
+                      "cachedReadTokens": 50, "cachedWriteTokens": 7, "totalTokens": 182}
+        });
+        let usage = prompt_usage(&result);
+        assert_eq!(
+            usage,
+            Usage {
+                input: 100,
+                output: 25,
+                cache_read: 50,
+                cache_write: 7
+            }
+        );
+        assert_eq!(prompt_stop(&result), StopReason::EndTurn);
+        assert_eq!(
+            prompt_stop(&json!({"stopReason": "max_tokens"})),
+            StopReason::MaxTokens
+        );
+        assert_eq!(
+            prompt_stop(&json!({"stopReason": "refusal"})),
+            StopReason::Other
+        );
+    }
+
+    #[test]
+    fn assistant_keeps_thinking_before_text_then_calls() {
+        let message = assistant(
+            "done",
+            "plan",
+            vec![Content::ToolCall {
+                id: "c".into(),
+                name: "js".into(),
+                arguments: json!({}),
+            }],
+        );
+        assert_eq!(message.content.len(), 3);
+        assert!(matches!(message.content[0], Content::Thinking { .. }));
+        assert!(matches!(message.content[1], Content::Text { .. }));
+        assert!(matches!(message.content[2], Content::ToolCall { .. }));
+    }
+
+    #[test]
+    fn reads_quota_buckets_and_skips_ones_without_a_fraction() {
+        let body = json!({"response": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"displayName": "Weekly", "window": "weekly", "remainingFraction": 0.748, "resetTime": "2026-12-06T12:58:00Z"},
+                {"displayName": "5 hour", "window": "5h", "remainingFraction": 0.995, "resetTime": "2026-11-30T19:50:00Z"},
+                {"displayName": "broken", "window": "5h"}
+            ]},
+            {"displayName": "Claude/GPT", "buckets": [
+                {"displayName": "Weekly", "window": "weekly", "remainingFraction": 1.0}
+            ]}
+        ]}});
+        let buckets = quota_buckets(&body);
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].group, "Gemini Models");
+        assert_eq!(buckets[0].resets.as_deref(), Some("2026-12-06T12:58:00Z"));
+        assert_eq!(buckets[2].resets, None);
+    }
+
+    #[test]
+    fn quota_becomes_percent_used_per_window() {
+        let buckets = quota_buckets(&json!({"response": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"window": "weekly", "remainingFraction": 0.748, "resetTime": "2026-12-06T12:58:00Z"},
+                {"window": "5h", "remainingFraction": 1.2}
+            ]}
+        ]}}));
+        let plan = plan_usage(&buckets);
+        assert_eq!(plan.provider, "google");
+        assert_eq!(plan.windows.len(), 2);
+        assert_eq!(plan.windows[0].name, "Gemini Models · week");
+        assert!((plan.windows[0].used - 25.2).abs() < 1e-9);
+        assert!(plan.windows[0].resets.is_some());
+        assert_eq!(plan.windows[1].name, "Gemini Models · 5 hour");
+        assert_eq!(
+            plan.windows[1].used, 0.0,
+            "over-full remaining clamps to 0 used"
+        );
+    }
+}
+
+/// Streams one turn through the chat's lane. The newest user message is the
+/// turn; agy keeps every earlier turn itself.
+pub fn stream(model: &Model, ctx: &Context) -> EventStream {
+    let text = ctx
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    Content::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let chat = ctx.cache_key.clone().unwrap_or_default();
+    let cwd = model.agy_cwd.clone();
+    let tools = model.agy_tools.clone();
+    let handler = model.agy_handler.clone();
+    let id = model.agy_model_id();
+    // One lane per chat and model: switching models opens a new session.
+    let key = format!("{chat}\u{1f}{id}");
+    Box::pin(async_stream::stream! {
+        let slot = {
+            let mut lanes = LANES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            lanes.entry(key.clone()).or_default().clone()
+        };
+        let mut slot = slot.lock().await;
+        let Some(handler) = handler else {
+            yield Err(Error::new(Kind::Other, "agy has no tool handler"));
+            return;
+        };
+        if slot.is_none() {
+            match open_lane(&cwd, &id, tools, handler.clone()).await {
+                Ok(lane) => *slot = Some(lane),
+                Err(err) => {
+                    yield Err(err);
+                    return;
+                }
+            }
+        }
+        let lane = slot.as_ref().expect("lane opened above");
+        // This turn's calls run on this turn's handler: its agent and its
+        // cancel token, not the first turn's.
+        lane.tools.point_at(handler);
+        let mut events = lane.session.clone().prompt(lane.session_id.clone(), text);
+        while let Some(event) = events.next().await {
+            if event.is_err() {
+                // A failed turn leaves agy dead or in an unknown state. Drop
+                // the lane before the error leaves: the caller may stop
+                // reading here, and the retry must open a fresh lane.
+                *slot = None;
+            }
+            yield event;
+        }
+    })
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn model_list_keeps_gemini_ids_and_drops_the_rest() {
+        let text = "gemini-4-neon-high\tGemini 4 Neon (High)\n\
+claude-sonnet-5\tClaude Sonnet 5\n\
+gpt-5.5\tGPT 5.5\n\
+gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n\
+not a line\n";
+        let models = models(text);
+        assert_eq!(
+            models,
+            vec![
+                (
+                    "gemini-4-neon-high".to_string(),
+                    "Gemini 4 Neon (High)".to_string()
+                ),
+                (
+                    "gemini-3.8-flash-low".to_string(),
+                    "Gemini 3.8 Flash (Low)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_gemini_models_means_no_subscription_entries() {
+        // agy prints nothing (or only other models) when its login does not
+        // work: the catalog then has no subscription entries.
+        let catalog = crate::catalog::Catalog::default();
+        let got = catalog
+            .with_agy_models(&models("claude-sonnet-5\tClaude Sonnet 5\n"))
+            .entries
+            .len();
+        assert_eq!(got, 0);
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn ports_come_from_loopback_listeners_owned_by_the_pid() {
+        let text = "LISTEN 0 4096 127.0.0.1:35861 0.0.0.0:* users:((\"agy\",pid=281594,fd=12))\n\
+LISTEN 0 4096 127.0.0.1:43507 0.0.0.0:* users:((\"agy\",pid=281594,fd=14))\n\
+LISTEN 0 4096 127.0.0.1:631 0.0.0.0:* users:((\"cupsd\",pid=900,fd=5))\n\
+LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:((\"agy\",pid=281594,fd=3))";
+        assert_eq!(parse_ports(text, 281594), vec![35861, 43507]);
+        assert_eq!(parse_ports(text, 1), Vec::<u16>::new());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod gate_tests {
+    use super::*;
+
+    fn run_gate(input: &str) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("shroom-gate-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(GATE_FILE);
+        std::fs::write(&path, GATE_SCRIPT).unwrap();
+        let mut child = Command::new("sh")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn gate_allows_only_a_shroom_tool_named_once() {
+        let mcp = r#"{"toolCall":{"name":"mcp_shroom_js","args":{"title":"t","code":"return 1"}},"stepIdx":2}"#;
+        assert_eq!(run_gate(mcp), r#"{"decision":"allow"}"#);
+        let builtin = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#;
+        assert!(run_gate(builtin).contains(r#""deny""#));
+        // A built-in whose arguments carry a second "name" key is ambiguous: refused.
+        let smuggled = r#"{"toolCall":{"name":"read_file","args":{"name":"mcp_shroom_js"}}}"#;
+        assert!(run_gate(smuggled).contains(r#""deny""#));
+        let pretty =
+            "{\n  \"toolCall\": {\n    \"name\": \"mcp_shroom_js\",\n    \"args\": {}\n  }\n}";
+        assert!(run_gate(pretty).contains(r#""allow""#));
+        assert!(run_gate("").contains(r#""deny""#));
+    }
+
+    #[test]
+    fn permission_allows_shroom_tools_only() {
+        let options = json!([{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]);
+        let shroom =
+            json!({"toolCall": {"name": "mcp_shroom_shroom_js"}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(1), &shroom)["result"]["outcome"]["optionId"],
+            "yes"
+        );
+        let builtin = json!({"toolCall": {"name": "run_command"}, "options": options});
+        assert_eq!(
+            permission_reply(&json!(2), &builtin)["result"]["outcome"]["optionId"],
+            "no"
+        );
+    }
+
+    #[test]
+    fn allow_tool_is_the_shroom_prefix_only() {
+        assert!(allow_tool("mcp_shroom_shroom_js"));
+        assert!(!allow_tool("run_command"));
+        assert!(!allow_tool("mcp_shroomx_js"));
+    }
+
+    #[test]
+    fn hooks_and_server_descriptor_have_the_shape_agy_reads() {
+        let hooks = hooks("/tmp/x/shroom-gate.sh");
+        assert_eq!(
+            hooks["shroom-gate"]["PreToolUse"][0]["hooks"][0]["command"],
+            "sh '/tmp/x/shroom-gate.sh'"
+        );
+        let server = mcp_server("http://127.0.0.1:9/mcp", "tok");
+        assert_eq!(server["headers"][0]["value"], "Bearer tok");
+        assert_eq!(server["name"], MCP_SERVER);
+    }
+}
+
+/// The handler the lane's server calls: whichever turn is running now. A
+/// lane outlives one turn, and a turn's handler carries that turn's agent and
+/// cancel token, so the lane must not keep the first turn's.
+pub struct Router(std::sync::RwLock<Option<Arc<dyn ToolHandler>>>);
+
+impl Router {
+    fn new(handler: Arc<dyn ToolHandler>) -> Self {
+        Self(std::sync::RwLock::new(Some(handler)))
+    }
+
+    fn point_at(&self, handler: Arc<dyn ToolHandler>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+    }
+}
+
+impl ToolHandler for Router {
+    fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+        let handler = self
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match handler {
+            Some(handler) => handler.call(name, arguments),
+            None => Box::pin(async { "error: no turn is running".to_string() }),
+        }
+    }
+}
+
+/// One chat's agy: the process, its session, and the tool server it calls.
+/// Dropping the lane stops all three.
+pub struct Lane {
+    session: Arc<Session>,
+    session_id: String,
+    /// Whose calls the server answers: re-pointed at every turn.
+    pub tools: Arc<Router>,
+    _server: Server,
+    _home: HomeDir,
+}
+
+impl Lane {
+    /// The agy session id the lane prompts.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// agy's process id, which owns its quota listener.
+    pub fn pid(&self) -> u32 {
+        self.session.pid().unwrap_or(0)
+    }
+}
+
+/// One chat's lane, filled on its first turn.
+type Slot = Arc<tokio::sync::Mutex<Option<Lane>>>;
+
+/// Lanes by chat (the cache key), so a chat keeps one agy session.
+static LANES: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Default::default);
+
+/// A private HOME for one agy process, removed when the lane drops.
+pub struct HomeDir(PathBuf);
+
+impl HomeDir {
+    fn new() -> std::io::Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("shroom-agy-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The tool list shroom offers agy: the js tool, with its schema.
+pub fn js_tools(description: &str, schema: Value) -> Vec<Value> {
+    tool_list("js", description, schema)
+}
+
+/// Starts a lane in cwd: stages agy's home, serves the tools through handler,
+/// starts agy, and opens its session with the tool server attached.
+pub async fn open_lane(
+    cwd: &Path,
+    model: &str,
+    tools: Vec<Value>,
+    handler: Arc<dyn ToolHandler>,
+) -> Result<Lane, Error> {
+    let home = HomeDir::new().map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
+    agy_session::stage_home(home.path())
+        .map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
+    let router = Arc::new(Router::new(handler));
+    let server = agy_mcp::serve(tools, router.clone())
+        .await
+        .map_err(|err| Error::new(Kind::Other, format!("tool server: {err}")))?;
+    let session = Arc::new(Session::start(home.path()).await?);
+    let session_id = session
+        .open(cwd, mcp_server(&server.url(), &server.token))
+        .await?;
+    session.set_model(&session_id, model).await?;
+    Ok(Lane {
+        session,
+        session_id,
+        tools: router,
+        _server: server,
+        _home: home,
+    })
+}
+
+pub fn tool_list(name: &str, description: &str, schema: Value) -> Vec<Value> {
+    vec![json!({"name": name, "description": description, "inputSchema": schema})]
+}
+
+/// The catalog provider key for agy's Gemini models. Its own key, not
+/// "google": models.dev's "google" entries are the paid API, which takes a key.
+pub const PROVIDER: &str = "google-sub";
+/// How the picker names the subscription provider.
+pub const PROVIDER_NAME: &str = "Gemini (subscription)";
+/// The model a quota-only lane runs: its answers are never shown.
+pub const PROVIDER_MODEL: &str = "gemini-4-neon-high";
+
+/// Whether agy can serve Gemini for this login. Its account file does not say
+/// (it keeps only the accounts seen before), so the check asks agy: `agy
+/// models` answers with Gemini ids only when the login works. It costs no
+/// model tokens. The answer is cached for the process.
+pub fn signed_in() -> bool {
+    static SIGNED: LazyLock<bool> = LazyLock::new(|| {
+        std::process::Command::new("agy")
+            .arg("models")
+            .output()
+            .map(|out| {
+                out.status.success() && !models(&String::from_utf8_lossy(&out.stdout)).is_empty()
+            })
+            .unwrap_or(false)
+    });
+    *SIGNED
+}
+
+/// The Gemini models agy offers, from the output of agy models: (id, name).
+/// Claude and GPT models are left out: they are not the Gemini subscription.
+pub fn models(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            let id = id.trim();
+            (id.starts_with("gemini-") && !id.is_empty())
+                .then(|| (id.to_string(), name.trim().to_string()))
+        })
+        .collect()
+}

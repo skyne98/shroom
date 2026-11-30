@@ -40,6 +40,9 @@ use genai::{ModelIden, ModelSpec, ServiceTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod agy;
+pub mod agy_mcp;
+pub mod agy_session;
 pub mod catalog;
 pub mod claude;
 mod faux;
@@ -512,7 +515,7 @@ pub enum Event {
 
 // ---------------------------------------------------------------- model
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Model {
     spec: ModelSpec,
     pub price: Option<Price>,
@@ -529,6 +532,23 @@ pub struct Model {
     pub(crate) vision: bool,
     /// Anthropic through the Claude subscription login (see [`claude`]).
     claude: bool,
+    /// Gemini through the Google subscription, run by agy (see [`agy`]).
+    agy: bool,
+    /// For agy models: where agy works, the tools it is offered, and the
+    /// handler that runs its calls.
+    pub agy_cwd: std::path::PathBuf,
+    pub agy_tools: Vec<serde_json::Value>,
+    pub agy_handler: Option<std::sync::Arc<dyn agy_mcp::ToolHandler>>,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("spec", &self.spec)
+            .field("agy", &self.agy)
+            .field("claude", &self.claude)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Model {
@@ -541,6 +561,10 @@ impl Model {
             reasoning_passback: false,
             vision: true,
             claude: false,
+            agy: false,
+            agy_cwd: std::path::PathBuf::new(),
+            agy_tools: Vec::new(),
+            agy_handler: None,
         }
     }
 
@@ -553,12 +577,52 @@ impl Model {
     pub fn anthropic(id: impl Into<String>) -> Self {
         Self {
             claude: claude::active(),
+            agy: false,
+            agy_cwd: std::path::PathBuf::new(),
+            agy_tools: Vec::new(),
+            agy_handler: None,
             ..Self::any(AdapterKind::Anthropic, id)
         }
     }
 
     pub fn gemini(id: impl Into<String>) -> Self {
         Self::any(AdapterKind::Gemini, id)
+    }
+
+    /// Gemini through the Google subscription: agy runs the model, shroom's
+    /// js tool reaches it over MCP (see [`agy`]).
+    pub fn agy(id: impl Into<String>) -> Self {
+        Self {
+            agy: true,
+            ..Self::any(AdapterKind::Gemini, id)
+        }
+    }
+
+    /// Gemini through the Google subscription (agy), which calls its tools over MCP.
+    pub fn is_agy(&self) -> bool {
+        self.agy
+    }
+
+    /// The model name agy is asked to run (its id from the catalog).
+    pub fn agy_model_id(&self) -> String {
+        match &self.spec {
+            ModelSpec::Iden(iden) => iden.model_name.to_string(),
+            ModelSpec::Target(target) => target.model.model_name.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// The agy work directory, tools and handler (see [`agy`]).
+    pub fn with_agy(
+        mut self,
+        cwd: std::path::PathBuf,
+        tools: Vec<serde_json::Value>,
+        handler: std::sync::Arc<dyn agy_mcp::ToolHandler>,
+    ) -> Self {
+        self.agy_cwd = cwd;
+        self.agy_tools = tools;
+        self.agy_handler = Some(handler);
+        self
     }
 
     pub fn ollama(id: impl Into<String>) -> Self {
@@ -581,6 +645,10 @@ impl Model {
             vision: true,
             cache_key: false,
             claude: false,
+            agy: false,
+            agy_cwd: std::path::PathBuf::new(),
+            agy_tools: Vec::new(),
+            agy_handler: None,
         }
     }
 
@@ -602,6 +670,10 @@ impl Model {
             vision: true,
             cache_key: false,
             claude: false,
+            agy: false,
+            agy_cwd: std::path::PathBuf::new(),
+            agy_tools: Vec::new(),
+            agy_handler: None,
         }
     }
 
@@ -672,6 +744,9 @@ impl Client {
 
     /// Streams one assistant turn. Errors arrive in-band as `Err`.
     pub fn stream(&self, model: &Model, ctx: &Context) -> EventStream {
+        if model.agy {
+            return agy::stream(model, ctx);
+        }
         let client = self.inner.clone();
         let spec = model.spec.clone();
         let claude = match (&spec, model.claude) {
@@ -1087,6 +1162,10 @@ impl Accum {
             vision: true,
             cache_key: false,
             claude: false,
+            agy: false,
+            agy_cwd: std::path::PathBuf::new(),
+            agy_tools: Vec::new(),
+            agy_handler: None,
         }
         .cost(self.usage);
         events.push(Event::Done {

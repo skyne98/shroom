@@ -59,11 +59,18 @@ impl Entry {
         self.env.is_empty()
             || self.key_env().is_some()
             || (self.provider == "anthropic" && crate::claude::active())
+            || (self.provider == crate::agy::PROVIDER && crate::agy::signed_in())
     }
 
     /// A ready-to-call model: native genai adapter where one exists,
     /// otherwise the provider's OpenAI-compatible endpoint.
     pub fn model(&self) -> Option<Model> {
+        if self.provider == crate::agy::PROVIDER {
+            let mut model = Model::agy(self.id.clone());
+            model.vision = self.vision;
+            model.price = self.price;
+            return Some(model);
+        }
         let native = match self.provider.as_str() {
             "deepseek" => Some(AdapterKind::DeepSeek),
             "anthropic" => Some(AdapterKind::Anthropic),
@@ -196,6 +203,38 @@ impl Catalog {
     pub fn with_local(mut self, path: &Path) -> Self {
         if let Some(local) = Self::load(path) {
             self.entries.extend(local.entries);
+        }
+        self
+    }
+
+    /// The Gemini subscription models agy offers, from its own list (`agy
+    /// models` output). Only when agy is signed in. Context comes from the
+    /// Gemini API entry of the same family when models.dev has one.
+    pub fn with_agy(self, agy_output: &str) -> Self {
+        if !crate::agy::signed_in() {
+            return self;
+        }
+        self.with_agy_models(&crate::agy::models(agy_output))
+    }
+
+    /// Adds one subscription entry per (id, name), without checking the login.
+    pub fn with_agy_models(mut self, models: &[(String, String)]) -> Self {
+        for (id, name) in models {
+            let (id, name) = (id.clone(), name.clone());
+            self.entries.push(Entry {
+                provider: crate::agy::PROVIDER.into(),
+                provider_name: crate::agy::PROVIDER_NAME.into(),
+                id,
+                name,
+                env: Vec::new(),
+                api: None,
+                efforts: Vec::new(),
+                context: 1_000_000,
+                output: 64_000,
+                price: None,
+                passback: false,
+                vision: true,
+            });
         }
         self
     }

@@ -124,6 +124,22 @@ pub async fn fetch_at(
             let body = get(&format!("{base}/credits"), Some(key), &[]).await?;
             Ok(parse_openrouter(&body))
         }
+        // agy owns the Gemini login: its quota listener answers while a session
+        // is open, so the read opens one (see agy::quota_summary).
+        crate::agy::PROVIDER => {
+            let cwd = std::env::temp_dir().join("shroom-agy-quota");
+            std::fs::create_dir_all(&cwd).map_err(|err| err.to_string())?;
+            let tools = crate::agy::js_tools(
+                "Quota read: no program runs.",
+                serde_json::json!({"type": "object"}),
+            );
+            let handler = std::sync::Arc::new(NoTools);
+            let lane = crate::agy::open_lane(&cwd, crate::agy::PROVIDER_MODEL, tools, handler)
+                .await
+                .map_err(|err| err.message)?;
+            let buckets = crate::agy::quota_summary(lane.pid()).await?;
+            Ok(crate::agy::plan_usage(&buckets))
+        }
         other => Err(format!("no usage endpoint for {other} yet")),
     }
 }
@@ -325,6 +341,25 @@ pub fn words(ms: u64) -> String {
     format!("{days} days")
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// Answers no call: the quota read only needs agy's session to be open.
+struct NoTools;
+
+impl crate::agy_mcp::ToolHandler for NoTools {
+    fn call(
+        &self,
+        _name: &str,
+        _arguments: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+        Box::pin(async { String::from("error: no tools during a quota read") })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,10 +448,4 @@ mod tests {
         let err = fetch_at("moonshot", None, None).await.unwrap_err();
         assert!(err.contains("no usage endpoint for moonshot"), "{err}");
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
