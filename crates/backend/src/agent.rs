@@ -179,6 +179,13 @@ pub struct Run {
     pub turns: usize,
 }
 
+/// The js tool as agy sees it over MCP: the same name, description and schema
+/// the model gets natively, so the two paths cannot drift apart.
+pub fn js_mcp_tools() -> Vec<serde_json::Value> {
+    let tool = js_tool();
+    shroom_ai::agy::js_tools(&tool.description, tool.parameters)
+}
+
 fn js_tool() -> Tool {
     Tool::new(
         "js",
@@ -719,6 +726,16 @@ impl Agent {
             jobs: self.jobs.clone(),
             ..shroom_js::Limits::default()
         };
+        // The engine checks this flag at every step, so a cancelled program
+        // stops instead of running on after its future was dropped.
+        // The interrupt handler asks the token itself: a task could not run
+        // while the engine's CPU loop holds its thread, and the select below
+        // never sees the cancel before the loop ends.
+        let token = cancel.clone();
+        let limits = shroom_js::Limits {
+            stop: Some(Arc::new(move || token.is_cancelled())),
+            ..limits
+        };
         let run = shroom_js::run_with(&code, &self.cwd, limits, log, self.host.clone());
         let started = std::time::Instant::now();
         let outcome = tokio::select! {
@@ -772,6 +789,19 @@ impl Agent {
             }
         }
         ran
+    }
+
+    /// Runs one js program for an outside caller (the Gemini subscription's
+    /// agy, which calls shroom's tools over MCP). Returns the text agy shows
+    /// the model. Images the program showed are not sent: MCP text results
+    /// carry text only.
+    pub async fn js(
+        &self,
+        arguments: &Value,
+        updates: &UnboundedSender<Update>,
+        cancel: &CancellationToken,
+    ) -> String {
+        self.program("js", arguments, updates, cancel).await.text
     }
 
     /// Where long program output is saved: `$TMPDIR/shroom-output`.
@@ -1035,6 +1065,73 @@ pub fn program_title(name: &str, arguments: &Value, code: &str) -> String {
 
 fn send(updates: &UnboundedSender<Update>, update: Update) {
     let _ = updates.send(update);
+}
+
+/// Runs agy's calls to shroom's js tool. agy keeps the conversation, so each
+/// call is one program on the chat's agent: same cwd, limits and jobs.
+///
+/// Agent futures are not Send (the JS engine holds non-Send state), so each
+/// call runs on its own current-thread runtime in a blocking thread, the way
+/// subagents do. The handler itself only passes messages, which keeps its
+/// future Send for agy's server.
+pub struct JsTool {
+    /// Set once the turn's agent exists: the handler is needed to build the
+    /// model, and the model to build the agent.
+    agent: Arc<std::sync::OnceLock<Arc<Agent>>>,
+    cancel: CancellationToken,
+}
+
+impl JsTool {
+    /// A handler whose agent is filled in by [`JsTool::bind`].
+    pub fn new(cancel: CancellationToken) -> (Self, Arc<std::sync::OnceLock<Arc<Agent>>>) {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        (
+            Self {
+                agent: slot.clone(),
+                cancel,
+            },
+            slot,
+        )
+    }
+}
+
+impl shroom_ai::agy_mcp::ToolHandler for JsTool {
+    fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+        if name != "js" {
+            let text = format!("error: unknown tool {name}");
+            return Box::pin(async move { text });
+        }
+        let Some(agent) = self.agent.get().cloned() else {
+            return Box::pin(async { "error: the agent is not ready yet".to_string() });
+        };
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let job = move || {
+                let text = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(async {
+                        // The chat already shows agy's calls; a program's live
+                        // updates have nowhere to go from here, so they are dropped.
+                        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                        agent.js(&arguments, &updates, &cancel).await
+                    }),
+                    Err(err) => format!("error: cannot start the js runtime: {err}"),
+                };
+                let _ = reply.send(text);
+            };
+            tokio::task::spawn_blocking(job);
+            answer
+                .await
+                .unwrap_or_else(|_| "error: the js program was lost".to_string())
+        })
+    }
 }
 
 #[cfg(test)]

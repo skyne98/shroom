@@ -96,6 +96,10 @@ pub struct Outcome {
 pub const MAX_SHOWN: usize = 10;
 
 pub struct Limits {
+    /// Answers whether the caller asked the program to stop; the engine's
+    /// interrupt check reads it at every step. Dropping the future alone
+    /// cannot stop a CPU loop: the engine keeps running on its thread.
+    pub stop: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub timeout: Duration,
     pub memory: usize,
     /// `write` and `edit` refuse (`sh` still runs: this guards mistakes,
@@ -112,6 +116,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            stop: None,
             timeout: Duration::from_secs(600),
             memory: 256 << 20,
             read_only: false,
@@ -191,6 +196,11 @@ pub async fn run(code: &str, cwd: &Path, limits: Limits, log: UnboundedSender<Ca
 }
 
 /// [`run`] with the host's functions available as globals.
+/// Whether the caller asked the program to stop.
+fn stopped(limits: &Limits) -> bool {
+    limits.stop.as_ref().is_some_and(|stop| stop())
+}
+
 pub async fn run_with(
     code: &str,
     cwd: &Path,
@@ -219,7 +229,9 @@ pub async fn run_with(
     let (out, error) = match result {
         Ok(Ok((out, value))) => (join(&out, value.as_deref()), None),
         Ok(Err((out, err))) => {
-            let err = if err.contains("interrupted") {
+            let err = if err.contains("interrupted") && stopped(&limits) {
+                "stopped by the user".to_string()
+            } else if err.contains("interrupted") {
                 format!("stopped after {secs}s: the program never finished (endless loop?)")
             } else {
                 err
@@ -444,8 +456,11 @@ async fn execute(
     runtime.set_memory_limit(limits.memory).await;
     // CPU loops never yield to the tokio timeout; the interrupt handler stops them.
     let deadline = Instant::now() + limits.timeout;
+    let stop = limits.stop.clone();
     runtime
-        .set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)))
+        .set_interrupt_handler(Some(Box::new(move || {
+            Instant::now() > deadline || stop.as_ref().is_some_and(|stop| stop())
+        })))
         .await;
     let context = AsyncContext::full(&runtime)
         .await

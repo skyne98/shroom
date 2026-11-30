@@ -504,8 +504,22 @@ impl Agents {
                 }
                 (None, false) => None,
             };
-            let agent = match (spec.resolve)(&info.model) {
+            // A subscription model calls the js tool over MCP: its handler is
+            // bound to this run's agent once that agent exists.
+            let (agent, js_slot) = match (spec.resolve)(&info.model) {
                 Some((model, window)) => {
+                    let (js, bound) = crate::JsTool::new(cancel.clone());
+                    let model = if model.is_agy() {
+                        model.with_agy(
+                            worktree
+                                .as_ref()
+                                .map_or_else(|| spec.cwd.clone(), |tree| tree.path.clone()),
+                            crate::js_mcp_tools(),
+                            std::sync::Arc::new(js),
+                        )
+                    } else {
+                        model
+                    };
                     let mut agent = Agent::new(model)
                         .effort(spec.effort)
                         .cwd(
@@ -530,7 +544,7 @@ impl Agents {
                     agent.confine = worktree.is_some();
                     agent.max_turns = Some(CHILD_TURNS);
                     agent.jobs = child.jobs.clone();
-                    agent
+                    (agent, Some(bound))
                 }
                 None => {
                     self.finish(
@@ -545,6 +559,10 @@ impl Agents {
                     return;
                 }
             };
+            let agent = std::sync::Arc::new(agent);
+            if let Some(slot) = js_slot {
+                let _ = slot.set(agent.clone());
+            }
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let forward = {
                 let agents = self.clone();
