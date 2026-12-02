@@ -1314,7 +1314,8 @@ struct Cache {
 /// What a click on a screen row does.
 #[derive(Clone)]
 enum Hit {
-    Copy(String),
+    /// A code panel's head: a click copies its code.
+    Copy(layout::Copy),
     /// An image preview: a click opens the image.
     Open(PathBuf),
     /// A folded run of finished work: a click opens or closes it.
@@ -1566,6 +1567,14 @@ pub struct Chat {
     /// Pointer-hover targets by the client's element id; the highlights
     /// fade toward them in `frame_at`.
     hover_targets: HashMap<u64, bool>,
+    /// Screen row of the last frame the pointer is over, when it is one that
+    /// does something on a click: a folded run or a code panel's head.
+    hovered: Option<usize>,
+    /// The row under the pointer itself (a code panel lights its button for
+    /// the whole block, not only the head).
+    pointer: Option<usize>,
+    /// Rows of every code panel with a copy button, and the row of its head.
+    copy_panels: Vec<(std::ops::Range<usize>, usize)>,
     /// The window's Material components: state layers, ripples, shapes.
     controls: motion::Controls,
     /// Last frame's transcript: first content row shown, top padding rows,
@@ -1698,6 +1707,9 @@ impl Chat {
             effort_open: false,
             input_room: 0,
             hover_targets: HashMap::new(),
+            hovered: None,
+            pointer: None,
+            copy_panels: Vec::new(),
             controls: motion::Controls::default(),
             shown_from: (0, 0),
             tail_rows: Vec::new(),
@@ -1947,6 +1959,48 @@ impl Chat {
     }
 
     /// The pointer entered (or left) element `id`; its highlight fades.
+    /// The pointer at a screen row of the last frame. Rows that do something
+    /// on a click lean toward the accent while it is over them; returns
+    /// whether the highlight changed, so a client redraws only then.
+    pub fn hover_row(&mut self, row: usize) -> bool {
+        let before = self.look();
+        self.pointer = Some(row);
+        self.hovered = self.target_at(row);
+        before != self.look()
+    }
+
+    /// What the hover paints: the lifted row, and whether the pointer is on
+    /// that row itself (false while it is on the rest of a code panel, which
+    /// lifts the button without pointing at the head that copies).
+    fn look(&self) -> (Option<usize>, bool) {
+        let on = self.hovered.is_some() && self.pointer == self.hovered;
+        (self.hovered, on)
+    }
+
+    /// What a row of the last frame highlights: itself when a click there does
+    /// something, the head of its code panel when it is inside one.
+    fn target_at(&self, row: usize) -> Option<usize> {
+        if self.mode != Mode::Chat {
+            return None;
+        }
+        match self.hits.get(row).and_then(Option::as_ref) {
+            Some(Hit::Copy(_) | Hit::Unfold(_)) => return Some(row),
+            _ => {}
+        }
+        self.copy_panels
+            .iter()
+            .find(|(rows, _)| rows.contains(&row))
+            .map(|(_, head)| *head)
+    }
+
+    /// The pointer left: no row is under it any more.
+    pub fn unhover(&mut self) -> bool {
+        let before = self.look();
+        self.pointer = None;
+        self.hovered = None;
+        before != self.look()
+    }
+
     pub fn hover(&mut self, id: u64, on: bool) {
         self.hover_targets.insert(id, on);
     }
@@ -2155,6 +2209,9 @@ impl Chat {
     /// Positive = older content. Wheel and trackpad land here.
     pub fn scroll_by(&mut self, rows: isize) {
         self.scroll = self.scroll.saturating_add_signed(rows).min(self.max_scroll);
+        // The rows under the pointer moved: nothing is hovered until it does.
+        self.hovered = None;
+        self.pointer = None;
     }
 
     /// The mouse wheel or touchpad, in rows (> 0 is up), exactly as the
@@ -2216,7 +2273,7 @@ impl Chat {
             return Outcome::Redraw;
         }
         match hit {
-            Some(Hit::Copy(code)) => return self.copied(code),
+            Some(Hit::Copy(copy)) => return self.copied(copy.code),
             Some(Hit::Open(path)) => return Outcome::Open(path),
             Some(Hit::Unfold(key)) => {
                 let doc = self.client.app().selected().map_or(0, |doc| doc.id);
@@ -5098,13 +5155,30 @@ impl Chat {
                     }
                 }
             }
-            let live = tail
+            let live = tail.copies.into_iter().map(|mut copy| {
+                copy.row += stored + gap;
+                copy
+            });
+            self.copy_panels = cache
+                .laid
                 .copies
-                .into_iter()
-                .map(|(row, code)| (row + stored + gap, code));
-            for (row, code) in cache.laid.copies.iter().cloned().chain(live) {
+                .iter()
+                .filter_map(|copy| {
+                    let panel = cache.laid.panels.iter().find(|(rows, _, kind)| {
+                        *kind == layout::Panel::Code && rows.start == copy.row
+                    })?;
+                    ((start..end).contains(&copy.row)).then(|| {
+                        (
+                            pad + panel.0.start - start..pad + panel.0.end - start,
+                            pad + copy.row - start,
+                        )
+                    })
+                })
+                .collect();
+            for copy in cache.laid.copies.iter().cloned().chain(live) {
+                let row = copy.row;
                 if (start..end).contains(&row) {
-                    hits[pad + row - start] = Some(Hit::Copy(code));
+                    hits[pad + row - start] = Some(Hit::Copy(copy));
                 }
             }
             // Folded rows of stored turns open on click (the turn in flight
@@ -5113,6 +5187,23 @@ impl Chat {
                 if (start..end).contains(&row) {
                     hits[pad + row - start] = Some(Hit::Unfold(key));
                 }
+            }
+            // The pointer's target: a folded run lifts its mark into the
+            // accent, a code panel lights its copy button. A row that no
+            // longer does anything (it moved under the pointer) lets go.
+            match self.hovered.and_then(|row| hits.get(row)?.clone()) {
+                Some(Hit::Unfold(_)) => {
+                    if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
+                        layout::hover_row(row);
+                    }
+                }
+                Some(Hit::Copy(copy)) => {
+                    if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
+                        layout::hover_copy(row, copy.cols.clone());
+                    }
+                }
+                Some(_) => self.hovered = None,
+                None => {}
             }
         }
 
@@ -5722,8 +5813,17 @@ impl Chat {
             if chat && self.failed.is_some() && self.failed == viewed && !typing {
                 items.push("enter continue");
             }
-            if chat && self.editor.selection().is_some() {
+            if chat && (self.picked.is_some() || self.editor.selection().is_some()) {
                 items.push("ctrl+c copy");
+            }
+            // What a click would do, while the pointer is over a target.
+            match self.hovered.and_then(|row| self.hits.get(row)?.clone()) {
+                Some(Hit::Unfold(_)) => items.push("click opens · ctrl+o all"),
+                // The button lights from the whole block; only its head copies.
+                Some(Hit::Copy(_)) if self.pointer == self.hovered => {
+                    items.push("click copies the code");
+                }
+                _ => {}
             }
             if chat && !self.attached.is_empty() && !typing {
                 items.push("backspace removes image");
@@ -5974,6 +6074,127 @@ mod tests {
                 .flatten()
                 .all(|run| run.paint.bg != Some(crate::NIGHT.select)),
             "no stale highlight"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pointer_lifts_the_row_it_is_over() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&sample())
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let line =
+            |row: &crate::layout::Row| row.iter().map(|run| run.text.as_str()).collect::<String>();
+        let frame = chat.frame(80, 24);
+        let at = frame
+            .rows
+            .iter()
+            .position(|row| line(row).starts_with("▸ read config"))
+            .expect("folded");
+        let prompt = frame
+            .rows
+            .iter()
+            .position(|row| line(row).contains("which resolver?"))
+            .expect("prompt shown");
+        // The pointer arrives: the row gets a band and its mark the accent.
+        assert!(chat.hover_row(at), "a click target lights up");
+        let frame = chat.frame(80, 24);
+        let row = &frame.rows[at];
+        assert_eq!(row[0].text, "▸ ");
+        assert_eq!(row[0].paint.fg, crate::NIGHT.accent, "the mark lights up");
+        assert!(
+            row.iter()
+                .all(|run| run.paint.bg == Some(crate::NIGHT.surface)),
+            "a band under it: {row:?}"
+        );
+        // The same row: nothing to redraw.
+        assert!(!chat.hover_row(at));
+        // A row that does nothing on a click lets go of the band.
+        assert!(chat.hover_row(prompt), "the highlight moves off");
+        assert_eq!(chat.hovered, None);
+        assert!(!chat.hover_row(prompt), "and settles");
+        let frame = chat.frame(80, 24);
+        assert!(
+            frame.rows[at]
+                .iter()
+                .all(|run| run.paint.bg != Some(crate::NIGHT.surface)),
+            "the band is gone"
+        );
+        assert!(!chat.unhover(), "nothing was hovered");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_code_panel_lights_its_copy_button_under_the_pointer() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("show me"),
+            "Here:\n\n```sh\ncargo test\ncargo fmt\n```\n"
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let line =
+            |row: &crate::layout::Row| row.iter().map(|run| run.text.as_str()).collect::<String>();
+        let frame = chat.frame(80, 24);
+        let at = frame
+            .rows
+            .iter()
+            .position(|row| line(row).contains("cargo test"))
+            // The header is the row above the first code line.
+            .map(|row| row - 1)
+            .expect("the panel is shown");
+        let dim = frame.rows[at]
+            .iter()
+            .position(|run| run.text == "copy")
+            .expect("a mouse client labels the button");
+        assert_eq!(frame.rows[at][dim].paint.bg, Some(crate::NIGHT.surface));
+        // Hover: the two spaces around the word become one chip.
+        assert!(chat.hover_row(at));
+        let frame = chat.frame(80, 24);
+        let chip = &frame.rows[at];
+        assert_eq!(
+            chip.iter()
+                .filter(|run| run.text == "copy")
+                .map(|run| run.paint)
+                .collect::<Vec<_>>(),
+            [crate::layout::Paint::fg(crate::NIGHT.bg)
+                .on(crate::NIGHT.accent)
+                .bold()],
+            "the button lights: {chip:?}"
+        );
+        // The whole block lights the button, not only the head: the highlight
+        // stays on the head, and only the hint under it changes.
+        let code = at + 1;
+        assert!(chat.hover_row(code));
+        assert_eq!(chat.pointer, Some(code));
+        let frame = chat.frame(80, 24);
+        let hint: String = frame.rows[frame.status]
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert!(!hint.contains("copies the code"), "{hint}");
+        let frame = chat.frame(80, 24);
+        assert!(
+            frame.rows[at]
+                .iter()
+                .any(|run| run.text == "copy" && run.paint.bg == Some(crate::NIGHT.accent)),
+            "the head's button stays lit: {:?}",
+            frame.rows[at]
+        );
+        // A click on a code line selects text, it does not copy the block.
+        let selected = chat.click(code, 45, 1, super::Mods::default());
+        assert!(!matches!(selected, super::Outcome::Copy(_)), "{selected:?}");
+        // A click on the head copies, hovered or not.
+        let outcome = chat.click(at, 70, 1, super::Mods::default());
+        assert!(
+            matches!(outcome, super::Outcome::Copy(ref code) if code == "cargo test\ncargo fmt"),
+            "{outcome:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

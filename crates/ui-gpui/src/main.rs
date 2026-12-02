@@ -526,6 +526,15 @@ impl Root {
 
     fn on_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
+            // Merely moving: the row under the pointer lifts, a code panel
+            // lights its copy button.
+            let changed = match self.cell_at(event.position.x, event.position.y) {
+                Some((row, _)) => self.chat.hover_row(row),
+                None => self.chat.unhover(),
+            };
+            if changed {
+                cx.notify();
+            }
             return;
         }
         let changed = match self.text_at(event.position.x, event.position.y, window) {
@@ -751,7 +760,13 @@ fn text_run(text: &str, paint: Paint) -> TextRun {
     // Cards draw prompt and code backgrounds; the cells keep only marks
     // that are not panel fill (selection, inline highlights). Typed text is
     // the text field's (`m3_text_field::input_row`).
-    let background = paint.bg.filter(|bg| *bg != NIGHT.surface).map(color);
+    // The pointer's band: a state layer over the pane, as M3 lifts a list
+    // item (the terminal paints the band itself).
+    let background = if paint.hover {
+        Some(color(shroom_ui::motion::mix(PANE, M3.on_surface, 0.08)))
+    } else {
+        paint.bg.filter(|bg| *bg != NIGHT.surface).map(color)
+    };
     let fg = color(paint.fg);
     TextRun {
         len: text.len(),

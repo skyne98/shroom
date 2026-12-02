@@ -74,3 +74,18 @@ A new binary on disk (`nixos-rebuild switch`, `cargo build`) is picked up on its
 own: shroom watches the file it was started from, and once nothing is running
 and the prompt is empty it replaces itself with the new one, on the same
 session.
+
+## Mouse
+
+Both frontends take the pointer the same way, since the frame carries the
+targets:
+
+- a folded step lifts to a band under the pointer, its mark in the accent;
+  a click opens the run it belongs to (another click on the `▾` header folds
+  it back), ctrl+o opens every run;
+- a code panel lights its `copy` button from anywhere over the block; clicking
+  the head copies the code (the terminal sends it as OSC 52, so it works over
+  ssh), clicking the code itself selects a line;
+- dragging selects transcript text, ctrl+c copies the selection; the wheel
+  scrolls what is under it. In a terminal, shift+drag still selects the
+  terminal's own way.

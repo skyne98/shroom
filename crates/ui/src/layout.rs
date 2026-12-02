@@ -35,6 +35,9 @@ pub enum Face {
 pub struct Paint {
     pub fg: u32,
     pub bg: Option<u32>,
+    /// A hover band, not panel fill: the terminal paints the bg, the window
+    /// its own state layer over the pane (fill there is the card behind it).
+    pub hover: bool,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -47,6 +50,7 @@ impl Paint {
         Self {
             fg,
             bg: None,
+            hover: false,
             bold: false,
             italic: false,
             underline: false,
@@ -193,6 +197,69 @@ pub fn width(row: &[Run]) -> usize {
 
 /// Inline code's plate in the window (a warm wash of the code colour).
 pub const CODE_WASH: u32 = 0x26231c;
+
+/// The pointer is over a folded run's row: a band, the mark in the accent.
+pub fn hover_row(row: &mut Row) {
+    let mut mark = true;
+    for run in row.iter_mut() {
+        run.paint.bg = Some(NIGHT.surface);
+        run.paint.hover = true;
+        // The mark ("▸ ", "▾ ") leads the row.
+        if mark && !run.text.trim().is_empty() {
+            run.paint.fg = NIGHT.accent;
+            run.paint.bold = true;
+            mark = false;
+        }
+    }
+}
+
+/// The pointer is over a code panel's head: its copy button lit, like a
+/// pressed chip.
+pub fn hover_copy(row: &mut Row, cols: Range<usize>) {
+    paint_cols(row, cols, Paint::fg(NIGHT.bg).on(NIGHT.accent).bold());
+}
+
+/// Recolour cells `cols` of `row`, splitting the runs it cuts through.
+pub fn paint_cols(row: &mut Row, cols: Range<usize>, paint: Paint) {
+    let mut at = 0;
+    let mut out = Vec::with_capacity(row.len() + 2);
+    for part in row.drain(..) {
+        let span = part.text.width();
+        let (start, end) = (at, at + span);
+        at = end;
+        if end <= cols.start || start >= cols.end || cols.start >= cols.end {
+            out.push(part);
+            continue;
+        }
+        let from = cols.start.saturating_sub(start).min(span);
+        let to = cols.end.saturating_sub(start).min(span);
+        let (head, rest) = split_cells(&part.text, from);
+        let (inside, tail) = split_cells(rest, to - from);
+        if !head.is_empty() {
+            out.push(run(head.to_string(), part.paint));
+        }
+        if !inside.is_empty() {
+            out.push(run(inside.to_string(), paint));
+        }
+        if !tail.is_empty() {
+            out.push(run(tail.to_string(), part.paint));
+        }
+    }
+    *row = out;
+}
+
+/// `text` cut at `cells` columns: the prefix that fits, and the rest.
+fn split_cells(text: &str, cells: usize) -> (&str, &str) {
+    let mut used = 0;
+    for (at, ch) in text.char_indices() {
+        let wide = ch.width().unwrap_or(0);
+        if used + wide > cells {
+            return text.split_at(at);
+        }
+        used += wide;
+    }
+    text.split_at(text.len())
+}
 
 pub fn ink(ink: Ink) -> Paint {
     match ink {
@@ -349,12 +416,23 @@ pub(crate) fn clip(text: &str, cells: usize) -> String {
     text[..end].to_string()
 }
 
+/// A code panel's head: where its copy button sits, and the code it copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copy {
+    /// Screen row of the panel's header.
+    pub row: usize,
+    /// Cells of the button on that row, at its right end.
+    pub cols: Range<usize>,
+    /// The code as written in the panel.
+    pub code: String,
+}
+
 /// Laid-out rows plus where the code blocks are, for click-to-copy.
 #[derive(Default)]
 pub struct Laid {
     pub rows: Vec<Row>,
-    /// (header row index, code source) for every code panel.
-    pub copies: Vec<(usize, String)>,
+    /// Every code panel's copy button, in screen rows.
+    pub copies: Vec<Copy>,
     /// Every image preview: where its cells are, for clients that draw the
     /// real picture over them.
     pub images: Vec<Picture>,
@@ -407,12 +485,10 @@ pub struct Picture {
 impl Laid {
     fn extend(&mut self, other: Laid) {
         let offset = self.rows.len();
-        self.copies.extend(
-            other
-                .copies
-                .into_iter()
-                .map(|(row, code)| (row + offset, code)),
-        );
+        self.copies.extend(other.copies.into_iter().map(|mut copy| {
+            copy.row += offset;
+            copy
+        }));
         self.images
             .extend(other.images.into_iter().map(|mut picture| {
                 picture.row += offset;
@@ -1369,7 +1445,7 @@ pub fn answer_rows(text: &str, width: usize, copy: Option<&str>) -> Laid {
                 .iter()
                 .position(|block| !block.code)
                 .map_or(blocks.len(), |offset| index + offset);
-            let (panel, code) = code_panel(&blocks[index..end], width, index == 0, copy);
+            let (panel, code, button) = code_panel(&blocks[index..end], width, index == 0, copy);
             let outside = 2
                 + blocks[index].indent
                 + 2 * blocks[index]
@@ -1377,7 +1453,13 @@ pub fn answer_rows(text: &str, width: usize, copy: Option<&str>) -> Laid {
                     .iter()
                     .take_while(|span| is_bar(span))
                     .count();
-            laid.copies.push((rows.len(), code));
+            if let Some(cols) = button {
+                laid.copies.push(Copy {
+                    row: rows.len(),
+                    cols,
+                    code,
+                });
+            }
             laid.panels.push((
                 rows.len()..rows.len() + panel.len(),
                 outside..width,
@@ -1488,13 +1570,14 @@ pub fn answer_rows(text: &str, width: usize, copy: Option<&str>) -> Laid {
 }
 
 /// One fenced block as a panel: language label row, then the code lines,
-/// numbered when there are 3+. Wrapped lines hang under the code.
+/// numbered when there are 3+. Wrapped lines hang under the code. The third
+/// value is the copy button's cells on the header row, for a mouse client.
 fn code_panel(
     blocks: &[Block],
     width: usize,
     first: bool,
     copy: Option<&str>,
-) -> (Vec<Row>, String) {
+) -> (Vec<Row>, String, Option<Range<usize>>) {
     let surface = Paint::fg(NIGHT.text).on(NIGHT.surface);
     let bars = blocks[0]
         .spans
@@ -1528,6 +1611,7 @@ fn code_panel(
     head.push(run(format!(" {label}"), DIM.on(NIGHT.surface).italic()));
     rows.extend(wrap(head, blank.clone(), Row::new(), width, Some(surface)));
     // Right-aligned click target in the header, carved out of the fill.
+    let mut button = None;
     if let Some(label) = copy
         && let Some(fill) = rows[0].pop()
     {
@@ -1537,6 +1621,9 @@ fn code_panel(
             rows[0].push(run(" ".repeat(room - need), surface));
             rows[0].push(run(label, Paint::fg(NIGHT.dim).on(NIGHT.surface)));
             rows[0].push(run(" ", surface));
+            // A chip of the word between two spaces, at the row's end.
+            let end = crate::layout::width(&rows[0]);
+            button = Some(end.saturating_sub(label.width() + 2)..end);
         } else {
             rows[0].push(fill);
         }
@@ -1571,7 +1658,7 @@ fn code_panel(
             .collect();
         rows.extend(wrap(first, hang, body, width, Some(surface)));
     }
-    (rows, source)
+    (rows, source, button)
 }
 
 /// One visual row of the prompt and how its cells map back to the text.
@@ -2017,17 +2104,17 @@ mod tests {
     fn code_header_is_a_copy_target() {
         let laid = answer_rows("hi\n\n```py\na = 1\nb = 2\n```\n", 40, Some("copy"));
         assert_eq!(laid.copies.len(), 1);
-        let (row, code) = &laid.copies[0];
+        let copy = &laid.copies[0];
+        let (row, code) = (copy.row, copy.code.clone());
         assert_eq!(code, "a = 1\nb = 2");
-        let header: String = laid.rows[*row]
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect();
+        // The button is the two spaces around the word, at the row's end.
+        assert_eq!(copy.cols, 34..40);
+        let header: String = laid.rows[row].iter().map(|run| run.text.as_str()).collect();
         assert!(
             header.contains("py") && header.trim_end().ends_with("copy"),
             "{header:?}"
         );
-        assert_eq!(super::width(&laid.rows[*row]), 40);
+        assert_eq!(super::width(&laid.rows[row]), 40);
     }
 
     #[test]

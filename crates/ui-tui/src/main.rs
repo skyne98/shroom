@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::supports_keyboard_enhancement;
@@ -215,12 +216,13 @@ fn main() -> std::io::Result<()> {
             shroom_ui::cli::Resume::Session(id) => chat.session(id),
         };
     }
-    let mut chat = chat.with_startup_prompt();
+    let mut chat = chat.with_mouse().with_startup_prompt();
     let mut terminal = ratatui::init();
-    // Alternate scroll mode: the wheel arrives as ↑/↓ keys and mouse selection
-    // keeps working (mouse capture would break copy/paste).
-    print!("\x1b[?1007h");
     let mut out = std::io::stdout();
+    // Mouse reporting: hover and clicks on rows that do something, the wheel
+    // on what is under it. Selecting text is the chat's own (drag, ctrl+c
+    // copies); shift+drag is the terminal's.
+    let _ = execute!(out, EnableMouseCapture);
     // Pastes arrive as one event instead of a burst of keys (and Enter in a
     // pasted text no longer sends the prompt).
     let _ = execute!(out, EnableBracketedPaste);
@@ -235,8 +237,7 @@ fn main() -> std::io::Result<()> {
     if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableBracketedPaste);
-    print!("\x1b[?1007l");
+    let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     match quiet? {
         Exit::Quit => Ok(()),
@@ -271,11 +272,95 @@ fn restart(binary: &std::path::Path, session: Option<u64>) {
     eprintln!("shroom: cannot start {}: {err}", binary.display());
 }
 
+/// What a client does with an outcome: quit, copy, open, or nothing at all.
+fn apply(outcome: Outcome, chat: &mut Chat) -> Option<Exit> {
+    match outcome {
+        Outcome::Quit => return Some(Exit::Quit),
+        Outcome::Copy(text) => {
+            if let Err(err) = copy(&text) {
+                chat.notice(format!("copy failed: {err}"));
+            }
+        }
+        Outcome::Open(path) => {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        Outcome::Redraw => {}
+    }
+    None
+}
+
+/// Presses in a row, at the same cell: a terminal reports each press on its
+/// own, so clicking twice is what makes a double click.
+#[derive(Default)]
+struct Clicks {
+    last: Option<(std::time::Instant, (u16, u16), usize)>,
+}
+
+impl Clicks {
+    fn pressed(&mut self, column: u16, row: u16) -> usize {
+        let now = std::time::Instant::now();
+        let count = match self.last {
+            Some((then, at, count))
+                if at == (column, row)
+                    && count < 3
+                    && now.duration_since(then) < Duration::from_millis(400) =>
+            {
+                count + 1
+            }
+            _ => 1,
+        };
+        self.last = Some((now, (column, row), count));
+        count
+    }
+}
+
+/// A pointer event: hover, press, drag, release or wheel. Returns whether the
+/// screen has to be drawn again.
+fn pointer(
+    chat: &mut Chat,
+    event: &MouseEvent,
+    clicks: &mut Clicks,
+    exit: &mut Option<Exit>,
+) -> bool {
+    let (row, col) = (event.row as usize, event.column as usize);
+    match event.kind {
+        MouseEventKind::Moved => chat.hover_row(row),
+        MouseEventKind::Down(MouseButton::Left) => {
+            let count = clicks.pressed(event.column, event.row);
+            *exit = apply(chat.click(row, col, count, mods(event.modifiers)), chat);
+            true
+        }
+        MouseEventKind::Drag(MouseButton::Left) => chat.drag(row, col),
+        MouseEventKind::Up(MouseButton::Left) => {
+            // The selection stays picked (ctrl+c copies it); the row the
+            // pointer went down on may have moved, so let go of the hover.
+            let _ = chat.release();
+            chat.unhover();
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            chat.wheel(3.0);
+            true
+        }
+        MouseEventKind::ScrollDown => {
+            chat.wheel(-3.0);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Result<Exit> {
     let mut dirty = true;
     // The file we were started from, for a binary that replaces this one.
     let mut update = update::Watch::new();
     let mut told = false;
+    let mut clicks = Clicks::default();
+    let mut exit: Option<Exit> = None;
     // Keys that may be the start of a terminal reply, kept for a moment so the
     // rest of the reply can be dropped with them (see `stray_reply`).
     let mut held: Vec<Event> = Vec::new();
@@ -356,7 +441,23 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 continue;
             }
         }
-        'events: for ev in batch {
+        // The pointer is not part of a terminal's reply: take mouse events
+        // out before the burst is judged as one, and act on them first.
+        let mut keys = Vec::with_capacity(batch.len());
+        for ev in batch {
+            match ev {
+                Event::Mouse(mouse) => {
+                    if pointer(chat, &mouse, &mut clicks, &mut exit) {
+                        dirty = true;
+                    }
+                }
+                other => keys.push(other),
+            }
+        }
+        if let Some(exit) = exit.take() {
+            return Ok(exit);
+        }
+        'events: for ev in keys {
             match ev {
                 Event::Key(press) if press.kind == KeyEventKind::Press => {
                     let Some(key) = key(press.code) else {
@@ -376,21 +477,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     }
                     // Terminals report shift+tab as its own key, BackTab.
                     flags.shift |= press.code == KeyCode::BackTab;
-                    match chat.key(key, flags) {
-                        Outcome::Quit => return Ok(Exit::Quit),
-                        Outcome::Copy(text) => {
-                            if let Err(err) = copy(&text) {
-                                chat.notice(format!("copy failed: {err}"));
-                            }
-                        }
-                        Outcome::Open(path) => {
-                            let _ = std::process::Command::new("xdg-open")
-                                .arg(&path)
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
-                        }
-                        Outcome::Redraw => {}
+                    if let Some(exit) = apply(chat.key(key, flags), chat) {
+                        return Ok(exit);
                     }
                     dirty = true;
                 }
@@ -494,6 +582,17 @@ mod tests {
         text.chars()
             .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
             .collect()
+    }
+
+    #[test]
+    fn presses_in_a_row_count_up_like_a_mouse() {
+        let mut clicks = super::Clicks::default();
+        assert_eq!(clicks.pressed(4, 7), 1);
+        assert_eq!(clicks.pressed(4, 7), 2);
+        assert_eq!(clicks.pressed(4, 7), 3);
+        assert_eq!(clicks.pressed(4, 7), 1, "a fourth press starts over");
+        assert_eq!(clicks.pressed(5, 7), 1, "another cell");
+        assert_eq!(clicks.pressed(5, 7), 2);
     }
 
     #[test]
