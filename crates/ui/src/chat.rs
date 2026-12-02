@@ -23,6 +23,7 @@ use shroom_backend::{
 use shroom_client::Client;
 use shroom_core::Action;
 use shroom_core::DocId;
+use unicode_width::UnicodeWidthStr;
 
 use crate::command;
 use crate::editor::Editor;
@@ -238,6 +239,10 @@ const HINTS: usize = 4;
 const AGENT_CALLS: usize = 3;
 /// Dock rows per running subagent: its badge row and its newest call.
 const DOCK_ROWS: usize = 2;
+
+/// Queued steering messages shown above the prompt at most (older ones stay
+/// queued; a last row says how many are left).
+const QUEUED_ROWS: usize = 4;
 
 /// The transcript as the last frame showed it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1320,6 +1325,8 @@ enum Hit {
     Open(PathBuf),
     /// A folded run of finished work: a click opens or closes it.
     Unfold(usize),
+    /// A queued steering message: a click drops it from the queue.
+    Unqueue(String),
     /// Column ranges that act like pressing a key (status hints).
     Zones(Vec<Zone>),
     /// Prompt row, index into `Chat::input_map`.
@@ -2004,7 +2011,7 @@ impl Chat {
             return None;
         }
         match self.hits.get(row).and_then(Option::as_ref) {
-            Some(Hit::Copy(_) | Hit::Unfold(_)) => return Some(row),
+            Some(Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_)) => return Some(row),
             _ => {}
         }
         self.lights
@@ -2302,6 +2309,16 @@ impl Chat {
         match hit {
             Some(Hit::Copy(copy)) => return self.copied(copy.code),
             Some(Hit::Open(path)) => return Outcome::Open(path),
+            Some(Hit::Unqueue(text)) => {
+                if let Some(inbox) = &self.steer
+                    && let Ok(mut queue) = inbox.lock()
+                    && let Some(at) = queue.iter().position(|queued| *queued == text)
+                {
+                    queue.remove(at);
+                }
+                self.notice("✓ dropped the queued message");
+                return Outcome::Redraw;
+            }
             Some(Hit::Unfold(key)) => {
                 let doc = self.client.app().selected().map_or(0, |doc| doc.id);
                 // One click flips that step alone, whatever ctrl+o does.
@@ -2738,6 +2755,38 @@ impl Chat {
     }
 
     /// The dock: exactly DOCK_ROWS rows per running subagent of `doc`.
+    /// One queued steering message: its text dim and one row high, with the
+    /// × that drops it flush right while the pointer is on the row.
+    fn queued_row(&self, text: &str, cols: usize, hovered: bool) -> Row {
+        let text = text.replace('\n', " ");
+        let room = cols.saturating_sub(4 + 3);
+        let body = if text.width() > room {
+            format!("{}…", layout::clip(&text, room.saturating_sub(1)))
+        } else {
+            text
+        };
+        let fill = cols.saturating_sub(4 + body.width() + 3);
+        let (mark, paint) = if hovered {
+            ("×", Paint::fg(NIGHT.muted))
+        } else {
+            (" ", DIM)
+        };
+        vec![
+            run("  ❯ ", DIM),
+            run(body, DIM),
+            run(" ".repeat(fill), DIM),
+            run(format!(" {mark} "), paint),
+        ]
+    }
+
+    /// Steering messages the agent has not read yet, oldest first.
+    fn queued(&self) -> Vec<String> {
+        self.steer
+            .as_ref()
+            .and_then(|inbox| inbox.lock().ok().map(|queue| queue.clone()))
+            .unwrap_or_default()
+    }
+
     fn dock(&self, doc: DocId, width: usize) -> Vec<Row> {
         let mut rows = Vec::new();
         for segment in self.agent_rows(doc) {
@@ -4953,7 +5002,12 @@ impl Chat {
         let dock_shown = (dock_height.round() as usize).min(dock.len());
         // Attached images wait as one row of chips above the prompt.
         let chips = self.chips(width);
-        let viewport = rows.saturating_sub(2 + shown + dock_shown + usize::from(chips.is_some()));
+        // Steering messages the agent has not read yet: a row each, above the
+        // prompt, so what is queued is visible and can be dropped.
+        let queued = self.queued();
+        let queued_shown = queued.len().min(QUEUED_ROWS) + usize::from(queued.len() > QUEUED_ROWS);
+        let viewport = rows
+            .saturating_sub(2 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown);
 
         // An empty session: its welcome, as rows (the window draws its own
         // over them).
@@ -5233,6 +5287,11 @@ impl Chat {
                         layout::hover_copy(row, copy.cols.clone());
                     }
                 }
+                Some(Hit::Unqueue(_)) => {
+                    if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
+                        layout::hover_row(row);
+                    }
+                }
                 Some(_) => self.hovered = None,
                 None => {}
             }
@@ -5248,6 +5307,19 @@ impl Chat {
         let rule = screen.len();
         screen.push(vec![run("─".repeat(cols), Paint::fg(NIGHT.faint))]);
         hits.push(None);
+        for text in queued.iter().take(QUEUED_ROWS) {
+            let row = screen.len();
+            screen.push(self.queued_row(text, cols, self.hovered == Some(row)));
+            hits.push(Some(Hit::Unqueue(text.clone())));
+        }
+        if queued.len() > QUEUED_ROWS {
+            let more = queued.len() - QUEUED_ROWS;
+            screen.push(vec![run(
+                format!("  … {more} more queued"),
+                Paint::fg(NIGHT.muted),
+            )]);
+            hits.push(None);
+        }
         let chips_at = chips.is_some().then_some(screen.len());
         if let Some(chips) = chips {
             screen.push(chips);
@@ -5298,7 +5370,7 @@ impl Chat {
             .map(|hit| match hit {
                 None => Vec::new(),
                 Some(Hit::Input(_)) => vec![(0..cols, Cursor::Text)],
-                Some(Hit::Copy(_) | Hit::Open(_) | Hit::Unfold(_)) => {
+                Some(Hit::Copy(_) | Hit::Open(_) | Hit::Unfold(_) | Hit::Unqueue(_)) => {
                     vec![(0..cols, Cursor::Pointer)]
                 }
                 Some(Hit::Zones(zones)) => zones
@@ -7705,6 +7777,59 @@ mod motion_tests {
         assert_eq!(
             band(frames.last().unwrap().popup.as_ref().unwrap()),
             Some(NIGHT.select)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_queued_message_lists_above_the_prompt_and_drops_on_click() {
+        let (mut chat, dir) = chat();
+        let mut t = Instant::now();
+        chat.frame_at(COLS, ROWS, t);
+        let queue: shroom_backend::Inbox = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "first thing".to_string(),
+            "second thing".to_string(),
+        ]));
+        chat.steer = Some(queue.clone());
+        let before = chat.frame_at(COLS, ROWS, t);
+        let rows = text(&before);
+        let at = rows
+            .iter()
+            .position(|row| row.contains("first thing"))
+            .unwrap_or_else(|| panic!("the queue is listed: {rows:?}"));
+        assert!(
+            rows.iter().any(|row| row.contains("second thing")),
+            "every message gets a row: {rows:?}"
+        );
+        assert!(
+            !rows[at].contains('×'),
+            "no mark until the pointer: {:?}",
+            rows[at]
+        );
+        assert!(at > before.viewport, "queued rows sit under the transcript");
+
+        assert!(chat.hover_row(at), "the row takes the hover");
+        let rows = text(&chat.frame_at(COLS, ROWS, t));
+        assert!(
+            rows[at].contains('×'),
+            "the drop mark shows: {:?}",
+            rows[at]
+        );
+
+        chat.click(at, COLS - 2, 1, Mods::default());
+        assert_eq!(
+            *queue.lock().unwrap(),
+            ["second thing"],
+            "the click drops that message alone"
+        );
+        let rows = text(&chat.frame_at(COLS, ROWS, t));
+        assert!(
+            !rows.iter().any(|row| row.contains("first thing")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("second thing")),
+            "{rows:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
