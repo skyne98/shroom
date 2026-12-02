@@ -7,6 +7,8 @@ publish.workspace = true
 [dependencies]
 shroom-js = { path = "../js" }
 serde = { workspace = true }
+# Both front ends take the same flags; this crate holds them.
+clap = { workspace = true }
 serde_json = { workspace = true }
 shroom-core = { workspace = true }
 shroom-client = { workspace = true }

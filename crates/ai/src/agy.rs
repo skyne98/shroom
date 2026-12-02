@@ -1326,8 +1326,12 @@ pub const PROVIDER_MODEL: &str = "gemini-4-neon-high";
 /// model tokens. The answer is cached for the process.
 pub fn signed_in() -> bool {
     static SIGNED: LazyLock<bool> = LazyLock::new(|| {
-        std::process::Command::new("agy")
+        let mut command = std::process::Command::new("agy");
+        command
             .arg("models")
+            // Its progress lines are not the answer.
+            .stderr(std::process::Stdio::null());
+        crate::detach::detach(&mut command)
             .output()
             .map(|out| {
                 out.status.success() && !models(&String::from_utf8_lossy(&out.stdout)).is_empty()

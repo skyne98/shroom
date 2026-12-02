@@ -24,6 +24,7 @@ use m3_state::{TypeStyle, Ui};
 use std::ops::Range;
 use std::time::Duration;
 
+use clap::Parser;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, ExternalPaths, FocusHandle, Font,
     FontStyle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -70,9 +71,19 @@ const BUBBLE: u32 = M3.secondary_container;
 /// Code cards sit a step below the pane.
 const CODE_CARD: u32 = M3.surface_container_lowest;
 
+/// Where `Root` leaves what to start, and on which session, when a new binary
+/// lands: read by `main` once the window is gone.
+type Restart = std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, Option<u64>)>>>;
+
 struct Root {
     chat: Chat,
     focus: FocusHandle,
+    /// The file this process was started from, for a binary that replaces it.
+    update: Option<shroom_ui::update::Watch>,
+    /// Set when quitting into the new binary (see `Restart`).
+    restart: Restart,
+    /// The update notice has been shown.
+    told: bool,
     /// Width of one monospace cell at zoom 1, measured from the font.
     base_cell: Pixels,
     /// ctrl+= / ctrl+- / ctrl+0; saved across runs.
@@ -213,7 +224,12 @@ impl Root {
             .notice(format!("✓ zoom {:.0}% · ctrl+0 resets", self.zoom * 100.));
     }
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        resume: Option<shroom_ui::cli::Resume>,
+        restart: Restart,
+    ) -> Self {
         load_fonts(window);
         let text = window.text_system();
         let id = text.resolve_font(&font(FONT));
@@ -236,6 +252,7 @@ impl Root {
                     if root.chat.poll() || stalled {
                         cx.notify();
                     }
+                    root.take_update(cx);
                     root.chat.frame_interval()
                 });
                 match alive {
@@ -245,8 +262,11 @@ impl Root {
             }
         });
         let mut chat = Chat::open();
-        if std::env::args().any(|arg| arg == "--resume") {
-            chat = chat.resumed();
+        if let Some(resume) = resume {
+            chat = match resume {
+                shroom_ui::cli::Resume::Last => chat.resumed(),
+                shroom_ui::cli::Resume::Session(id) => chat.session(id),
+            };
         }
         let mut chat = chat
             .with_mouse()
@@ -260,6 +280,9 @@ impl Root {
         Self {
             chat,
             focus: cx.focus_handle(),
+            update: shroom_ui::update::Watch::new(),
+            restart,
+            told: false,
             base_cell,
             zoom,
             origin: (0., 0.),
@@ -304,6 +327,26 @@ impl Root {
             }
             total
         })
+    }
+
+    /// A new binary on disk: quit into it as soon as nothing would be lost
+    /// (`main` starts it once the window is gone), or say so once and wait.
+    fn take_update(&mut self, cx: &mut Context<Self>) {
+        let Some(binary) = self
+            .update
+            .as_mut()
+            .and_then(shroom_ui::update::Watch::updated)
+        else {
+            return;
+        };
+        if self.chat.settled() {
+            *self.restart.lock().unwrap() = Some((binary, self.chat.session_id()));
+            cx.quit();
+        } else if !self.told {
+            self.told = true;
+            self.chat.notice("update ready · restarts when idle");
+            cx.notify();
+        }
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2132,12 +2175,28 @@ fn load_fonts(window: &Window) {
     }
 }
 
+/// The window's flags: the shared ones, plus its own.
+#[derive(clap::Parser)]
+#[command(
+    name = "shroom",
+    version,
+    about = "A coding agent that runs programs in your working directory, in a window.",
+    long_about = None
+)]
+struct WindowArgs {
+    #[command(flatten)]
+    shared: shroom_ui::cli::Args,
+    /// Open the component gallery instead of a chat.
+    #[arg(long)]
+    gallery: bool,
+}
+
 fn main() {
-    if std::env::args().any(|arg| arg == "--version") {
-        println!("shroom {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    let gallery = std::env::args().any(|arg| arg == "--gallery");
+    let args = WindowArgs::parse();
+    let gallery = args.gallery;
+    let resume = args.shared.resume();
+    let restart: Restart = Default::default();
+    let leaving = restart.clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.), px(640.)), cx);
         let options = WindowOptions {
@@ -2154,8 +2213,10 @@ fn main() {
             })
             .map(drop)
         } else {
-            cx.open_window(options, |window, cx| cx.new(|cx| Root::new(window, cx)))
-                .map(drop)
+            cx.open_window(options, |window, cx| {
+                cx.new(|cx| Root::new(window, cx, resume, leaving.clone()))
+            })
+            .map(drop)
         };
         if let Err(err) = opened {
             eprintln!("shroom: cannot open a window: {err}");
@@ -2164,4 +2225,52 @@ fn main() {
         }
         cx.activate(true);
     });
+    // A new binary landed while the window was open: it takes over here, on
+    // the session the window was showing.
+    if let Some((binary, session)) = restart.lock().unwrap().take() {
+        restart_into(&binary, session);
+    }
+}
+
+/// Replaces this process with `binary`, on `session`. Only a failure to start
+/// it comes back: the session is on disk, so nothing is lost.
+fn restart_into(binary: &std::path::Path, session: Option<u64>) {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let ours: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args = match session {
+        Some(id) => shroom_ui::update::restart_args(&ours, id),
+        None => ours,
+    };
+    let _ = std::io::stdout().flush();
+    let err = std::process::Command::new(binary).args(&args).exec();
+    eprintln!("shroom: cannot start {}: {err}", binary.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowArgs;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn the_window_takes_the_shared_flags_and_its_own() {
+        // The shared flags are flattened in: a group named twice would panic.
+        WindowArgs::command().debug_assert();
+        let help = WindowArgs::command().render_help().to_string();
+        assert!(help.contains("--resume"), "{help}");
+        assert!(help.contains("--gallery"), "{help}");
+        let args = WindowArgs::try_parse_from(["shroom", "--gallery", "--resume"]).unwrap();
+        assert!(args.gallery);
+        assert_eq!(args.shared.resume(), Some(shroom_ui::cli::Resume::Last));
+        let named = WindowArgs::try_parse_from(["shroom", "-r", "42"]).unwrap();
+        assert_eq!(
+            named.shared.resume(),
+            Some(shroom_ui::cli::Resume::Session(42))
+        );
+        let version = WindowArgs::try_parse_from(["shroom", "--version"])
+            .err()
+            .expect("--version is not a run");
+        assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(version.to_string().trim(), "shroom 0.1.0");
+    }
 }

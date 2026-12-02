@@ -53,13 +53,17 @@ fn pipe(err: io::Error) -> Error {
 impl Session {
     /// Starts agy with HOME set to home, so it reads the hook config staged there.
     pub async fn start(home: &Path) -> Result<Self, Error> {
-        let mut child = Command::new("agy")
+        let mut command = Command::new("agy");
+        command
             .args(["acp", "--stdio"])
             .env("HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // It talks over the pipes, and must not also ask our terminal.
+        crate::detach::detach(command.as_std_mut());
+        let mut child = command
             .spawn()
             .map_err(|err| Error::new(Kind::Other, format!("cannot start agy: {err}")))?;
         let stdin = child

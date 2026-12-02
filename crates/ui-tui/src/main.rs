@@ -7,6 +7,7 @@ mod kitty;
 use std::io::Write;
 use std::time::Duration;
 
+use clap::Parser;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -21,6 +22,7 @@ use shroom_ui::NIGHT;
 use shroom_ui::chat::{Chat, Key, Mods, Outcome};
 use shroom_ui::layout::{Paint, Row};
 use shroom_ui::popup::Popup;
+use shroom_ui::update;
 
 const fn rgb(color: u32) -> Color {
     Color::Rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
@@ -71,6 +73,61 @@ fn key(code: KeyCode) -> Option<Key> {
         KeyCode::F(n) => Key::F(n),
         _ => return None,
     })
+}
+
+/// The characters of a burst of keys, when it is nothing but plain presses.
+fn burst_text(events: &[Event]) -> Option<String> {
+    let mut text = String::new();
+    for (at, event) in events.iter().enumerate() {
+        let Event::Key(press) = event else {
+            return None;
+        };
+        if press.kind != KeyEventKind::Press {
+            return None;
+        }
+        match press.code {
+            // A split left the escape on its own: it is the reply's prefix.
+            KeyCode::Esc if at == 0 => {}
+            KeyCode::Char(c) => text.push(c),
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
+/// A terminal's answer to a device-attributes query, as crossterm hands it
+/// on: it cannot parse `ESC [ > … c`, so the prefix is dropped and the rest
+/// arrives as key presses (`1;10;0c`). A reply is one burst and carries no
+/// spaces, which no run of typing does.
+fn stray_reply(events: &[Event]) -> bool {
+    let Some(text) = burst_text(events) else {
+        return false;
+    };
+    // `[>1;10;0c`, `?62;22c`: markers, numbers, and the `c` that ends it.
+    // Several answers can share a burst.
+    let body = text.trim_start_matches(['[', '?', '>']);
+    body.len() >= 4
+        && body.ends_with('c')
+        && body.contains(';')
+        && body.bytes().any(|b| b.is_ascii_digit())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b';' || b == b':' || b == b'c')
+}
+
+/// A reply cut short: markers and numbers so far, no final byte yet. Held
+/// briefly, so a reply that arrives in pieces is dropped whole.
+fn reply_prefix(events: &[Event]) -> bool {
+    let Some(text) = burst_text(events) else {
+        return false;
+    };
+    let body = text.trim_start_matches(['[', '?', '>']);
+    !body.is_empty()
+        && body.len() <= 32
+        && body.bytes().any(|b| b.is_ascii_digit())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
 }
 
 fn mods(modifiers: KeyModifiers) -> Mods {
@@ -149,13 +206,14 @@ fn copy(text: &str) -> std::io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
-    if std::env::args().any(|arg| arg == "--version") {
-        println!("shroom {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
+    // --help and --version are clap's, and exit before anything else runs.
+    let args = shroom_ui::cli::Args::parse();
     let mut chat = Chat::open();
-    if std::env::args().any(|arg| arg == "--resume") {
-        chat = chat.resumed();
+    if let Some(resume) = args.resume() {
+        chat = match resume {
+            shroom_ui::cli::Resume::Last => chat.resumed(),
+            shroom_ui::cli::Resume::Session(id) => chat.session(id),
+        };
     }
     let mut chat = chat.with_startup_prompt();
     let mut terminal = ratatui::init();
@@ -173,21 +231,67 @@ fn main() -> std::io::Result<()> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
-    let result = run(&mut terminal, &mut chat);
+    let quiet = run(&mut terminal, &mut chat);
     if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
     let _ = execute!(out, DisableBracketedPaste);
     print!("\x1b[?1007l");
     ratatui::restore();
-    result
+    match quiet? {
+        Exit::Quit => Ok(()),
+        // The new binary takes the terminal over, on the same session.
+        Exit::Restart(binary) => {
+            let session = chat.session_id();
+            restart(&binary, session);
+            Ok(())
+        }
+    }
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Result<()> {
+/// Why the loop ended.
+enum Exit {
+    /// The user quit.
+    Quit,
+    /// A new binary replaced this one on disk: start it.
+    Restart(std::path::PathBuf),
+}
+
+/// Hands the terminal to `binary` on `session`. Only a failure to start it
+/// comes back: the session is on disk, so nothing is lost.
+fn restart(binary: &std::path::Path, session: Option<u64>) {
+    use std::os::unix::process::CommandExt;
+    let ours: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args = match session {
+        Some(id) => update::restart_args(&ours, id),
+        None => ours,
+    };
+    let _ = std::io::stdout().flush();
+    let err = std::process::Command::new(binary).args(&args).exec();
+    eprintln!("shroom: cannot start {}: {err}", binary.display());
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Result<Exit> {
     let mut dirty = true;
+    // The file we were started from, for a binary that replaces this one.
+    let mut update = update::Watch::new();
+    let mut told = false;
+    // Keys that may be the start of a terminal reply, kept for a moment so the
+    // rest of the reply can be dropped with them (see `stray_reply`).
+    let mut held: Vec<Event> = Vec::new();
     // Real pictures over the half-block previews, where the terminal can.
     let mut pictures = kitty::supported().then(kitty::Kitty::default);
     let result = (|| loop {
+        // A new binary on disk: take it up as soon as nothing would be lost.
+        if let Some(binary) = update.as_mut().and_then(update::Watch::updated) {
+            if chat.settled() {
+                return Ok(Exit::Restart(binary));
+            }
+            if !told {
+                told = true;
+                chat.notice("update ready · restarts when idle");
+            }
+        }
         // Idle: no layout, no draw. Generating: animate every tick.
         if dirty || chat.animating() {
             let mut shown = Vec::new();
@@ -226,32 +330,54 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             dirty = false;
         }
 
-        // One display frame while something moves, a slow tick otherwise.
-        let wait = if dirty || chat.animating() {
+        // One display frame while something moves, a slow tick otherwise; a
+        // held reply waits only for the rest of itself.
+        let mut batch = std::mem::take(&mut held);
+        let wait = if !batch.is_empty() {
+            Duration::from_millis(20)
+        } else if dirty || chat.animating() {
             chat.frame_interval()
         } else {
             Duration::from_millis(50)
         };
-        if event::poll(wait)? {
-            match event::read()? {
+        let fresh = event::poll(wait)?;
+        if fresh {
+            // A terminal's answer to a query comes in one burst; typing never
+            // does. Read the burst whole so a stray reply can be told apart.
+            batch.push(event::read()?);
+            while batch.len() < 256 && event::poll(Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
+            if stray_reply(&batch) {
+                continue;
+            }
+            if reply_prefix(&batch) {
+                held = batch;
+                continue;
+            }
+        }
+        'events: for ev in batch {
+            match ev {
                 Event::Key(press) if press.kind == KeyEventKind::Press => {
-                    let Some(key) = key(press.code) else { continue };
-                    let mut held = mods(press.modifiers);
+                    let Some(key) = key(press.code) else {
+                        continue 'events;
+                    };
+                    let mut flags = mods(press.modifiers);
                     // Terminals don't pass clipboard images on; ask the system
                     // clipboard. Text in it still arrives as a normal paste.
-                    if held.ctrl && key == Key::Char('v') {
+                    if flags.ctrl && key == Key::Char('v') {
                         match clipboard() {
                             Some(Clip::Image(bytes)) => chat.attach_image(bytes, "clipboard"),
                             Some(Clip::Text(text)) => chat.paste(&text),
                             None => chat.notice("the clipboard is empty"),
                         }
                         dirty = true;
-                        continue;
+                        continue 'events;
                     }
                     // Terminals report shift+tab as its own key, BackTab.
-                    held.shift |= press.code == KeyCode::BackTab;
-                    match chat.key(key, held) {
-                        Outcome::Quit => return Ok(()),
+                    flags.shift |= press.code == KeyCode::BackTab;
+                    match chat.key(key, flags) {
+                        Outcome::Quit => return Ok(Exit::Quit),
                         Outcome::Copy(text) => {
                             if let Err(err) = copy(&text) {
                                 chat.notice(format!("copy failed: {err}"));
@@ -356,5 +482,52 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) {
     }
     if let Some((row, col)) = popup.caret {
         frame.set_cursor_position((inner.x + col as u16, inner.y + row as u16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stray_reply;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn burst(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_is_not_typing() {
+        // The tail crossterm makes of `ESC [ > 1 ; 10 ; 0 c`.
+        assert!(stray_reply(&burst("1;10;0c")));
+        assert!(stray_reply(&burst("[>1;10;0c")));
+        assert!(stray_reply(&burst("[?1;10;0c")));
+        // Two answers read together.
+        assert!(stray_reply(&burst("1;10;0c1;10;0c")));
+        // A split left the escape as its own event.
+        let mut events = vec![Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
+        events.extend(burst("[>1;10;0c"));
+        assert!(stray_reply(&events));
+    }
+
+    #[test]
+    fn typing_and_pastes_are_kept() {
+        assert!(!stray_reply(&burst("hello")));
+        assert!(!stray_reply(&burst("1;10")));
+        assert!(!stray_reply(&burst("12345")));
+        assert!(!stray_reply(&burst("a;b")));
+        assert!(!stray_reply(&burst("")));
+        assert!(!stray_reply(&[Event::Paste("1;10;0c".into())]));
+        assert!(!stray_reply(&[Event::Resize(80, 24)]));
+        // A key that is not a character ends any reply.
+        assert!(!stray_reply(&[
+            Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ]));
+        assert!(!stray_reply(&[Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))]));
     }
 }

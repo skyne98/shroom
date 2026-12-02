@@ -4,6 +4,7 @@
 //! rows out, so a behaviour change happens once here instead of twice.
 
 pub mod chat;
+pub mod cli;
 mod command;
 pub mod editor;
 pub mod highlight;
@@ -12,6 +13,7 @@ pub mod markdown;
 pub mod motion;
 pub mod popup;
 pub mod thumbs;
+pub mod update;
 
 use std::time::{Duration, Instant};
 

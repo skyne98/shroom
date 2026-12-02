@@ -61,3 +61,16 @@ The terminal client needs no system libs.
 Each launch starts a fresh session; earlier ones are in the session list
 (ctrl+s). `shroom --resume` (or `cargo run -p shroom-tui -- --resume`) opens
 the most recently used session of the current directory instead.
+
+```sh
+shroom --help          # every flag, as clap renders it
+shroom --version       # shroom 0.1.0
+shroom --resume        # -r: the last session of this directory
+shroom --resume 42     # that session; a restart into a new binary uses this
+shroom-gpui --gallery  # the window's component gallery, instead of a chat
+```
+
+A new binary on disk (`nixos-rebuild switch`, `cargo build`) is picked up on its
+own: shroom watches the file it was started from, and once nothing is running
+and the prompt is empty it replaces itself with the new one, on the same
+session.

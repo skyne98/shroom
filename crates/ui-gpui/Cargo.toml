@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 shroom-ui = { workspace = true }
+clap = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 unicode-width = "0.2"

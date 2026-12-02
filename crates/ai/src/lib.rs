@@ -45,6 +45,7 @@ pub mod agy_mcp;
 pub mod agy_session;
 pub mod catalog;
 pub mod claude;
+pub mod detach;
 mod faux;
 pub mod image;
 pub mod usage;

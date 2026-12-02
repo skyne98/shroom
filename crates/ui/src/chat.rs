@@ -488,8 +488,12 @@ fn catalog_feed(cache: PathBuf) -> Receiver<Catalog> {
 
 /// The output of `agy models`, or nothing when agy is not installed.
 fn agy_models() -> String {
-    std::process::Command::new("agy")
+    let mut command = std::process::Command::new("agy");
+    command
         .arg("models")
+        // Its progress lines are not the answer.
+        .stderr(std::process::Stdio::null());
+    shroom_ai::detach::detach(&mut command)
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
@@ -1708,7 +1712,8 @@ impl Chat {
         chat
     }
 
-    /// `SHROOM_PROMPT`: send this prompt at startup (screenshots, demos).
+    /// `SHROOM_PROMPT`: send this prompt at startup (screenshots, demos) into
+    /// a fresh session: a restart into a used one would send it again.
     /// `SHROOM_OPEN=models|sessions|commands` opens that list instead.
     pub fn with_startup_prompt(mut self) -> Self {
         match std::env::var("SHROOM_OPEN").as_deref() {
@@ -1718,7 +1723,13 @@ impl Chat {
             Ok("effort") => self.toggle_effort_panel(),
             _ => {}
         }
-        if let Ok(prompt) = std::env::var("SHROOM_PROMPT")
+        let fresh = self
+            .client
+            .app()
+            .selected()
+            .is_none_or(|doc| doc.body.trim().is_empty());
+        if fresh
+            && let Ok(prompt) = std::env::var("SHROOM_PROMPT")
             && !prompt.trim().is_empty()
         {
             self.paste(&prompt);
@@ -1742,6 +1753,35 @@ impl Chat {
             }
         }
         self
+    }
+
+    /// `--resume ID`: open that session (this one, after a restart) instead
+    /// of the fresh one. A fresh one stays when the id is not on disk.
+    pub fn session(mut self, id: DocId) -> Self {
+        let fresh = self.client.app().selected().map(|doc| doc.id);
+        if let Some(same) = self.sessions().into_iter().find(|session| session.id == id) {
+            self.open_session(same.id);
+            if let Some(fresh) = fresh.filter(|fresh| *fresh != same.id) {
+                self.dispatch(Action::Close(fresh));
+            }
+        }
+        self
+    }
+
+    /// The session on screen, to open it again after a restart.
+    pub fn session_id(&self) -> Option<DocId> {
+        self.client.app().selected().map(|doc| doc.id)
+    }
+
+    /// Nothing is running and nothing is half-typed: the moment a client may
+    /// restart into a new binary without losing anything.
+    pub fn settled(&self) -> bool {
+        self.cancel.is_none()
+            && !self.clock.generating()
+            && self.pending_images == 0
+            && self.attached.is_empty()
+            && self.mode == Mode::Chat
+            && self.editor.text().trim().is_empty()
     }
 
     /// Pointer clients (gpui) call this once; enables click targets.
@@ -8138,6 +8178,47 @@ mod key_tests {
                 .trim()
                 .is_empty()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restart_opens_the_session_it_was_told_to() {
+        let (mut first, dir) = chat();
+        first.paste("earlier question");
+        first.key(Key::Enter, NONE);
+        first.key(Key::Esc, NONE);
+        idle(&mut first);
+        let id = first.session_id().unwrap();
+        drop(first);
+        let again = Chat::open_in(dir.clone()).session(id);
+        assert_eq!(again.session_id(), Some(id));
+        assert_eq!(
+            again.client.app().selected().unwrap().title,
+            "earlier question"
+        );
+        assert_eq!(again.client.app().docs().len(), 1, "the fresh one closes");
+        // An id that is not on disk leaves the fresh session alone.
+        let (fresh, other) = chat();
+        drop(fresh);
+        let missing = Chat::open_in(other.clone()).session(999_999);
+        assert!(missing.session_id().is_some_and(|open| open != 999_999));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn a_session_is_settled_when_nothing_runs_or_is_typed() {
+        let (mut chat, dir) = chat();
+        assert!(chat.settled(), "nothing running, nothing typed");
+        typed(&mut chat, "draft");
+        assert!(!chat.settled(), "a draft would be lost");
+        chat.key(Key::Char('c'), CTRL);
+        assert!(chat.editor.is_empty());
+        assert!(chat.settled(), "the box is empty again");
+        chat.open_picker();
+        assert!(!chat.settled(), "a list is open");
+        chat.key(Key::Esc, NONE);
+        assert!(chat.settled());
         let _ = std::fs::remove_dir_all(dir);
     }
 
