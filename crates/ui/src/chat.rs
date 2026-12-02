@@ -5733,8 +5733,8 @@ impl Chat {
         }
         let lit = self.motions.value(&Anim::Pick).unwrap_or(1.0);
         for row in popup.rows.iter_mut() {
-            if row.iter().any(|run| run.paint.bg == Some(NIGHT.surface)) {
-                motion::tint(row, NIGHT.bg, lit);
+            if row.iter().any(|run| run.paint.bg == Some(NIGHT.select)) {
+                motion::tint(row, NIGHT.surface, lit);
             }
         }
         let fade = t.clamp(0.0, 1.0);
@@ -5751,7 +5751,7 @@ impl Chat {
             popup.caret = None;
         }
         for row in popup.rows.iter_mut() {
-            motion::fade(row, NIGHT.bg, fade);
+            motion::fade(row, NIGHT.surface, fade);
         }
         popup.open = t;
         Some(popup)
@@ -7698,13 +7698,13 @@ mod motion_tests {
         };
         assert_eq!(
             band(&popup),
-            Some(NIGHT.bg),
-            "fresh highlight starts at the background"
+            Some(NIGHT.surface),
+            "fresh highlight starts at the card it sits on"
         );
         let frames = settle(&mut chat, &mut t, 60);
         assert_eq!(
             band(frames.last().unwrap().popup.as_ref().unwrap()),
-            Some(NIGHT.surface)
+            Some(NIGHT.select)
         );
         let _ = std::fs::remove_dir_all(dir);
     }

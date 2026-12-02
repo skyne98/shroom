@@ -536,7 +536,7 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
         .title(format!(" {} ", widget.title))
         .title_style(Style::new().fg(rgb(NIGHT.dim)))
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
-        .style(Style::new().bg(rgb(NIGHT.bg)));
+        .style(Style::new().bg(rgb(NIGHT.surface)));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let rows: Vec<Line> = widget
@@ -562,8 +562,9 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) {
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", popup.title))
         .title_alignment(Alignment::Center)
+        .title_style(Style::new().fg(rgb(NIGHT.dim)))
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
-        .style(Style::new().bg(rgb(NIGHT.bg)));
+        .style(Style::new().bg(rgb(NIGHT.surface)));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let lines: Vec<Line> = popup.rows.into_iter().map(line).collect();

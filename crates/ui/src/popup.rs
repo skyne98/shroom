@@ -127,14 +127,16 @@ pub fn picker(
         let gap = if hint.is_empty() { 0 } else { 2 };
         let room = inner.saturating_sub(2 + gap + hint.width());
         let (lead, band, name_paint, hint_paint) = if *selected {
-            let band = TEXT.on(NIGHT.surface);
+            // The card is the surface; the picked row is the accent's wash
+            // over it, the same band a text selection gets.
+            let band = TEXT.on(NIGHT.select);
             (
-                run("▌ ", ACCENT.on(NIGHT.surface)),
+                run("▌ ", ACCENT.on(NIGHT.select)),
                 band,
                 band.bold(),
                 // On the band, secondary text is full text colour: dim would
                 // drop below 4.5:1 there.
-                TEXT.on(NIGHT.surface),
+                TEXT.on(NIGHT.select),
             )
         } else {
             (run("  ", DIM), TEXT, TEXT, Paint::fg(NIGHT.muted))
