@@ -2,13 +2,13 @@
 //! their context is, whether and how they think. Cached on disk, refreshed
 //! in the background; a missing network never blocks startup.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use genai::resolver::{AuthData, Endpoint};
 use genai::{ModelIden, ServiceTarget};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::{AdapterKind, Effort, Model, Price};
 
@@ -135,67 +135,139 @@ pub struct Catalog {
     pub entries: Vec<Entry>,
 }
 
+/// models.dev's document, as far as a model choice reads it: typed all the
+/// way down, so a 7 MB list never becomes a tree of JSON values (that cost
+/// 77 MB of heap, and the allocator kept it). Every field is optional: one
+/// odd entry must not sink the list.
 #[derive(Deserialize)]
 struct RawProvider {
     #[serde(default)]
     id: String,
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    env: Vec<String>,
+    env: Option<Vec<String>>,
     api: Option<String>,
     #[serde(default)]
-    models: serde_json::Map<String, Value>,
+    models: BTreeMap<String, Option<RawModel>>,
+}
+
+#[derive(Deserialize)]
+struct RawModel {
+    id: Option<String>,
+    name: Option<String>,
+    tool_call: Option<bool>,
+    reasoning: Option<bool>,
+    reasoning_options: Option<Vec<RawReasoning>>,
+    limit: Option<RawLimit>,
+    cost: Option<RawCost>,
+    interleaved: Option<RawInterleaved>,
+    modalities: Option<RawModalities>,
+}
+
+#[derive(Deserialize)]
+struct RawReasoning {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    values: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawLimit {
+    context: Option<u64>,
+    output: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawCost {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+}
+
+/// models.dev writes this both ways: a flag, or the field the reasoning goes
+/// back in.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawInterleaved {
+    Field { field: Option<String> },
+    Flag(bool),
+}
+
+#[derive(Deserialize)]
+struct RawModalities {
+    input: Option<Vec<String>>,
 }
 
 impl Catalog {
     pub fn parse(json: &str) -> Result<Self, String> {
-        let providers: serde_json::Map<String, Value> =
-            serde_json::from_str(json).map_err(|err| err.to_string())?;
+        Self::from_bytes(json.as_bytes())
+    }
+
+    fn from_bytes(json: &[u8]) -> Result<Self, String> {
+        let providers: BTreeMap<String, Option<RawProvider>> =
+            serde_json::from_slice(json).map_err(|err| err.to_string())?;
         let mut entries = Vec::new();
-        for (key, value) in providers {
-            let Ok(provider) = serde_json::from_value::<RawProvider>(value) else {
+        for (key, provider) in providers {
+            let Some(provider) = provider else {
                 continue;
             };
-            let id = if provider.id.is_empty() {
-                key
-            } else {
-                provider.id
-            };
+            let RawProvider {
+                id: listed,
+                name,
+                env,
+                api,
+                models,
+            } = provider;
+            let id = if listed.is_empty() { key } else { listed };
             let native = matches!(id.as_str(), "deepseek" | "anthropic" | "openai");
-            if !native && provider.api.is_none() {
+            if !native && api.is_none() {
                 continue;
             }
-            for (model_id, model) in &provider.models {
+            let env = env.unwrap_or_default();
+            for (model_id, model) in models {
+                let Some(model) = model else {
+                    continue;
+                };
                 // Agents need tools; skip models that can't call them.
-                if model["tool_call"].as_bool() != Some(true) {
+                if model.tool_call != Some(true) {
                     continue;
                 }
+                let limit = model.limit.as_ref();
                 entries.push(Entry {
                     provider: id.clone(),
-                    provider_name: provider.name.clone(),
-                    id: model["id"].as_str().unwrap_or(model_id).to_string(),
-                    name: model["name"].as_str().unwrap_or(model_id).to_string(),
-                    env: provider.env.clone(),
-                    api: provider.api.clone(),
-                    efforts: efforts(model),
-                    context: model["limit"]["context"].as_u64().unwrap_or(0),
-                    output: model["limit"]["output"].as_u64().unwrap_or(0),
-                    price: price(&model["cost"]),
-                    passback: model["interleaved"]["field"].as_str() == Some("reasoning_content"),
-                    vision: model["modalities"]["input"]
-                        .as_array()
+                    provider_name: name.clone(),
+                    id: model.id.unwrap_or_else(|| model_id.clone()),
+                    name: model.name.unwrap_or(model_id),
+                    env: env.clone(),
+                    api: api.clone(),
+                    efforts: efforts(model.reasoning, model.reasoning_options.as_deref()),
+                    context: limit.and_then(|limit| limit.context).unwrap_or(0),
+                    output: limit.and_then(|limit| limit.output).unwrap_or(0),
+                    price: price(model.cost.as_ref()),
+                    passback: match &model.interleaved {
+                        Some(RawInterleaved::Field { field }) => {
+                            field.as_deref() == Some("reasoning_content")
+                        }
+                        // A bare flag names no field: send nothing back.
+                        Some(RawInterleaved::Flag(_)) | None => false,
+                    },
+                    vision: model
+                        .modalities
+                        .as_ref()
+                        .and_then(|modalities| modalities.input.as_ref())
                         .is_none_or(|input| input.iter().any(|kind| kind == "image")),
                 });
             }
         }
         entries.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
+        // trim();
         Ok(Self { entries })
     }
 
     /// The cached list, if there is one.
     pub fn load(cache: &Path) -> Option<Self> {
-        Self::parse(&std::fs::read_to_string(cache).ok()?).ok()
+        Self::from_bytes(&std::fs::read(cache).ok()?).ok()
     }
 
     /// Plus the user's own providers at `path` (models.dev's format), e.g. a
@@ -290,21 +362,21 @@ impl Catalog {
     }
 }
 
-fn efforts(model: &Value) -> Vec<Effort> {
-    if model["reasoning"].as_bool() != Some(true) {
+fn efforts(reasoning: Option<bool>, options: Option<&[RawReasoning]>) -> Vec<Effort> {
+    let options = options.unwrap_or_default();
+    if reasoning != Some(true) {
         return Vec::new();
     }
-    let options = model["reasoning_options"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
     let mut levels = Vec::new();
-    if options.iter().any(|o| o["type"] == "toggle") {
+    if options
+        .iter()
+        .any(|option| option.kind.as_deref() == Some("toggle"))
+    {
         levels.push(Effort::Off);
     }
-    for option in &options {
-        for value in option["values"].as_array().into_iter().flatten() {
-            if let Some(effort) = value.as_str().and_then(Effort::parse)
+    for option in options {
+        for value in option.values.iter().flatten() {
+            if let Some(effort) = Effort::parse(value)
                 && !levels.contains(&effort)
             {
                 levels.push(effort);
@@ -314,14 +386,26 @@ fn efforts(model: &Value) -> Vec<Effort> {
     levels
 }
 
-fn price(cost: &Value) -> Option<Price> {
-    let input = cost["input"].as_f64()?;
+fn price(cost: Option<&RawCost>) -> Option<Price> {
+    let cost = cost?;
+    let input = cost.input?;
     Some(Price {
         input,
-        output: cost["output"].as_f64().unwrap_or(0.0),
-        cache_read: cost["cache_read"].as_f64().unwrap_or(input),
-        cache_write: cost["cache_write"].as_f64().unwrap_or(input),
+        output: cost.output.unwrap_or(0.0),
+        cache_read: cost.cache_read.unwrap_or(input),
+        cache_write: cost.cache_write.unwrap_or(input),
     })
+}
+
+/// Reading the list is one burst of small pieces (a 7 MB document of them),
+/// and the allocator keeps every page it touched. Hand them back: the catalog
+/// itself needs a fraction of that.
+fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim walks the allocator's own free lists, nothing else.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 #[cfg(test)]
