@@ -5035,7 +5035,10 @@ impl Chat {
             // happening now; ctrl+o shows all of it.
             let fold = layout::Fold {
                 all: self.settings.details,
-                ..layout::Fold::default()
+                open: self.unfolded.get(&viewed.unwrap_or(0)),
+                // A turn in flight takes its keys after the stored lines, so a
+                // click on one of its steps cannot open a stored step.
+                base: view.transcript.len(),
             };
             tail = layout::turn_rows(&lines, width, copy, fold, true);
             if !tail.rows.is_empty() {
@@ -5259,7 +5262,14 @@ impl Chat {
                 ((start..end).contains(&head) && from < to)
                     .then(|| (pad + from - start..pad + to - start, pad + head - start))
             });
-            self.lights = spots.chain(steps).collect();
+            let live_steps = tail.spans.iter().filter_map(|(rows, head)| {
+                let head = head + stored + gap;
+                let from = (rows.start + stored + gap).max(start);
+                let to = (rows.end + stored + gap).min(end);
+                ((start..end).contains(&head) && from < to)
+                    .then(|| (pad + from - start..pad + to - start, pad + head - start))
+            });
+            self.lights = spots.chain(steps).chain(live_steps).collect();
             for copy in cache.laid.copies.iter().cloned().chain(live) {
                 let row = copy.row;
                 if (start..end).contains(&row) {
@@ -5269,6 +5279,14 @@ impl Chat {
             // Folded rows of stored turns open on click (the turn in flight
             // keeps changing, so its folds are not targets).
             for &(row, key) in &cache.laid.folds {
+                if (start..end).contains(&row) {
+                    hits[pad + row - start] = Some(Hit::Unfold(key));
+                }
+            }
+            // The turn in flight folds under the pointer too: what is done in
+            // it does not change while it streams.
+            for &(row, key) in &tail.folds {
+                let row = stored + gap + row;
                 if (start..end).contains(&row) {
                     hits[pad + row - start] = Some(Hit::Unfold(key));
                 }
@@ -6469,6 +6487,70 @@ mod tests {
             text(&mut chat)
                 .iter()
                 .any(|r| r.starts_with("✻ look at the files"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_live_turns_finished_steps_take_the_pointer_and_open_on_click() {
+        use shroom_backend::Update;
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.paste("go");
+        chat.key(super::Key::Enter, super::Mods::default());
+        chat.live.clear();
+        chat.apply(Update::Thinking("first I look\n".into()));
+        chat.apply(Update::Program {
+            title: "Read the config".into(),
+        });
+        chat.apply(Update::ProgramDone {
+            calls: 1,
+            secs: 0.2,
+            error: None,
+        });
+        chat.apply(Update::Thinking("now I know\n".into()));
+        chat.apply(Update::Program {
+            title: "Run the tests".into(),
+        });
+        let frame = chat.frame(80, 30);
+        let rows: Vec<String> = frame
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with("▸ Read the config"))
+            .unwrap_or_else(|| panic!("the step in flight is one row: {rows:#?}"));
+        assert_ne!(
+            frame.rows[at][0].paint.bg,
+            Some(crate::NIGHT.surface),
+            "no band until the pointer is on it"
+        );
+
+        assert!(chat.hover_row(at), "the finished step takes the hover");
+        let frame = chat.frame(80, 30);
+        assert_eq!(
+            frame.rows[at][0].paint.bg,
+            Some(crate::NIGHT.surface),
+            "the band lands on the step in flight"
+        );
+
+        let outcome = chat.click(at, 4, 1, super::Mods::default());
+        assert!(matches!(outcome, super::Outcome::Redraw));
+        let rows: Vec<String> = chat
+            .frame(80, 30)
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.starts_with("▾ Read the config")),
+            "the click opened that step alone: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.starts_with("▸ first I look")),
+            "the others stay folded: {rows:#?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
