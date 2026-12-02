@@ -54,6 +54,7 @@ async fn a_turn_calls_js_over_mcp_and_returns_the_answer() {
     let cancel = CancellationToken::new();
     let (js, bound) = JsTool::new(cancel.clone());
     let model = Model::agy("gemini-4-neon-high").with_agy(
+        "chain-test",
         dir.clone(),
         shroom_backend::js_mcp_tools(),
         Arc::new(js),
@@ -61,11 +62,31 @@ async fn a_turn_calls_js_over_mcp_and_returns_the_answer() {
     let agent = Arc::new(Agent::new(model).cache_key("chain-test"));
     let _ = bound.set(agent.clone());
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
     let mut messages = vec![user("use js to multiply six by seven")];
     let result = agent.run(&mut messages, &tx, &cancel).await;
     let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("chain-test");
     let _ = std::fs::remove_dir_all(&dir);
+    let mut updates = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        updates.push(update);
+    }
+    // agy's call shows in the turn like a native one: its program row, then
+    // its end, before the answer.
+    let program = updates
+        .iter()
+        .position(|update| matches!(update, Update::Program { title } if title == "stub"));
+    let done = updates
+        .iter()
+        .position(|update| matches!(update, Update::ProgramDone { error: None, .. }));
+    let text = updates
+        .iter()
+        .position(|update| matches!(update, Update::Text(text) if text.contains("42")));
+    assert!(
+        matches!((program, done, text), (Some(p), Some(d), Some(t)) if p < d && d < t),
+        "the program's rows reached the turn's updates: {updates:?}"
+    );
 
     assert!(result.is_ok(), "run failed: {:?}", result.err());
     let answer = messages

@@ -133,7 +133,7 @@ pub async fn fetch_at(
                 "Quota read: no program runs.",
                 serde_json::json!({"type": "object"}),
             );
-            let handler = std::sync::Arc::new(NoTools);
+            let handler = std::sync::Arc::new(crate::agy::NoTools);
             let lane = crate::agy::open_lane(&cwd, crate::agy::PROVIDER_MODEL, tools, handler)
                 .await
                 .map_err(|err| err.message)?;
@@ -345,19 +345,6 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-/// Answers no call: the quota read only needs agy's session to be open.
-struct NoTools;
-
-impl crate::agy_mcp::ToolHandler for NoTools {
-    fn call(
-        &self,
-        _name: &str,
-        _arguments: serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
-        Box::pin(async { String::from("error: no tools during a quota read") })
-    }
 }
 
 #[cfg(test)]

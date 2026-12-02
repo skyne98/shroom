@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use shroom_ai::agy_mcp::ToolResult;
 use shroom_ai::{
     Content, Context, Cost, Effort, Error, Event, Kind, Message, Model, Role, StopReason, Tool,
     Usage,
@@ -154,6 +155,10 @@ pub struct Agent {
     /// Groups this conversation's requests on one provider cache (one per
     /// session; its subagents share it, their prefix is the same).
     pub cache_key: Option<String>,
+    /// Where programs the provider runs itself report while a model call
+    /// streams: agy calls js over MCP mid-call, and its rows belong to the
+    /// turn's updates like the program rows of native tool calls.
+    turn: std::sync::Mutex<Option<UnboundedSender<Update>>>,
     /// Where images the model looks at are prepared and kept.
     pub images: PathBuf,
 }
@@ -207,6 +212,29 @@ fn cancelled() -> Error {
     Error::new(Kind::Cancelled, "cancelled")
 }
 
+/// Points the agent's `turn` at one model call's updates until dropped.
+struct Serving<'a>(&'a std::sync::Mutex<Option<UnboundedSender<Update>>>);
+
+impl<'a> Serving<'a> {
+    fn new(
+        turn: &'a std::sync::Mutex<Option<UnboundedSender<Update>>>,
+        updates: &UnboundedSender<Update>,
+    ) -> Self {
+        if let Ok(mut turn) = turn.lock() {
+            *turn = Some(updates.clone());
+        }
+        Self(turn)
+    }
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut turn) = self.0.lock() {
+            *turn = None;
+        }
+    }
+}
+
 /// One finished model call.
 struct Reply {
     message: Message,
@@ -235,6 +263,7 @@ impl Agent {
             read_only: false,
             confine: false,
             cache_key: None,
+            turn: std::sync::Mutex::new(None),
             images: std::env::temp_dir().join("shroom-images"),
         }
     }
@@ -612,6 +641,7 @@ impl Agent {
         updates: &UnboundedSender<Update>,
         cancel: &CancellationToken,
     ) -> Result<Reply, Error> {
+        let _serving = Serving::new(&self.turn, updates);
         let mut stream = self.client.stream(&self.model, context);
         let idle = idle();
         // Tool-call arguments as they stream, for the "writing" row.
@@ -702,7 +732,7 @@ impl Agent {
                         error: Some(first_line(&error)),
                     },
                 );
-                return Ran::text(format!("error: {error}"));
+                return Ran::failed(format!("error: {error}"));
             }
         };
         send(
@@ -745,7 +775,7 @@ impl Agent {
                     secs: started.elapsed().as_secs_f64(),
                     error: Some("stopped by the user".into()),
                 });
-                return Ran::text("error: cancelled by the user while the program ran; calls that finished kept their effects");
+                return Ran::failed("error: cancelled by the user while the program ran; calls that finished kept their effects");
             }
             outcome = run => outcome,
             () = forward => unreachable!("forward never ends"),
@@ -769,6 +799,7 @@ impl Agent {
             Some(note) => format!("{note}\n{text}"),
             None => text,
         });
+        ran.error = outcome.error.is_some();
         // Prepared off the async thread: decoding and resizing are CPU work.
         let store = self.images.clone();
         let files = outcome.images;
@@ -792,16 +823,36 @@ impl Agent {
     }
 
     /// Runs one js program for an outside caller (the Gemini subscription's
-    /// agy, which calls shroom's tools over MCP). Returns the text agy shows
-    /// the model. Images the program showed are not sent: MCP text results
-    /// carry text only.
+    /// agy, which calls shroom's tools over MCP): its rows and the images it
+    /// showed go to updates, as for a native call, and the result carries
+    /// the text, whether it failed, and the images for agy's model.
     pub async fn js(
         &self,
         arguments: &Value,
         updates: &UnboundedSender<Update>,
         cancel: &CancellationToken,
-    ) -> String {
-        self.program("js", arguments, updates, cancel).await.text
+    ) -> ToolResult {
+        let ran = self.program("js", arguments, updates, cancel).await;
+        if !ran.images.is_empty() {
+            send(updates, Update::Shown(ran.images.clone()));
+        }
+        // Numbered within this result: agy's conversation keeps its own.
+        let mut text = ran.text_with_labels(1);
+        let mut images = Vec::new();
+        for (offset, image) in ran.images.iter().enumerate() {
+            match image.base64() {
+                Ok(data) => images.push((image.mime.clone(), data)),
+                Err(why) => text.push_str(&format!(
+                    "\n{}",
+                    image.placeholder(offset + 1, &format!("it could not be read ({why})"))
+                )),
+            }
+        }
+        ToolResult {
+            text,
+            is_error: ran.error,
+            images,
+        }
     }
 
     /// Where long program output is saved: `$TMPDIR/shroom-output`.
@@ -818,6 +869,8 @@ const SHOWN: &str = "Images read by the programs above:";
 struct Ran {
     text: String,
     images: Vec<shroom_ai::Image>,
+    /// The program failed, was stopped, or never ran.
+    error: bool,
 }
 
 impl Ran {
@@ -825,6 +878,14 @@ impl Ran {
         Self {
             text: text.into(),
             images: Vec::new(),
+            error: false,
+        }
+    }
+
+    fn failed(text: impl Into<String>) -> Self {
+        Self {
+            error: true,
+            ..Self::text(text)
         }
     }
 
@@ -1096,40 +1157,42 @@ impl JsTool {
 }
 
 impl shroom_ai::agy_mcp::ToolHandler for JsTool {
-    fn call(
-        &self,
-        name: &str,
-        arguments: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+    fn call(&self, name: &str, arguments: Value) -> shroom_ai::agy_mcp::Call {
         if name != "js" {
-            let text = format!("error: unknown tool {name}");
-            return Box::pin(async move { text });
+            let result = ToolResult::error(format!("error: unknown tool {name}"));
+            return Box::pin(async move { result });
         }
         let Some(agent) = self.agent.get().cloned() else {
-            return Box::pin(async { "error: the agent is not ready yet".to_string() });
+            return Box::pin(async { ToolResult::error("error: the agent is not ready yet") });
         };
+        // The model call that asked for it: its rows show in that turn.
+        let updates = agent.turn.lock().ok().and_then(|turn| turn.clone());
         let cancel = self.cancel.clone();
         Box::pin(async move {
             let (reply, answer) = tokio::sync::oneshot::channel();
             let job = move || {
-                let text = match tokio::runtime::Builder::new_current_thread()
+                let result = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(runtime) => runtime.block_on(async {
-                        // The chat already shows agy's calls; a program's live
-                        // updates have nowhere to go from here, so they are dropped.
-                        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                        // Called outside a model call (agy running on after
+                        // shroom stopped reading): the program still runs,
+                        // but there is no turn to show it in.
+                        let updates =
+                            updates.unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().0);
                         agent.js(&arguments, &updates, &cancel).await
                     }),
-                    Err(err) => format!("error: cannot start the js runtime: {err}"),
+                    Err(err) => {
+                        ToolResult::error(format!("error: cannot start the js runtime: {err}"))
+                    }
                 };
-                let _ = reply.send(text);
+                let _ = reply.send(result);
             };
             tokio::task::spawn_blocking(job);
             answer
                 .await
-                .unwrap_or_else(|_| "error: the js program was lost".to_string())
+                .unwrap_or_else(|_| ToolResult::error("error: the js program was lost"))
         })
     }
 }

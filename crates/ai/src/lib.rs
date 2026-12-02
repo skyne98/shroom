@@ -539,6 +539,9 @@ pub struct Model {
     pub agy_cwd: std::path::PathBuf,
     pub agy_tools: Vec<serde_json::Value>,
     pub agy_handler: Option<std::sync::Arc<dyn agy_mcp::ToolHandler>>,
+    /// The agy session this model's turns share, kept across turns (one
+    /// per chat, one per subagent). None: every call gets its own session.
+    pub agy_lane: Option<String>,
 }
 
 impl std::fmt::Debug for Model {
@@ -565,6 +568,7 @@ impl Model {
             agy_cwd: std::path::PathBuf::new(),
             agy_tools: Vec::new(),
             agy_handler: None,
+            agy_lane: None,
         }
     }
 
@@ -581,6 +585,7 @@ impl Model {
             agy_cwd: std::path::PathBuf::new(),
             agy_tools: Vec::new(),
             agy_handler: None,
+            agy_lane: None,
             ..Self::any(AdapterKind::Anthropic, id)
         }
     }
@@ -612,13 +617,17 @@ impl Model {
         }
     }
 
-    /// The agy work directory, tools and handler (see [`agy`]).
+    /// The agy lane (the session kept across turns, see [`agy::close`]),
+    /// work directory, tools and handler (see [`agy`]). Lanes named
+    /// `<lane>/...` close with `<lane>`.
     pub fn with_agy(
         mut self,
+        lane: impl Into<String>,
         cwd: std::path::PathBuf,
         tools: Vec<serde_json::Value>,
         handler: std::sync::Arc<dyn agy_mcp::ToolHandler>,
     ) -> Self {
+        self.agy_lane = Some(lane.into());
         self.agy_cwd = cwd;
         self.agy_tools = tools;
         self.agy_handler = Some(handler);
@@ -649,6 +658,7 @@ impl Model {
             agy_cwd: std::path::PathBuf::new(),
             agy_tools: Vec::new(),
             agy_handler: None,
+            agy_lane: None,
         }
     }
 
@@ -674,6 +684,7 @@ impl Model {
             agy_cwd: std::path::PathBuf::new(),
             agy_tools: Vec::new(),
             agy_handler: None,
+            agy_lane: None,
         }
     }
 
@@ -1166,6 +1177,7 @@ impl Accum {
             agy_cwd: std::path::PathBuf::new(),
             agy_tools: Vec::new(),
             agy_handler: None,
+            agy_lane: None,
         }
         .cost(self.usage);
         events.push(Event::Done {

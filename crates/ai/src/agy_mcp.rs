@@ -4,7 +4,7 @@
 //! the server.
 //!
 //! The server knows nothing about programs: the caller supplies a ToolHandler
-//! that runs a call and returns its text.
+//! that runs a call and returns its result.
 
 use std::future::Future;
 use std::io::{self, Read};
@@ -21,10 +21,52 @@ use tokio::task::JoinHandle;
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
-/// Runs one tool call and returns the text agy shows the model.
+/// What one tool call gives agy: text, whether the call failed, and the
+/// images it showed (mime type and base64 data).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolResult {
+    pub text: String,
+    pub is_error: bool,
+    pub images: Vec<(String, String)>,
+}
+
+impl ToolResult {
+    /// A call that worked and returned text.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A call that failed, with why.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            images: Vec::new(),
+        }
+    }
+
+    /// The MCP `tools/call` result: the text, then one block per image.
+    fn to_mcp(&self) -> Value {
+        let mut content = vec![json!({"type": "text", "text": self.text})];
+        content.extend(
+            self.images
+                .iter()
+                .map(|(mime, data)| json!({"type": "image", "data": data, "mimeType": mime})),
+        );
+        json!({"content": content, "isError": self.is_error})
+    }
+}
+
+/// The boxed future a [`ToolHandler`] returns.
+pub type Call = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
+
+/// Runs one tool call and returns what agy shows the model.
 pub trait ToolHandler: Send + Sync {
     /// name is the bare tool name (js); arguments is the object agy sent.
-    fn call(&self, name: &str, arguments: Value) -> Pin<Box<dyn Future<Output = String> + Send>>;
+    fn call(&self, name: &str, arguments: Value) -> Call;
 }
 
 /// The JSON-RPC answer to one MCP message. None for a notification, which
@@ -54,8 +96,7 @@ pub async fn answer(
                 return Some(error(&id, -32602, "unknown tool"));
             }
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-            let text = handler.call(name, arguments).await;
-            json!({"content": [{"type": "text", "text": text}], "isError": false})
+            handler.call(name, arguments).await.to_mcp()
         }
         _ => return Some(error(&id, -32601, "method not found")),
     };
@@ -215,16 +256,18 @@ mod tests {
     struct Echo;
 
     impl ToolHandler for Echo {
-        fn call(
-            &self,
-            name: &str,
-            arguments: Value,
-        ) -> Pin<Box<dyn Future<Output = String> + Send>> {
-            let text = format!(
-                "{name}:{}",
-                arguments.get("code").and_then(Value::as_str).unwrap_or("")
-            );
-            Box::pin(async move { text })
+        fn call(&self, name: &str, arguments: Value) -> Call {
+            let code = arguments.get("code").and_then(Value::as_str).unwrap_or("");
+            let result = match code {
+                "throw" => ToolResult::error("Error: thrown"),
+                "show" => ToolResult {
+                    text: "[Image #1] dot.png".into(),
+                    is_error: false,
+                    images: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+                },
+                code => ToolResult::text(format!("{name}:{code}")),
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -263,6 +306,25 @@ mod tests {
         let reply = answer(&message, &tools(), &handler()).await.unwrap();
         assert_eq!(reply["result"]["content"][0]["text"], "js:return 1");
         assert_eq!(reply["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_an_error_result() {
+        let message = json!({"id": 3, "method": "tools/call", "params": {"name": "js", "arguments": {"code": "throw"}}});
+        let reply = answer(&message, &tools(), &handler()).await.unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], "Error: thrown");
+        assert_eq!(reply["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn shown_images_follow_the_text() {
+        let message = json!({"id": 3, "method": "tools/call", "params": {"name": "js", "arguments": {"code": "show"}}});
+        let reply = answer(&message, &tools(), &handler()).await.unwrap();
+        let content = &reply["result"]["content"];
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert_eq!(content[1]["data"], "iVBORw0KGgo=");
     }
 
     #[tokio::test]

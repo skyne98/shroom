@@ -73,6 +73,7 @@ async fn a_crashed_turn_is_retried_on_a_fresh_lane() {
     let cancel = CancellationToken::new();
     let (js, bound) = JsTool::new(cancel.clone());
     let model = Model::agy("gemini-4-neon-high").with_agy(
+        "recover-test",
         dir.clone(),
         shroom_backend::js_mcp_tools(),
         Arc::new(js),
@@ -123,6 +124,7 @@ async fn the_chosen_model_reaches_agy() {
     let (js, bound) = JsTool::new(cancel.clone());
     // The user picked the flash model; agy must be told that, not its default.
     let model = Model::agy("gemini-3.8-flash-low").with_agy(
+        "model-test",
         dir.clone(),
         shroom_backend::js_mcp_tools(),
         Arc::new(js),
@@ -162,8 +164,13 @@ async fn a_cancelled_js_program_stops_at_once() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let args = serde_json::json!({"title": "long", "code": "let n = 0; for (let i = 0; i < 2000000000; i++) { n += i } return 'done ' + n"});
     let started = std::time::Instant::now();
-    let text = agent.js(&args, &tx, &cancel).await;
+    let result = agent.js(&args, &tx, &cancel).await;
     let took = started.elapsed();
+    assert!(
+        result.is_error,
+        "a stopped program is an error result for agy"
+    );
+    let text = result.text;
     assert!(
         took < std::time::Duration::from_secs(5),
         "stopped at once: took {took:?}"
@@ -199,6 +206,7 @@ async fn a_stop_in_a_later_turn_stops_its_own_js_program() {
     let cancel1 = CancellationToken::new();
     let (js1, bound1) = JsTool::new(cancel1.clone());
     let model1 = Model::agy("gemini-4-neon-high").with_agy(
+        "stale-stop",
         dir.clone(),
         shroom_backend::js_mcp_tools(),
         Arc::new(js1),
@@ -214,6 +222,7 @@ async fn a_stop_in_a_later_turn_stops_its_own_js_program() {
     let cancel2 = CancellationToken::new();
     let (js2, bound2) = JsTool::new(cancel2.clone());
     let model2 = Model::agy("gemini-4-neon-high").with_agy(
+        "stale-stop",
         dir.clone(),
         shroom_backend::js_mcp_tools(),
         Arc::new(js2),
@@ -245,5 +254,216 @@ async fn a_stop_in_a_later_turn_stops_its_own_js_program() {
     assert!(
         log_text.contains("long js result error"),
         "the program was stopped, not finished: {log_text:?}"
+    );
+}
+
+/// A turn the user stops is stopped in agy too: shroom sends session/cancel
+/// and reads off what agy still says for it, so the next turn's answer is
+/// its own, not the stopped turn's late text.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn a_stopped_turn_is_cancelled_in_agy_and_does_not_leak() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+
+    let cancel1 = CancellationToken::new();
+    let (js1, bound1) = JsTool::new(cancel1.clone());
+    let model1 = Model::agy("gemini-4-neon-high").with_agy(
+        "cancel-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js1),
+    );
+    let agent1 = Arc::new(Agent::new(model1).cache_key("cancel-test"));
+    let _ = bound1.set(agent1.clone());
+    let stopper = cancel1.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        stopper.cancel();
+    });
+    let mut messages = vec![user("use long js please")];
+    let stopped = agent1.run(&mut messages, &tx, &cancel1).await;
+    assert!(stopped.is_err(), "the turn was stopped");
+
+    // The next turn on the same lane gets its own answer.
+    let cancel2 = CancellationToken::new();
+    let (js2, bound2) = JsTool::new(cancel2.clone());
+    let model2 = Model::agy("gemini-4-neon-high").with_agy(
+        "cancel-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js2),
+    );
+    let agent2 = Arc::new(Agent::new(model2).cache_key("cancel-test"));
+    let _ = bound2.set(agent2.clone());
+    messages.push(user("hello again"));
+    let next = agent2.run(&mut messages, &tx, &cancel2).await;
+    let answer = reply_text(&messages);
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("cancel-test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        next.is_ok(),
+        "the next turn ran: {:?} log {log_text:?}",
+        next.err()
+    );
+    assert!(
+        log_text.contains("cancel"),
+        "agy was told to stop: {log_text:?}"
+    );
+    assert!(
+        answer.starts_with("stub model") && !answer.contains("long"),
+        "the next turn's answer is its own: {answer:?} log {log_text:?}"
+    );
+    assert_eq!(
+        log_text.matches("session/new").count(),
+        1,
+        "the stopped turn kept its session: {log_text:?}"
+    );
+    assert!(
+        log_text.contains("prompt hello again"),
+        "the next turn sent only the new message as its turn: {log_text:?}"
+    );
+}
+
+/// Two conversations with the same cache key but different lanes get two
+/// agy sessions; a conversation without a lane gets a session per call and
+/// leaves no lane behind. A fresh session is given shroom's instructions and
+/// the conversation so far.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn lanes_are_kept_apart_and_fresh_sessions_get_the_history() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-lanes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let cancel = CancellationToken::new();
+    let agent_on = |lane: Option<&str>| {
+        let (js, bound) = JsTool::new(cancel.clone());
+        let model = match lane {
+            Some(lane) => Model::agy("gemini-4-neon-high").with_agy(
+                lane,
+                dir.clone(),
+                shroom_backend::js_mcp_tools(),
+                Arc::new(js),
+            ),
+            None => Model::agy("gemini-4-neon-high"),
+        };
+        let agent = Arc::new(Agent::new(model).cache_key("shared-key"));
+        let _ = bound.set(agent.clone());
+        agent
+    };
+
+    let mut one = vec![user("first sibling")];
+    let mut two = vec![user("second sibling")];
+    let a = agent_on(Some("lanes-test/agent-a1"));
+    let b = agent_on(Some("lanes-test/agent-a2"));
+    let (ra, rb) = tokio::join!(a.run(&mut one, &tx, &cancel), b.run(&mut two, &tx, &cancel));
+    assert!(ra.is_ok() && rb.is_ok(), "{:?} {:?}", ra.err(), rb.err());
+    let open = shroom_ai::agy::open_lanes();
+    assert!(
+        open.iter()
+            .any(|lane| lane.starts_with("lanes-test/agent-a1 "))
+            && open
+                .iter()
+                .any(|lane| lane.starts_with("lanes-test/agent-a2 ")),
+        "one lane each: {open:?}"
+    );
+    shroom_ai::agy::close("lanes-test");
+    let open = shroom_ai::agy::open_lanes();
+    assert!(
+        !open.iter().any(|lane| lane.starts_with("lanes-test")),
+        "closing the chat's lane closed its subagents': {open:?}"
+    );
+
+    // A conversation agy has not seen (no lane: a fresh session per call).
+    let mut later = vec![
+        user("what is the falcon's name"),
+        Message::assistant(vec![Content::Text {
+            text: "it is Ferdinand".into(),
+        }]),
+        user("and the colour"),
+    ];
+    let c = agent_on(None);
+    let rc = c.run(&mut later, &tx, &cancel).await;
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    let open = shroom_ai::agy::open_lanes();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(rc.is_ok(), "{:?} log {log_text:?}", rc.err());
+    assert_eq!(
+        log_text.matches("session/new").count(),
+        3,
+        "two siblings and one lane-less call, three sessions: {log_text:?}"
+    );
+    assert!(
+        log_text.contains("history user: what is the falcon's name / assistant: it is Ferdinand"),
+        "the fresh session got the conversation: {log_text:?}"
+    );
+    assert!(
+        log_text.contains("prompt and the colour"),
+        "the turn is the last user message: {log_text:?}"
+    );
+    assert!(
+        log_text.matches("instructions").count() >= 3,
+        "every fresh session got shroom's instructions: {log_text:?}"
+    );
+    assert!(
+        open.iter().all(|lane| !lane.contains("shared-key")),
+        "the lane-less call left no lane: {open:?}"
+    );
+}
+
+/// A failed program is an error result for agy, not a success.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn a_failed_program_is_an_mcp_error() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+    let cancel = CancellationToken::new();
+    let (js, bound) = JsTool::new(cancel.clone());
+    let model = Model::agy("gemini-4-neon-high").with_agy(
+        "fail-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js),
+    );
+    let agent = Arc::new(Agent::new(model).cache_key("fail-test"));
+    let _ = bound.set(agent.clone());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let mut messages = vec![user("use failing js")];
+    let run = agent.run(&mut messages, &tx, &cancel).await;
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("fail-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.is_ok(), "{:?}", run.err());
+    assert!(
+        log_text.contains("failing js isError True"),
+        "agy was told the program failed: {log_text:?}"
     );
 }

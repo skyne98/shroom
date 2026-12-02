@@ -510,7 +510,10 @@ impl Agents {
                 Some((model, window)) => {
                     let (js, bound) = crate::JsTool::new(cancel.clone());
                     let model = if model.is_agy() {
+                        // Its own agy session: siblings must not share one
+                        // (history, cwd and turns would mix).
                         model.with_agy(
+                            agy_lane(&scope, &info.id),
                             worktree
                                 .as_ref()
                                 .map_or_else(|| spec.cwd.clone(), |tree| tree.path.clone()),
@@ -617,6 +620,9 @@ impl Agents {
         turns: usize,
         cost: f64,
     ) {
+        // Its agy session holds a process; a later run opens a fresh one
+        // and gives it the conversation.
+        shroom_ai::agy::close(&agy_lane(scope, &child.info().id));
         // Done with its worktree: gone if it holds no work, kept for the
         // parent to merge otherwise.
         let kept = child
@@ -642,6 +648,17 @@ impl Agents {
             cost,
         });
     }
+}
+
+/// The agy lane of a chat's session (see [`Model::with_agy`]): its
+/// subagents' lanes sit under it, so closing it closes theirs too.
+pub fn chat_lane(scope: &str) -> String {
+    format!("shroom-{scope}")
+}
+
+/// The agy lane of one subagent: its own session, under its chat's.
+fn agy_lane(scope: &str, id: &str) -> String {
+    format!("{}/agent-{id}", chat_lane(scope))
 }
 
 /// A title from the task when the parent gave none: its first sentence,
