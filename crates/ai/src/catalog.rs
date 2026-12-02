@@ -190,8 +190,11 @@ struct RawCost {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawInterleaved {
-    Field { field: Option<String> },
-    Flag(bool),
+    Field {
+        field: Option<String>,
+    },
+    /// A bare `true`: interleaved, but it names no field to send back into.
+    Flag(#[allow(dead_code)] bool),
 }
 
 #[derive(Deserialize)]
@@ -261,7 +264,7 @@ impl Catalog {
             }
         }
         entries.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
-        // trim();
+        trim();
         Ok(Self { entries })
     }
 
