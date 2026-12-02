@@ -18,7 +18,7 @@ use crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use shroom_ui::NIGHT;
 use shroom_ui::chat::{Chat, Key, Mods, Outcome};
 use shroom_ui::layout::{Paint, Row};
@@ -531,6 +531,7 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
     };
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .title(format!(" {} ", widget.title))
         .title_style(Style::new().fg(rgb(NIGHT.dim)))
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
@@ -557,6 +558,7 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) {
     };
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .title(format!(" {} ", popup.title))
         .title_alignment(Alignment::Center)
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
@@ -582,6 +584,48 @@ mod tests {
         text.chars()
             .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
             .collect()
+    }
+
+    #[test]
+    fn dialogs_have_rounded_corners() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let popup = shroom_ui::popup::field("rename session".into(), "", "a name", 20);
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|frame| super::draw_popup(frame, frame.area(), popup))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        for corner in ["╭", "╮", "╰", "╯"] {
+            assert!(
+                rows.iter().any(|row| row.contains(corner)),
+                "no {corner} in {rows:#?}"
+            );
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains('┌') || row.contains('└')),
+            "square corners left: {rows:#?}"
+        );
+        let card = shroom_ui::chat::Widget {
+            title: "usage".into(),
+            rows: vec!["12% of the week".into()],
+        };
+        terminal
+            .draw(|frame| super::draw_widget(frame, frame.area(), card))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains('╭')),
+            "the card is round too: {rows:#?}"
+        );
     }
 
     #[test]
