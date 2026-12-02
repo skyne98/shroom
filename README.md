@@ -89,4 +89,5 @@ targets:
   ssh), clicking the code itself selects a line;
 - dragging selects transcript text, ctrl+c copies the selection; the wheel
   scrolls what is under it. In a terminal, shift+drag still selects the
-  terminal's own way.
+  terminal's own way, and scrolling is a step rather than a glide (a grid has
+  no pixels to slide over; the window still glides).

@@ -1547,6 +1547,8 @@ pub struct Chat {
     cache: Option<Cache>,
     /// Rows scrolled up from the bottom; limits as of the last frame.
     scroll: usize,
+    /// Scrolling is a step, not a glide (a terminal has no pixels to spare).
+    snap_scroll: bool,
     max_scroll: usize,
     viewport: usize,
     /// First visible prompt row when the prompt is taller than the box.
@@ -1638,6 +1640,7 @@ impl Chat {
             context: HashMap::new(),
             steer: None,
             motions: Motions::default(),
+            snap_scroll: false,
             seen: None,
             seen_notice: None,
             seen_pick: None,
@@ -2082,6 +2085,13 @@ impl Chat {
     /// Pixel clients call this: the transcript scrolls by fractions of a row.
     pub fn with_pixels(mut self) -> Self {
         self.pixels = true;
+        self
+    }
+
+    /// Scroll by whole rows at once, with no glide (a terminal redraws the
+    /// grid, so a glide is a dozen frames of the same rows moving).
+    pub fn with_snap_scroll(mut self) -> Self {
+        self.snap_scroll = true;
         self
     }
 
@@ -5659,6 +5669,13 @@ impl Chat {
             }
             _ => {}
         }
+        if self.snap_scroll {
+            let scroll = self.scroll.min(self.max_scroll) as f64;
+            // Put it there and settle: a terminal has nothing to glide over.
+            self.motions.follow(Anim::Scroll, scroll, Spring::GLIDE);
+            self.motions.snap(Anim::Scroll, scroll);
+            return scroll;
+        }
         self.motions
             .follow(Anim::Scroll, self.scroll as f64, Spring::GLIDE)
             .clamp(0.0, self.max_scroll as f64)
@@ -7285,6 +7302,26 @@ mod motion_tests {
         assert!(fractions > 0, "pixel scrolling moved by fractions");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn a_terminal_scrolls_in_steps_not_glides() {
+        let (chat, dir) = chat();
+        let mut chat = chat.with_snap_scroll();
+        chat.dispatch(Action::Append(lines(60)));
+        let mut t = Instant::now();
+        chat.frame_at(COLS, ROWS, t);
+        settle(&mut chat, &mut t, 60);
+        let before = text(&chat.frame_at(COLS, ROWS, t));
+        chat.wheel(3.0);
+        let after = text(&chat.frame_at(COLS, ROWS, t));
+        assert_eq!(chat.motions.value(&super::Anim::Scroll), Some(3.0));
+        assert!(!chat.animating(), "nothing left to glide");
+        assert_ne!(before, after, "the next frame is already there");
+        // The same rows a glided scroll would only reach frames later.
+        t += FRAME * 40;
+        assert_eq!(text(&chat.frame_at(COLS, ROWS, t)), after);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

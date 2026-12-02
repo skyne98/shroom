@@ -216,7 +216,8 @@ fn main() -> std::io::Result<()> {
             shroom_ui::cli::Resume::Session(id) => chat.session(id),
         };
     }
-    let mut chat = chat.with_mouse().with_startup_prompt();
+    // A terminal redraws cells, not pixels: scrolling is a step, not a glide.
+    let mut chat = chat.with_mouse().with_snap_scroll().with_startup_prompt();
     let mut terminal = ratatui::init();
     let mut out = std::io::stdout();
     // Mouse reporting: hover and clicks on rows that do something, the wheel
