@@ -324,6 +324,21 @@ pub fn soft_break(row: &[Run]) -> Option<&'static str> {
     }
 }
 
+/// Adds a piece to a row, joining it to the run before it when they share a
+/// paint. The wrap below walks the text a word at a time, and one run per word
+/// costs several times what the words do: a 77-column line of prose is fifteen
+/// runs where it needs one.
+fn push(row: &mut Row, text: &str, paint: Paint) {
+    if !text.is_empty()
+        && let Some(last) = row.last_mut()
+        && last.paint == paint
+    {
+        last.text.push_str(text);
+        return;
+    }
+    row.push(run(text, paint));
+}
+
 /// Word-wrap `body` to `width` cells. Row one starts with `first`, later rows
 /// with `hang` so wrapped text keeps its column. `fill` pads every row to the
 /// full width (bands behind prompts and code).
@@ -339,7 +354,8 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
                 face: Face::Mono,
                 ..paint
             };
-            row.push(run(" ".repeat(pad as usize), paint));
+            let spaces = " ".repeat(pad as usize);
+            push(row, &spaces, paint);
         }
         rows.push(std::mem::take(row));
     }
@@ -365,7 +381,7 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
                     // Trailing spaces may hang past the edge; clip them.
                     let fits = fit_prefix(rest, paint, width as f32 - col);
                     col += text_width(&fits, paint);
-                    row.push(run(fits, paint));
+                    push(&mut row, &fits, paint);
                     empty = false;
                     at_space = rest.ends_with(' ');
                     break;
@@ -391,7 +407,7 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
                 };
                 col += text_width(&piece, paint);
                 rest = &rest[piece.len()..];
-                row.push(run(piece, paint));
+                push(&mut row, &piece, paint);
                 empty = false;
                 at_space = false;
             }
@@ -2181,5 +2197,33 @@ mod tests {
     fn slice_keeps_styles() {
         let row = vec![run("ab", TEXT), run("cd", DIM)];
         assert_eq!(slice(&row, 1..3), [run("b", TEXT), run("c", DIM)]);
+    }
+
+    #[test]
+    fn wrapped_words_join_the_run_they_share_a_paint_with() {
+        let body = vec![run(
+            "the quick brown fox jumps over the lazy dog and keeps on going past the edge",
+            TEXT,
+        )];
+        let rows = wrap(Vec::new(), Vec::new(), body, 40, None);
+        assert!(rows.len() > 1, "it wraps: {rows:?}");
+        for row in &rows {
+            let mut pieces = row.iter().filter(|run| !run.text.is_empty());
+            assert!(pieces.next().is_some(), "text: {row:?}");
+            assert!(
+                pieces.next().is_none(),
+                "one run per row of prose, words and all: {row:?}"
+            );
+        }
+        assert_eq!(rows[0][0].paint, TEXT);
+        // A new paint starts a run of its own.
+        let mixed = vec![
+            run("plain ", TEXT),
+            run("loud", TEXT.bold()),
+            run(" again", TEXT),
+        ];
+        let rows = wrap(Vec::new(), Vec::new(), mixed, 80, None);
+        let texts: Vec<&str> = rows[0].iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(texts, ["plain ", "loud", " again"]);
     }
 }
