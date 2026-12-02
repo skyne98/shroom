@@ -1521,7 +1521,9 @@ pub struct Chat {
     /// Columns of the whole window, last frame.
     window_cols: usize,
     /// Folded runs the user opened, per session (keyed by line index).
-    unfolded: HashMap<DocId, std::collections::HashSet<usize>>,
+    /// Steps folded or opened by a click (true = open), per doc; what is not
+    /// there follows ctrl+o.
+    unfolded: HashMap<DocId, std::collections::HashMap<usize, bool>>,
     /// The session being renamed, and whether to go back to the session
     /// list afterwards.
     renaming: Option<(DocId, bool)>,
@@ -1573,8 +1575,9 @@ pub struct Chat {
     /// The row under the pointer itself (a code panel lights its button for
     /// the whole block, not only the head).
     pointer: Option<usize>,
-    /// Rows of every code panel with a copy button, and the row of its head.
-    copy_panels: Vec<(std::ops::Range<usize>, usize)>,
+    /// Rows of every block that lights a head row under the pointer (a code
+    /// panel its copy button, an opened step its ▾ header), and that row.
+    lights: Vec<(std::ops::Range<usize>, usize)>,
     /// The window's Material components: state layers, ripples, shapes.
     controls: motion::Controls,
     /// Last frame's transcript: first content row shown, top padding rows,
@@ -1709,7 +1712,7 @@ impl Chat {
             hover_targets: HashMap::new(),
             hovered: None,
             pointer: None,
-            copy_panels: Vec::new(),
+            lights: Vec::new(),
             controls: motion::Controls::default(),
             shown_from: (0, 0),
             tail_rows: Vec::new(),
@@ -1977,6 +1980,20 @@ impl Chat {
         (self.hovered, on)
     }
 
+    /// The doc on screen: the one a click's folds belong to.
+    fn viewed_doc(&self) -> DocId {
+        self.client.app().selected().map_or(0, |doc| doc.id)
+    }
+
+    /// A step's fold: what a click set, else ctrl+o's switch.
+    fn step_open(&self, doc: DocId, key: usize) -> bool {
+        self.unfolded
+            .get(&doc)
+            .and_then(|steps| steps.get(&key))
+            .copied()
+            .unwrap_or(self.settings.details)
+    }
+
     /// What a row of the last frame highlights: itself when a click there does
     /// something, the head of its code panel when it is inside one.
     fn target_at(&self, row: usize) -> Option<usize> {
@@ -1987,7 +2004,7 @@ impl Chat {
             Some(Hit::Copy(_) | Hit::Unfold(_)) => return Some(row),
             _ => {}
         }
-        self.copy_panels
+        self.lights
             .iter()
             .find(|(rows, _)| rows.contains(&row))
             .map(|(_, head)| *head)
@@ -2277,10 +2294,9 @@ impl Chat {
             Some(Hit::Open(path)) => return Outcome::Open(path),
             Some(Hit::Unfold(key)) => {
                 let doc = self.client.app().selected().map_or(0, |doc| doc.id);
-                let open = self.unfolded.entry(doc).or_default();
-                if !open.remove(&key) {
-                    open.insert(key);
-                }
+                // One click flips that step alone, whatever ctrl+o does.
+                let open = !self.step_open(doc, key);
+                self.unfolded.entry(doc).or_default().insert(key, open);
                 self.cache = None;
                 // Rows below the fold move: the selection would land on others.
                 self.picked = None;
@@ -2978,6 +2994,8 @@ impl Chat {
 
     fn toggle_thinking(&mut self) {
         self.settings.details = !self.settings.details;
+        // The switch wins: steps opened or closed by hand follow it again.
+        self.unfolded.clear();
         self.notice = Some(if self.settings.details {
             "✓ showing all reasoning and tool calls · ctrl+o folds them".into()
         } else {
@@ -5159,22 +5177,25 @@ impl Chat {
                 copy.row += stored + gap;
                 copy
             });
-            self.copy_panels = cache
-                .laid
-                .copies
-                .iter()
-                .filter_map(|copy| {
-                    let panel = cache.laid.panels.iter().find(|(rows, _, kind)| {
-                        *kind == layout::Panel::Code && rows.start == copy.row
-                    })?;
-                    ((start..end).contains(&copy.row)).then(|| {
-                        (
-                            pad + panel.0.start - start..pad + panel.0.end - start,
-                            pad + copy.row - start,
-                        )
-                    })
+            let spots = cache.laid.copies.iter().filter_map(|copy| {
+                let panel = cache.laid.panels.iter().find(|(rows, _, kind)| {
+                    *kind == layout::Panel::Code && rows.start == copy.row
+                })?;
+                ((start..end).contains(&copy.row)).then(|| {
+                    (
+                        pad + panel.0.start - start..pad + panel.0.end - start,
+                        pad + copy.row - start,
+                    )
                 })
-                .collect();
+            });
+            // A step's body lights its ▾ header, which sits above the body.
+            let steps = cache.laid.spans.iter().filter_map(|(rows, head)| {
+                let from = rows.start.max(start);
+                let to = rows.end.min(end);
+                ((start..end).contains(&head) && from < to)
+                    .then(|| (pad + from - start..pad + to - start, pad + head - start))
+            });
+            self.lights = spots.chain(steps).collect();
             for copy in cache.laid.copies.iter().cloned().chain(live) {
                 let row = copy.row;
                 if (start..end).contains(&row) {
@@ -5818,7 +5839,16 @@ impl Chat {
             }
             // What a click would do, while the pointer is over a target.
             match self.hovered.and_then(|row| self.hits.get(row)?.clone()) {
-                Some(Hit::Unfold(_)) => items.push("click opens · ctrl+o all"),
+                // A step's body lifts its header; only the header takes a
+                // click (the body selects text).
+                Some(Hit::Unfold(key)) if self.pointer == self.hovered => {
+                    let open = self.step_open(self.viewed_doc(), key);
+                    items.push(if open {
+                        "click folds the step"
+                    } else {
+                        "click opens the step · ctrl+o all"
+                    });
+                }
                 // The button lights from the whole block; only its head copies.
                 Some(Hit::Copy(_)) if self.pointer == self.hovered => {
                     items.push("click copies the code");
@@ -6200,6 +6230,75 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_lights_a_step_header_from_its_body() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&sample())
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let rows = |chat: &mut super::Chat| -> Vec<String> {
+            let frame = chat.frame(80, 20);
+            frame
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+                .collect()
+        };
+        let hint = |chat: &mut super::Chat| -> String {
+            let frame = chat.frame(80, 20);
+            frame.rows[frame.status]
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect()
+        };
+        let at = rows(&mut chat)
+            .iter()
+            .position(|r| r.starts_with("▸ read config"))
+            .expect("a folded step");
+        assert!(chat.hover_row(at));
+        assert!(
+            hint(&mut chat).contains("click opens the step"),
+            "{}",
+            hint(&mut chat)
+        );
+        // Opened, the header stays the target: the pointer anywhere in the
+        // step lifts it, and only on it does the hint say what a click does.
+        chat.click(at, 4, 1, super::Mods::default());
+        let open = rows(&mut chat);
+        let head = open
+            .iter()
+            .position(|r| r.starts_with("▾ read config"))
+            .expect("an open step");
+        let body_row = open
+            .iter()
+            .position(|r| r.starts_with("⏵ read config"))
+            .expect("what it did");
+        assert!(chat.hover_row(body_row));
+        assert_eq!(
+            chat.hovered,
+            Some(head),
+            "the header lifts: lights {:?} body {body_row} head {head}",
+            chat.lights
+        );
+        assert_eq!(chat.pointer, Some(body_row));
+        assert!(
+            !hint(&mut chat).contains("click"),
+            "the body copies and selects, it does not fold: {}",
+            hint(&mut chat)
+        );
+        assert!(chat.hover_row(head));
+        assert!(
+            hint(&mut chat).contains("click folds the step"),
+            "{}",
+            hint(&mut chat)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn finished_work_folds_and_opens_on_click_or_ctrl_o() {
         let body = format!(
             "{}{}",
@@ -6231,14 +6330,18 @@ mod tests {
             !rows.iter().any(|r| r.contains("then answer")),
             "only its first line"
         );
-        // A click opens it, another closes it.
+        // A click opens that step alone: the reasoning above stays folded.
         chat.click(at, 4, 1, super::Mods::default());
         let open = text(&mut chat);
         assert!(
-            open.iter().any(|r| r.starts_with("✻ look at the files")),
+            open.iter().any(|r| r.starts_with("⏵ read config")),
             "{open:#?}"
         );
         assert!(open.iter().any(|r| r.contains("✗ sh    cargo test -q")));
+        assert!(
+            open.iter().any(|r| r.starts_with("▸ look at the files")),
+            "the other step is untouched: {open:#?}"
+        );
         let at = open
             .iter()
             .position(|r| r.starts_with("▾ read config"))
@@ -6249,6 +6352,21 @@ mod tests {
                 .iter()
                 .any(|r| r.starts_with("▸ read config")),
             "closed again"
+        );
+        // And opening the reasoning leaves the program folded.
+        let thinking = rows
+            .iter()
+            .position(|r| r.starts_with("▸ look at the files"))
+            .expect("a reasoning step");
+        chat.click(thinking, 4, 1, super::Mods::default());
+        let one = text(&mut chat);
+        assert!(
+            one.iter().any(|r| r.starts_with("✻ look at the files")),
+            "{one:#?}"
+        );
+        assert!(
+            one.iter().any(|r| r.starts_with("▸ read config")),
+            "the program stays folded: {one:#?}"
         );
         // ctrl+o shows everything.
         chat.key(

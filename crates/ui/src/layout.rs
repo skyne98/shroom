@@ -436,8 +436,12 @@ pub struct Laid {
     /// Every image preview: where its cells are, for clients that draw the
     /// real picture over them.
     pub images: Vec<Picture>,
-    /// (row, key) of every folded run's summary row: a click opens it.
+    /// (row, key) of every step's summary row (▸ folded, ▾ open): a click
+    /// folds or opens that step.
     pub folds: Vec<(usize, usize)>,
+    /// (rows of an opened step's body, row of its ▾ header): the pointer
+    /// lights the header from anywhere in the step.
+    pub spans: Vec<(Range<usize>, usize)>,
     /// Blocks drawn on a card: (rows, columns, kind).
     pub panels: Vec<(Range<usize>, Range<usize>, Panel)>,
     /// (row of each message's first row, its clock as the body stores it).
@@ -451,8 +455,9 @@ pub struct Laid {
 pub struct Fold<'a> {
     /// Everything expanded (ctrl+o).
     pub all: bool,
-    /// Runs opened one by one (a click), keyed by their first line's index.
-    pub open: Option<&'a std::collections::HashSet<usize>>,
+    /// Steps opened or closed one by one (a click), keyed by their first
+    /// line's index; what is not there follows `all`.
+    pub open: Option<&'a std::collections::HashMap<usize, bool>>,
     /// Index of the first line given, in the whole transcript (for keys).
     pub base: usize,
 }
@@ -466,7 +471,10 @@ impl Fold<'_> {
     }
 
     fn opened(&self, key: usize) -> bool {
-        self.all || self.open.is_some_and(|open| open.contains(&key))
+        match self.open.and_then(|open| open.get(&key)) {
+            Some(open) => *open,
+            None => self.all,
+        }
     }
 }
 
@@ -499,6 +507,12 @@ impl Laid {
                 .folds
                 .into_iter()
                 .map(|(row, key)| (row + offset, key)),
+        );
+        self.spans.extend(
+            other
+                .spans
+                .into_iter()
+                .map(|(rows, head)| (rows.start + offset..rows.end + offset, head + offset)),
         );
         self.panels.extend(
             other
@@ -622,7 +636,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
     let mut previous: Option<Role> = None;
     let mut at = 0;
     while at < blocks.len() {
-        let (start, _, role) = blocks[at];
+        let (_, _, role) = blocks[at];
         if !is_work(role) {
             block_rows(
                 &mut laid,
@@ -644,85 +658,82 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
             .position(|block| !is_work(block.2) && block.2 != Role::Image)
             .map_or(blocks.len(), |offset| at + offset);
         let run = &blocks[at..end];
-        let key = fold.base + start;
-        if fold.opened(key) {
-            // Opened by a click: a ▾ header above it folds it again.
-            if !fold.all {
-                if previous.is_some() {
+        let now = live && end == blocks.len();
+        let (done, current) = if now {
+            (&run[..run.len() - 1], run.last().copied())
+        } else {
+            (run, None)
+        };
+        // Every finished step folds on its own: a short row that says what it
+        // was and what it cost, opening just that step. A call with no
+        // program above it belongs to no step (the same call is hidden today).
+        let steps = done
+            .iter()
+            .copied()
+            .filter(|block| is_work(block.2) && block.2 != Role::Call);
+        let mut summary = false;
+        for step in steps {
+            let key = fold.base + step.0;
+            if fold.opened(key) {
+                // Opened by a click: a ▾ header above it folds it again.
+                // ctrl+o shows everything, with no header to fold step by step.
+                let mut head = None;
+                if !fold.all {
+                    if previous.is_some() {
+                        laid.rows.push(Row::new());
+                    }
+                    laid.folds.push((laid.rows.len(), key));
+                    laid.rows.push(summary_row(lines, &[step], width, "▾ "));
+                    head = Some(laid.rows.len() - 1);
+                }
+                let body = laid.rows.len();
+                block_rows(
+                    &mut laid,
+                    &mut previous,
+                    lines,
+                    step,
+                    width,
+                    copy,
+                    true,
+                    false,
+                );
+                if let Some(head) = head {
+                    laid.spans.push((body..laid.rows.len(), head));
+                }
+                summary = false;
+            } else {
+                if !summary && previous.is_some() {
                     laid.rows.push(Row::new());
                 }
                 laid.folds.push((laid.rows.len(), key));
-                laid.rows.push(summary_row(lines, run, width, "▾ "));
-                previous = Some(Role::Program);
-            }
-            for (n, &block) in run.iter().enumerate() {
-                let now = live && end == blocks.len() && n + 1 == run.len();
-                block_rows(
-                    &mut laid,
-                    &mut previous,
-                    lines,
-                    block,
-                    width,
-                    copy,
-                    true,
-                    now,
-                );
-            }
-        } else {
-            let now = live && end == blocks.len();
-            let (done, current) = if now {
-                (&run[..run.len() - 1], run.last().copied())
-            } else {
-                (run, None)
-            };
-            let work: Vec<_> = done
-                .iter()
-                .copied()
-                .filter(|block| is_work(block.2))
-                .collect();
-            // One short row per finished step, never one for the whole run:
-            // each says what it was and what it cost. A click opens the run.
-            // A call with no program above it belongs to no step (the same
-            // call is hidden today).
-            let steps: Vec<_> = work
-                .iter()
-                .copied()
-                .filter(|block| block.2 != Role::Call)
-                .collect();
-            if !steps.is_empty() && previous.is_some() {
-                laid.rows.push(Row::new());
-            }
-            for &step in &steps {
-                laid.folds.push((laid.rows.len(), key));
                 laid.rows.push(summary_row(lines, &[step], width, "▸ "));
+                previous = Some(step.2);
+                summary = true;
             }
-            if !steps.is_empty() {
-                previous = Some(Role::Program);
-            }
-            for &block in done.iter().filter(|block| block.2 == Role::Image) {
-                block_rows(
-                    &mut laid,
-                    &mut previous,
-                    lines,
-                    block,
-                    width,
-                    copy,
-                    true,
-                    false,
-                );
-            }
-            if let Some(block) = current {
-                block_rows(
-                    &mut laid,
-                    &mut previous,
-                    lines,
-                    block,
-                    width,
-                    copy,
-                    false,
-                    true,
-                );
-            }
+        }
+        for &block in done.iter().filter(|block| block.2 == Role::Image) {
+            block_rows(
+                &mut laid,
+                &mut previous,
+                lines,
+                block,
+                width,
+                copy,
+                true,
+                false,
+            );
+        }
+        if let Some(block) = current {
+            block_rows(
+                &mut laid,
+                &mut previous,
+                lines,
+                block,
+                width,
+                copy,
+                false,
+                true,
+            );
         }
         at = end;
     }

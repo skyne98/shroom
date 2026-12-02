@@ -81,8 +81,9 @@ Both frontends take the pointer the same way, since the frame carries the
 targets:
 
 - a folded step lifts to a band under the pointer, its mark in the accent;
-  a click opens the run it belongs to (another click on the `▾` header folds
-  it back), ctrl+o opens every run;
+  a click opens that step alone (another click on its `▾` header folds it
+  back), and the pointer anywhere in the opened step lifts its header.
+  ctrl+o opens every step;
 - a code panel lights its `copy` button from anywhere over the block; clicking
   the head copies the code (the terminal sends it as OSC 52, so it works over
   ssh), clicking the code itself selects a line;
