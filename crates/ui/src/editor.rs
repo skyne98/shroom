@@ -311,14 +311,10 @@ impl Editor {
         Some(text)
     }
 
-    /// Esc: drop the selection first, then the text (undoable).
-    pub fn escape(&mut self) {
-        if self.selection().is_some() {
-            self.anchor = None;
-        } else if !self.text.is_empty() {
-            self.checkpoint(false);
-            self.replace(0..self.text.len(), "");
-        }
+    /// Let go of the selection, keeping the text: Esc cancels, it does not
+    /// clear what was written.
+    pub fn deselect(&mut self) {
+        self.anchor = None;
     }
 
     pub fn undo(&mut self) {

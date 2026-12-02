@@ -72,9 +72,9 @@ pub enum Mode {
 pub fn hints(mode: Mode, typing: bool, generating: bool) -> &'static str {
     match mode {
         Mode::Picker => "enter open · ↑/↓ move · esc close",
-        Mode::Chat if generating && typing => "enter steer · shift+enter newline · esc clear",
+        Mode::Chat if generating && typing => "enter steer · shift+enter newline · esc stop",
         Mode::Chat if generating => "type to steer · esc stop · ctrl+o details",
-        Mode::Chat if typing => "enter send · shift+enter newline · esc clear",
+        Mode::Chat if typing => "enter send · shift+enter newline · ctrl+c clear",
         Mode::Chat => "ctrl+p commands · ctrl+s sessions · ctrl+l model · f1 help",
     }
 }
@@ -188,12 +188,14 @@ fn classify(line: &str) -> Line {
             return Line {
                 role,
                 text: text.to_string(),
+                at: None,
             };
         }
     }
     Line {
         role: Role::Assistant,
         text: line.to_string(),
+        at: None,
     }
 }
 
@@ -207,6 +209,9 @@ pub fn answer_lines(text: &str) -> Vec<Line> {
 pub struct Line {
     pub role: Role,
     pub text: String,
+    /// Its message's clock, as the body stores it (`2026-02-14 14:32`); on
+    /// the message's first line ([crate::clock_text] is what shows).
+    pub at: Option<String>,
 }
 
 /// Turns the stored body into renderable lines: `> ` marks a user message,
@@ -224,6 +229,126 @@ pub fn user_turn(prompt: &str) -> String {
         .collect()
 }
 
+/// Input text with the terminal's own codes cut out: whatever a terminal,
+/// a clipboard or an ssh session wrapped around the text (`ESC[31m` colours,
+/// `ESC]0;title` titles, cursor reports, bracketed-paste markers) is not
+/// part of what was written. Newlines and tabs stay; CRLF and a lone CR
+/// become newlines, and other control characters go.
+pub fn clean(text: &str) -> String {
+    let text = if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => out.push('\n'),
+            '\n' | '\t' => out.push(c),
+            '\u{1b}' => skip_escape(&mut chars),
+            // Other C0 and C1 controls (BEL, BS, DEL…), and the byte-order mark.
+            c if c.is_control() || c == '\u{feff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Drops the rest of the escape sequence that follows an ESC.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) {
+    let Some(next) = chars.next() else {
+        return;
+    };
+    match next {
+        // CSI: parameters and intermediates, ended by a final byte.
+        '[' => {
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) || !('\u{20}'..='\u{3f}').contains(&c) {
+                    break;
+                }
+            }
+        }
+        // OSC, DCS, SOS, PM, APC: a string, ended by BEL or ST (ESC \).
+        ']' | 'P' | 'X' | '^' | '_' => {
+            while let Some(c) = chars.next() {
+                if c == '\u{07}' {
+                    break;
+                }
+                if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        // A two-character sequence; a charset designation takes one more.
+        '\u{20}'..='\u{2f}' => {
+            chars.next();
+        }
+        _ => {}
+    }
+}
+
+/// The clock line that stamps a message written now:
+/// `[2026-02-14 14:32:07]`, on the line before it. Not a line of the
+/// transcript itself.
+pub fn clock_line(now: std::time::SystemTime) -> String {
+    let at: chrono::DateTime<chrono::Local> = now.into();
+    format!("[{}]\n", at.format(STAMP_SECONDS))
+}
+
+/// The clock a body line carries, if it is one: the text between the
+/// brackets of a [`clock_line`].
+fn line_clock(line: &str) -> Option<&str> {
+    stored_clock(line.trim().strip_prefix('[')?.strip_suffix(']')?)
+}
+
+/// How a body stores a clock, and how one written before seconds were.
+const STAMP_SECONDS: &str = "%Y-%m-%d %H:%M:%S";
+const STAMP_MINUTES: &str = "%Y-%m-%d %H:%M";
+
+/// A clock's text, if it is one (`2026-02-14 14:32:07`, or a stamp from
+/// before seconds). A line that only looks like one (a model writing
+/// `[5 minutes] to run`) stays an answer line.
+fn stored_clock(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let clock = bytes.len() == 16 && minutes(bytes);
+    let seconds = bytes.len() == 19
+        && minutes(bytes)
+        && bytes[16] == b':'
+        && bytes[17..].iter().all(u8::is_ascii_digit);
+    (clock || seconds).then_some(text)
+}
+
+/// The `2026-02-14 14:32` part of a stamp.
+fn minutes(bytes: &[u8]) -> bool {
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    digits(0..4)
+        && bytes.get(4) == Some(&b'-')
+        && digits(5..7)
+        && bytes.get(7) == Some(&b'-')
+        && digits(8..10)
+        && bytes.get(10) == Some(&b' ')
+        && digits(11..13)
+        && bytes.get(13) == Some(&b':')
+        && digits(14..16)
+}
+
+/// What the gutter shows for a stored clock: the time of day to the second
+/// (`14:32:07`). None when it is not a clock.
+pub fn clock_text(stored: &str) -> Option<String> {
+    let stored = stored_clock(stored)?;
+    let at = chrono::NaiveDateTime::parse_from_str(stored, STAMP_SECONDS)
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(stored, STAMP_MINUTES))
+        .ok()?;
+    Some(at.format("%H:%M:%S").to_string())
+}
+
 /// Sessions written before USER marked prompts with `> `, same as a markdown
 /// quote. A prompt was always one line, after a blank (answers end in `\n\n`),
 /// and the answer followed directly; a quote line rarely fits all three.
@@ -238,24 +363,30 @@ fn legacy_prompt(body: &[String], index: usize) -> Option<&str> {
 
 pub fn transcript(body: &[String]) -> Vec<Line> {
     let legacy = !body.iter().any(|line| line.starts_with(USER));
-    let raw: Vec<Line> = body
-        .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let prompt = if legacy {
-                legacy_prompt(body, index)
-            } else {
-                line.strip_prefix(USER)
-            };
-            match prompt {
-                Some(text) => Line {
-                    role: Role::User,
-                    text: text.to_string(),
-                },
-                None => classify(line),
-            }
-        })
-        .collect();
+    let mut raw: Vec<Line> = Vec::with_capacity(body.len());
+    // A clock line stamps the message under it; it is no line of its own.
+    let mut at: Option<String> = None;
+    for (index, line) in body.iter().enumerate() {
+        if let Some(clock) = line_clock(line) {
+            at = Some(clock.to_string());
+            continue;
+        }
+        let prompt = if legacy {
+            legacy_prompt(body, index)
+        } else {
+            line.strip_prefix(USER)
+        };
+        let mut parsed = match prompt {
+            Some(text) => Line {
+                role: Role::User,
+                text: text.to_string(),
+                at: None,
+            },
+            None => classify(line),
+        };
+        parsed.at = at.take();
+        raw.push(parsed);
+    }
     tidy(raw)
 }
 
@@ -677,6 +808,85 @@ mod tests {
             .map(|line| line.text)
             .collect();
         assert_eq!(users, ["hi", "next"]);
+    }
+
+    #[test]
+    fn terminal_junk_is_cut_out_of_input() {
+        let cases = [
+            ("\u{1b}[31mred\u{1b}[0m", "red"),
+            ("\u{1b}[200mhello\u{1b}[201~", "hello"),
+            ("\u{1b}]0;a title\u{07}after", "after"),
+            ("\u{1b}]8;;file:///x\u{1b}\\link", "link"),
+            ("\u{1b}[1;2Hsaved\u{1b}7\u{1b}8", "saved"),
+            ("\u{1b}(Bplain", "plain"),
+            ("bell\u{07}\u{08}del\u{7f}c1\u{9b}", "belldelc1"),
+            ("byte\u{feff}order", "byteorder"),
+            ("dangling\u{1b}", "dangling"),
+            ("a\r\nb\rc", "a\nb\nc"),
+            ("tab\tkept", "tab\tkept"),
+            ("café ✨ kept", "café ✨ kept"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(super::clean(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_clock_line_stamps_the_message_below_it() {
+        let body: Vec<String> = format!(
+            "{}{}hi\nanswer\n\n{}a later note\n",
+            super::clock_line(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_000)
+            ),
+            crate::USER,
+            super::clock_line(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_600)
+            ),
+        )
+        .lines()
+        .map(String::from)
+        .collect();
+        let lines = super::transcript(&body);
+        assert!(
+            lines.iter().all(|line| !line.text.contains("2026")),
+            "clock lines are not lines: {lines:?}"
+        );
+        assert_eq!(lines[0].role, Role::User);
+        assert_eq!(lines[0].text, "hi");
+        assert!(lines[0].at.is_some(), "the prompt carries its clock");
+        assert_eq!(lines[1].at, None, "the answer has none of its own");
+        let note = lines.last().unwrap();
+        assert_eq!(note.text, "a later note");
+        assert!(note.at.is_some(), "the note carries its own");
+        assert_ne!(lines[0].at, note.at);
+    }
+
+    #[test]
+    fn a_clock_reads_as_the_time_of_day() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_000);
+        let line = super::clock_line(now);
+        let stored = line.trim().strip_prefix('[').unwrap();
+        assert!(stored.ends_with(']'), "{line:?}");
+        let stored = stored.trim_end_matches(']');
+        assert_eq!(super::clock_text(stored).unwrap(), &stored[11..19]);
+        assert_eq!(super::clock_text(stored).unwrap().len(), 8, "eight cells");
+        // A stamp written before seconds existed still reads.
+        assert_eq!(super::clock_text("2026-02-14 09:05").unwrap(), "09:05:00");
+        assert_eq!(super::clock_text("not a clock"), None);
+        assert_eq!(super::clock_text("[5 minutes]"), None);
+    }
+
+    #[test]
+    fn a_line_that_only_starts_like_a_clock_stays_an_answer() {
+        let body: Vec<String> = format!("{}[5 minutes] to run", super::user_turn("time it"))
+            .lines()
+            .map(String::from)
+            .collect();
+        let lines = super::transcript(&body);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1].role, Role::Assistant);
+        assert_eq!(lines[1].text, "[5 minutes] to run", "kept as text");
+        assert_eq!(lines[1].at, None, "and not taken for a clock");
     }
 
     #[test]

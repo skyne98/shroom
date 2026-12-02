@@ -362,11 +362,13 @@ pub struct Laid {
     pub folds: Vec<(usize, usize)>,
     /// Blocks drawn on a card: (rows, columns, kind).
     pub panels: Vec<(Range<usize>, Range<usize>, Panel)>,
+    /// (row of each message's first row, its clock as the body stores it).
+    pub times: Vec<(usize, String)>,
 }
 
 /// How finished work (reasoning, programs, subagents) is drawn. By default
-/// each run of it folds into one summary row, so a turn reads as prompt →
-/// answer; only the turn in flight shows its current step in full.
+/// each step of it is one short summary row, so a turn reads as prompt →
+/// steps → answer; a run opens whole, on a click or ctrl+o.
 #[derive(Clone, Copy, Default)]
 pub struct Fold<'a> {
     /// Everything expanded (ctrl+o).
@@ -428,6 +430,8 @@ impl Laid {
                 .into_iter()
                 .map(|(rows, cols, kind)| (rows.start + offset..rows.end + offset, cols, kind)),
         );
+        self.times
+            .extend(other.times.into_iter().map(|(row, at)| (row + offset, at)));
         self.rows.extend(other.rows);
     }
 }
@@ -471,6 +475,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), pad..pad + wide, Panel::Prompt));
+            clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
         }
@@ -489,6 +494,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), 0..width, Panel::Prompt));
+            clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
         }
@@ -500,15 +506,39 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             base: index,
             ..fold
         };
+        let top = laid.rows.len();
+        // The answer's clock sits on its first line, under any work lines
+        // ahead of the text.
+        let at = parsed[index..end]
+            .iter()
+            .find_map(|line| line.at.as_deref());
         laid.extend(turn_rows(&parsed[index..end], width, copy, fold, false));
+        let first = first_row(&laid, top);
+        clock(&mut laid, first, at);
         index = end;
     }
     laid
 }
 
+/// Notes a message's clock on its first row, under the blank rows a turn
+/// may open with.
+fn clock(laid: &mut Laid, top: usize, at: Option<&str>) {
+    if let Some(at) = at {
+        laid.times.push((first_row(laid, top), at.to_string()));
+    }
+}
+
+/// The first row from `top` on that has something on it.
+fn first_row(laid: &Laid, top: usize) -> usize {
+    laid.rows[top..]
+        .iter()
+        .position(|row| row.iter().any(|run| !run.text.trim().is_empty()))
+        .map_or(top, |offset| top + offset)
+}
+
 /// One answer. Consecutive lines of a kind form a block (a program owns
-/// its call lines). Runs of work blocks (reasoning, programs, subagents)
-/// fold into one summary row unless opened; in the turn in flight (`live`)
+/// its call lines). Each work block (reasoning, a program, a subagent) is
+/// one summary row unless the run is opened; in the turn in flight (`live`)
 /// the last block, the one happening now, is always shown.
 pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, live: bool) -> Laid {
     let blocks = blocks(lines);
@@ -574,12 +604,23 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 .copied()
                 .filter(|block| is_work(block.2))
                 .collect();
-            if !work.is_empty() {
-                if previous.is_some() {
-                    laid.rows.push(Row::new());
-                }
+            // One short row per finished step, never one for the whole run:
+            // each says what it was and what it cost. A click opens the run.
+            // A call with no program above it belongs to no step (the same
+            // call is hidden today).
+            let steps: Vec<_> = work
+                .iter()
+                .copied()
+                .filter(|block| block.2 != Role::Call)
+                .collect();
+            if !steps.is_empty() && previous.is_some() {
+                laid.rows.push(Row::new());
+            }
+            for &step in &steps {
                 laid.folds.push((laid.rows.len(), key));
-                laid.rows.push(summary_row(lines, &work, width, "▸ "));
+                laid.rows.push(summary_row(lines, &[step], width, "▸ "));
+            }
+            if !steps.is_empty() {
                 previous = Some(Role::Program);
             }
             for &block in done.iter().filter(|block| block.2 == Role::Image) {
@@ -714,8 +755,9 @@ fn block_rows(
     *previous = Some(role);
 }
 
-/// A folded run as one row: `▸ Find the config, Run the tests   5 calls ·
-/// 2.1s · thought`, failures in red. A click (or ctrl+o) opens it.
+/// A step as one row: `▸ Find the config   2 calls · 2.1s`, a reasoning
+/// step as its first line and length, failures in red. A click (or ctrl+o)
+/// opens the run it belongs to.
 fn summary_row(lines: &[Line], work: &[(usize, usize, Role)], width: usize, mark: &str) -> Row {
     let (mut titles, mut calls, mut failed, mut secs, mut words, mut agents) =
         (Vec::new(), 0, 0, 0.0f64, 0, 0);
@@ -727,6 +769,17 @@ fn summary_row(lines: &[Line], work: &[(usize, usize, Role)], width: usize, mark
                     .iter()
                     .map(|line| line.text.split_whitespace().count())
                     .sum::<usize>();
+                // A reasoning step on its own has no title: its first line
+                // says what it was about, its length sits with the stats. In
+                // a run's header the steps keep to their own titles.
+                if work.len() == 1 {
+                    if let Some(line) = body.first() {
+                        let title = clip(line.text.trim(), 64);
+                        if !title.is_empty() {
+                            titles.push(title);
+                        }
+                    }
+                }
             }
             Role::Program | Role::Agent => {
                 let mut fields = lines[start].text.split('\t');
@@ -776,22 +829,22 @@ fn summary_row(lines: &[Line], work: &[(usize, usize, Role)], width: usize, mark
     if agents > 0 {
         meta.push(plural(agents, "agent", "agents"));
     }
-    if words > 0 && !titles.is_empty() {
-        meta.push("thought".to_string());
+    if words > 0 {
+        if titles.is_empty() || work.len() == 1 {
+            meta.push(plural(words, "word", "words"));
+        } else {
+            meta.push("thought".to_string());
+        }
     }
     let left = if titles.is_empty() {
         if pixels() {
             "Thought".to_string()
         } else {
-            format!("thought · {}", plural(words, "word", "words"))
+            "thought".to_string()
         }
     } else {
         titles.join(", ")
     };
-    if pixels() && titles.is_empty() && words > 0 {
-        meta.push(plural(words, "word", "words"));
-        meta.retain(|part| part != "thought");
-    }
     // The window (as Claude desktop): one quiet line, the stats after the
     // titles and a chevron after both; no columns.
     // One row: many titles end in an ellipsis before the stats.
@@ -1140,6 +1193,7 @@ fn agent_rows(lines: &[Line], width: usize) -> Vec<Row> {
         let calls: Vec<Line> = std::iter::once(Line {
             role: Role::Program,
             text: String::new(),
+            at: None,
         })
         .chain(lines[1..].iter().cloned())
         .collect();
@@ -1794,6 +1848,18 @@ pub fn scroll_top_at(total: usize, rows: usize, row: usize) -> usize {
 
 /// The cells of `row` in columns `cols`, styles kept.
 /// `row` with the cells in `cols` on background `bg` (selected text).
+/// `row` with `text` written over the cells from `col` on (`col` inside the
+/// row), the rest of it as it was: the free space left of a column takes a
+/// message's clock.
+pub fn place(row: &[Run], col: usize, text: &str, paint: Paint) -> Row {
+    let piece = run(text, paint);
+    let end = col + width(std::slice::from_ref(&piece));
+    let mut out = slice(row, 0..col);
+    out.push(piece);
+    out.extend(slice(row, end..usize::MAX));
+    out
+}
+
 pub fn highlight(row: &[Run], cols: Range<usize>, bg: u32) -> Row {
     let mut out = slice(row, 0..cols.start);
     out.extend(slice(row, cols.clone()).into_iter().map(|mut part| {
@@ -1834,6 +1900,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_message_is_laid_out_with_its_clock_row() {
+        let body: Vec<String> = [
+            "[2026-02-14 09:05:11]".to_string(),
+            format!("{}what is the time", crate::USER),
+            String::new(),
+            "[2026-02-14 09:07:42]".to_string(),
+            "the answer".to_string(),
+        ]
+        .to_vec();
+        let laid = transcript_rows(&body, 40, None, Fold::all());
+        assert_eq!(
+            laid.times,
+            vec![
+                (0, "2026-02-14 09:05:11".to_string()),
+                (2, "2026-02-14 09:07:42".to_string())
+            ],
+            "each message's first row: {:#?}",
+            laid.rows
+        );
+    }
+
+    #[test]
     fn the_window_draws_a_prompt_as_a_right_aligned_bubble() {
         set_style(Style {
             measure: Some(std::rc::Rc::new(|text: &str, _| {
@@ -1865,10 +1953,12 @@ mod tests {
             Line {
                 role: Role::Program,
                 text: format!("{title}\t3 calls · 1.2s"),
+                at: None,
             },
             Line {
                 role: Role::Call,
                 text: "✓\tread\tsrc/main.rs\t".to_string(),
+                at: None,
             },
         ];
         let header = program_rows(&lines, 40, false).remove(0);

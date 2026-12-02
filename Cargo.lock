@@ -6612,6 +6612,7 @@ dependencies = [
 name = "shroom-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "image",
  "pulldown-cmark",
  "serde",

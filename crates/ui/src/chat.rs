@@ -401,6 +401,7 @@ impl Worker {
                 let (js, bound) = shroom_backend::JsTool::new(cancel.clone());
                 let model = if model.is_agy() {
                     model.with_agy(
+                        shroom_backend::agents::chat_lane(&doc.to_string()),
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                         shroom_backend::js_mcp_tools(),
                         Arc::new(js),
@@ -501,7 +502,7 @@ struct Settings {
     model: String,
     effort: Option<Effort>,
     /// Show finished work (reasoning, programs, subagents) expanded; by
-    /// default each run of it folds into one row. ctrl+o.
+    /// default each step of it is one summary row. ctrl+o.
     #[serde(default)]
     details: bool,
     /// Models that write compaction summaries, tried in order; the chat
@@ -631,6 +632,20 @@ fn center(frame: &mut Frame, margin: usize) {
     for card in &mut frame.cards {
         card.cols = card.cols.start + margin..card.cols.end + margin;
     }
+}
+
+/// `row` with a message's clock in the free space left of the column,
+/// two cells clear of the text: None when the window has no room for it.
+fn with_clock(row: &[layout::Run], margin: usize, text: &str, fade: f32) -> Option<layout::Row> {
+    let width = text.chars().count();
+    if margin < width + 2 {
+        return None;
+    }
+    // It fades with the transcript (a session switch, a rewind).
+    let mut probe = vec![run(text, layout::DIM)];
+    motion::fade(&mut probe, NIGHT.bg, f64::from(fade));
+    let paint = probe[0].paint;
+    Some(layout::place(row, margin - width - 2, text, paint))
 }
 
 /// First line, at most 60 characters.
@@ -1345,11 +1360,12 @@ struct InputSpot {
     cols: Vec<usize>,
 }
 
-/// Widest the content gets, in cells. On a wider screen (ultrawide, a
-/// maximized terminal) it is a centered column: lines stay readable, the
-/// eye never crosses the whole screen to get from text to its status.
+/// Widest the content gets, in cells (the window's reading column too). On
+/// a wider screen (ultrawide, a maximized terminal) it is a centered
+/// column: lines stay readable, the eye never crosses the whole screen to
+/// get from text to its status.
 /// ponytail: a constant; make it a setting if someone wants it wider.
-pub const COLUMN: usize = 110;
+pub const COLUMN: usize = 84;
 
 /// Prompt rows shown at most; more scroll inside the box.
 /// How often the usage card asks again while it is on screen: the windows
@@ -2299,7 +2315,10 @@ impl Chat {
     /// filter (one line).
     pub fn paste(&mut self, text: &str) {
         self.notice = None;
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // A terminal or a clipboard brings the codes of whatever it came
+        // through (colours, titles, bracketed-paste markers); the prompt
+        // keeps only what was written.
+        let text = crate::clean(text);
         // Pasting (or dropping, in terminals) image files attaches them.
         if self.mode == Mode::Chat {
             let paths = image_paths(&text);
@@ -2312,7 +2331,8 @@ impl Chat {
         }
         match self.mode {
             Mode::Picker => {
-                for character in text.chars().filter(|c| !c.is_control()) {
+                // One line: the filter has no room for a newline.
+                for character in text.chars().filter(|c| *c != '\n') {
                     self.picker.push(character);
                 }
             }
@@ -2729,7 +2749,13 @@ impl Chat {
             body.push_str(&changes_line(&changed));
         }
         if !body.trim().is_empty() {
-            self.append_to(doc, &format!("{body}\n"));
+            // Its message's clock: when the answer was written down.
+            let clock = if body.trim().is_empty() {
+                String::new()
+            } else {
+                crate::clock_line(std::time::SystemTime::now())
+            };
+            self.append_to(doc, &format!("{clock}{body}\n"));
         }
         let limit = self.compactor.limit(
             &self.settings.model,
@@ -4216,6 +4242,8 @@ impl Chat {
             cancel.cancel();
         }
         self.conversations.remove(&id);
+        // Its agy sessions (the chat's and its subagents') hold processes.
+        shroom_ai::agy::close(&shroom_backend::agents::chat_lane(&id.to_string()));
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
@@ -4410,7 +4438,10 @@ impl Chat {
                 self.open_palette();
                 self.slash = true;
             }
-            Key::Char(character) if !ctrl => editor.insert(character.encode_utf8(&mut [0; 4])),
+            // A control character (a terminal's leftovers) is never typed.
+            Key::Char(character) if !ctrl && !character.is_control() => {
+                editor.insert(character.encode_utf8(&mut [0; 4]))
+            }
             Key::Enter if shift || alt => editor.insert("\n"),
             Key::Enter => self.send(),
             Key::Tab => editor.insert("    "),
@@ -4450,11 +4481,11 @@ impl Chat {
             }
             Key::PageUp => self.scroll_by(page),
             Key::PageDown => self.scroll_by(-page),
-            // Esc stops a running answer first, then clears the box.
-            Key::Esc if self.cancel.is_some() && editor.is_empty() => {
-                if let Some(cancel) = &self.cancel {
-                    cancel.cancel();
-                }
+            // Esc cancels: it stops the answer running, and it never takes
+            // the text in the box with it.
+            Key::Esc if self.cancel.is_some() => {
+                self.last_esc = None;
+                self.stop();
             }
             // Twice on an empty box: rewind (as in Claude Code).
             Key::Esc if editor.is_empty() && self.attached.is_empty() => {
@@ -4467,7 +4498,11 @@ impl Chat {
                     self.open_rewind();
                 }
             }
-            Key::Esc => editor.escape(),
+            // Nothing to cancel: it only lets go of a selection.
+            Key::Esc => {
+                self.last_esc = None;
+                editor.deselect();
+            }
             _ => {}
         }
         Outcome::Redraw
@@ -4556,7 +4591,11 @@ impl Chat {
         } else {
             prompt
         };
-        let mut turn = crate::user_turn(&prompt);
+        let mut turn = format!(
+            "{}{}",
+            crate::clock_line(std::time::SystemTime::now()),
+            crate::user_turn(&prompt)
+        );
         for image in &images {
             turn.push_str(&image_line(image));
         }
@@ -5067,6 +5106,26 @@ impl Chat {
         let composer = composer_at..screen.len();
         let (status, zones) = self.status(cols, cache.has_code, &view);
         cache.laid.rows.truncate(stored_rows);
+        // Each visible message's clock, in screen rows: drawn into the free
+        // space left of the column once the frame is centered.
+        let clocks: Vec<(usize, String)> = cache
+            .laid
+            .times
+            .iter()
+            .filter(|(row, _)| (start..end).contains(row))
+            .filter_map(|(row, at)| crate::clock_text(at).map(|text| (pad + row - start, text)))
+            .collect();
+        // The row peeking in above (pixels, mid-scroll) keeps its own.
+        let above_clock = (start > 0)
+            .then(|| {
+                cache
+                    .laid
+                    .times
+                    .iter()
+                    .find(|(row, _)| *row == start - 1)
+                    .and_then(|(_, at)| crate::clock_text(at))
+            })
+            .flatten();
         self.cache = Some(cache);
         hits.push(self.mouse.then_some(Hit::Zones(zones)));
         let status_at = screen.len();
@@ -5118,6 +5177,23 @@ impl Chat {
             pictures,
         };
         center(&mut frame, margin);
+        for (row, text) in &clocks {
+            if let Some(line) = frame
+                .rows
+                .get(*row)
+                .and_then(|line| with_clock(line, margin, text, whole_fade as f32))
+            {
+                frame.rows[*row] = line;
+            }
+        }
+        if let Some(line) = frame
+            .above
+            .as_deref()
+            .zip(above_clock)
+            .and_then(|(row, at)| with_clock(row, margin, &at, whole_fade as f32))
+        {
+            frame.above = Some(line);
+        }
         frame
     }
 
@@ -5729,10 +5805,16 @@ mod tests {
         let folded = hidden
             .iter()
             .find(|row| row.starts_with("▸ read config"))
-            .unwrap_or_else(|| panic!("one folded row: {hidden:#?}"));
+            .unwrap_or_else(|| panic!("the program is one row: {hidden:#?}"));
+        assert!(folded.contains("2 calls · 0.4s"), "{folded}");
+        assert!(folded.contains("1 failed"), "{folded}");
+        let thought = hidden
+            .iter()
+            .find(|row| row.starts_with("▸ "))
+            .unwrap_or_else(|| panic!("the reasoning is its own row: {hidden:#?}"));
         assert!(
-            folded.contains("2 calls · 0.4s · thought · 1 failed"),
-            "{folded}"
+            thought.starts_with("▸ look at the files") && thought.contains("words"),
+            "{thought}"
         );
         assert!(
             hidden.iter().any(|row| row.contains("Resolver is 3")),
@@ -5742,7 +5824,10 @@ mod tests {
             !hidden.iter().any(|row| row.contains("cargo test")),
             "the calls fold away"
         );
-        assert!(!hidden.iter().any(|row| row.contains("look at the files")));
+        assert!(
+            !hidden.iter().any(|row| row.contains("then answer")),
+            "only the reasoning's first line shows"
+        );
     }
 
     #[test]
@@ -5877,8 +5962,13 @@ mod tests {
             .position(|r| r.starts_with("▸ read config"))
             .expect("folded");
         assert!(
-            !rows.iter().any(|r| r.contains("look at the files")),
-            "reasoning folded"
+            rows.iter()
+                .any(|r| r.starts_with("▸ look at the files") && r.contains("words")),
+            "the reasoning is a step of its own: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("then answer")),
+            "only its first line"
         );
         // A click opens it, another closes it.
         chat.click(at, 4, 1, super::Mods::default());
@@ -5942,18 +6032,17 @@ mod tests {
             .iter()
             .map(|r| r.iter().map(|run| run.text.as_str()).collect())
             .collect();
-        let done = rows
-            .iter()
-            .find(|r| r.starts_with("▸ "))
-            .unwrap_or_else(|| panic!("{rows:#?}"));
-        assert!(done.contains("Read the config"), "done work folds: {done}");
+        assert!(
+            rows.iter().any(|r| r.starts_with("▸ Read the config")),
+            "a done step is one row: {rows:#?}"
+        );
         assert!(
             rows.iter().any(|r| r.starts_with("⏵ Run the tests")),
             "the current step is open: {rows:#?}"
         );
         assert!(
-            !rows.iter().any(|r| r.contains("first I look")),
-            "old reasoning folded"
+            rows.iter().any(|r| r.starts_with("▸ first I look")),
+            "old reasoning reads as its first line: {rows:#?}"
         );
         // While reasoning streams, its newest lines show under one header.
         chat.apply(Update::ProgramDone {
@@ -6078,7 +6167,7 @@ mod tests {
             super::history(&[line.trim_end().to_string()]).is_empty(),
             "never sent to the model"
         );
-        // An image a program read stays with its run: one summary row.
+        // An image a program read stays with its run; one row per step.
         let body = "⏵ Look\t1 call · 0.1s\n⎿ ✓\tread\tshot.png\t\n▣ [Image #1] shot.png\t/tmp/x.png\n✻ thinking more\n⏵ Again\t1 call · 0.1s\n⎿ ✓\tread\tb\t\nanswer\n";
         let lines = crate::answer_lines(body);
         let laid =
@@ -6088,7 +6177,7 @@ mod tests {
             .iter()
             .filter(|row| row.first().is_some_and(|run| run.text == "▸ "))
             .count();
-        assert_eq!(summaries, 1, "one folded run, not two");
+        assert_eq!(summaries, 3, "a row per step: two programs, one reasoning");
     }
 
     #[test]
@@ -7325,6 +7414,43 @@ mod key_tests {
         (Chat::open_in(dir.clone()), dir)
     }
 
+    #[test]
+    fn esc_stops_the_answer_and_keeps_the_box() {
+        let (mut chat, dir) = chat();
+        chat.paste("a long question");
+        chat.key(Key::Enter, NONE);
+        assert!(chat.cancel.is_some(), "a run to cancel");
+        typed(&mut chat, "typed while it runs");
+        chat.key(Key::Esc, NONE);
+        assert_eq!(
+            chat.editor.text(),
+            "typed while it runs",
+            "esc keeps the text"
+        );
+        idle(&mut chat);
+        assert!(chat.cancel.is_none());
+        // Nothing running: esc only lets go of a selection, text and all.
+        chat.editor.select_all();
+        chat.key(Key::Esc, NONE);
+        assert!(chat.editor.selection().is_none());
+        assert_eq!(chat.editor.text(), "typed while it runs", "still kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_paste_keeps_its_text_and_drops_the_terminals_codes() {
+        let (mut chat, dir) = chat();
+        chat.paste("\u{1b}[200~fix the build\u{1b}[201~\n");
+        assert_eq!(chat.editor.text(), "fix the build");
+        chat.paste("\u{1b}[31mred\u{1b}[0m and \u{1b}]0;title\u{07}plain");
+        assert_eq!(chat.editor.text(), "fix the buildred and plain");
+        // The picker's filter takes the text without its newlines.
+        chat.open_palette();
+        chat.paste("\u{1b}[2Jmo\u{1b}[Kdel\n\n");
+        assert_eq!(chat.picker.query, "model");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn typed(chat: &mut Chat, text: &str) {
         for c in text.chars() {
             chat.key(Key::Char(c), NONE);
@@ -8237,6 +8363,55 @@ mod wide_tests {
         for bar in &frame.bars {
             assert_eq!(bar.col, margin + COLUMN - 1, "scrollbar beside the text");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_message_shows_its_clock_in_the_free_space_on_its_left() {
+        let dir = std::env::temp_dir().join(format!("shroom-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut chat = Chat::open_in(dir.clone())
+            .with_mouse()
+            .with_reduced_motion(true);
+        chat.dispatch(Action::Append(format!(
+            "[2020-01-02 09:05:00]\n{user}show me the clock\n\n\
+             [2020-01-02 09:07:30]\nthe answer is 42\n\n",
+            user = crate::USER
+        )));
+        let window = COLUMN + 40;
+        let margin = (window - COLUMN) / 2;
+        let frame = chat.frame(window, 30);
+        let row = |needle: &str| {
+            let at = frame
+                .rows
+                .iter()
+                .position(|row| text(row).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} on screen"));
+            text(&frame.rows[at])
+        };
+        let prompt = row("show me the clock");
+        let answer = row("the answer is 42");
+        // Eight cells of time, two of air, then the column.
+        let clock = margin - 8 - 2;
+        for (line, at) in [(&prompt, "09:05:00"), (&answer, "09:07:30")] {
+            assert_eq!(&line[clock..clock + 8], at, "by its message: {line:?}");
+            assert_eq!(&line[clock + 8..margin], "  ", "clear of the text");
+            assert!(
+                line.chars().count() <= margin + COLUMN,
+                "no wider: {line:?}"
+            );
+        }
+        assert!(prompt[margin..].starts_with("> show me the clock"));
+        assert!(answer[margin..].starts_with("● the answer is 42"));
+        // A window only as wide as the column has no free space to put it in.
+        let narrow = chat.frame(COLUMN, 30);
+        assert!(
+            narrow
+                .rows
+                .iter()
+                .all(|row| !text(row).contains("09:05:00")),
+            "no clock without room for it"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
