@@ -50,6 +50,13 @@ State carries over rebuilds and restarts through two more optional exports:
 It lives in extensions/state/<name>.json (written atomically), so a plugin can
 also be removed and put back without losing it.
 
+A worked example is in [crates/ext/samples/assemblyscript](crates/ext/samples/assemblyscript):
+it appends a line to the transcript every frame, counts actions, and migrates
+its own state from the old shape. Bun builds it. To try a plugin without
+starting the app, `cargo run -p shroom-ext --example try-plugin` runs
+everything in the extensions directory through the hooks and prints what a
+frame costs.
+
 ## Install (Nix)
 
 ```sh
