@@ -561,6 +561,14 @@ impl Settings {
     }
 }
 
+/// The model and thinking level a session last used, so opening it again
+/// (switching to it, \`--resume\`, a restart) brings them back.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SessionModel {
+    model: String,
+    effort: Option<Effort>,
+}
+
 /// Model picker rows: the name on the left, then aligned columns flush right
 /// (provider, context, price, `✻` thinks, `▣` sees images, `⟲N` Nth
 /// compaction model). Every hint has the same width, so the columns line up
@@ -2002,7 +2010,7 @@ impl Chat {
             && self.effort() != Some(*effort)
         {
             self.settings.effort = Some(*effort);
-            self.settings.save(&self.settings_path);
+            self.remember_model();
         }
     }
 
@@ -3169,7 +3177,7 @@ impl Chat {
         match next {
             Some(effort) => {
                 self.settings.effort = Some(effort);
-                self.settings.save(&self.settings_path);
+                self.remember_model();
                 self.notice = Some(format!("✓ thinking {} · next message", effort.label()));
             }
             None => self.notice = Some("this model has no thinking levels".into()),
@@ -3295,8 +3303,55 @@ impl Chat {
 
     /// Every action that changes the transcript goes through here.
     fn dispatch(&mut self, action: Action) {
+        let before = self.client.app().selected().map(|doc| doc.id);
         self.client.dispatch(action);
         self.version += 1;
+        let after = self.client.app().selected().map(|doc| doc.id);
+        if let Some(doc) = after.filter(|doc| Some(*doc) != before) {
+            self.restore_model(doc);
+        }
+    }
+
+    fn model_path(&self, doc: DocId) -> PathBuf {
+        self.project.join("models").join(format!("{doc}.json"))
+    }
+
+    /// Save the picked model and thinking: as the default for new sessions,
+    /// and as the selected session's own.
+    fn remember_model(&self) {
+        self.settings.save(&self.settings_path);
+        if let Some(doc) = self.client.app().selected().map(|doc| doc.id) {
+            self.save_session_model(doc);
+        }
+    }
+
+    fn save_session_model(&self, doc: DocId) {
+        let path = self.model_path(doc);
+        let pick = SessionModel {
+            model: self.settings.model.clone(),
+            effort: self.settings.effort,
+        };
+        if let Some(dir) = path.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&pick)
+        {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    /// Switch to the model and thinking session \`doc\` last used, if it saved
+    /// any (a new session keeps the current ones).
+    fn restore_model(&mut self, doc: DocId) {
+        let saved = std::fs::read_to_string(self.model_path(doc))
+            .ok()
+            .and_then(|text| serde_json::from_str::<SessionModel>(&text).ok());
+        if let Some(saved) = saved
+            && (saved.model != self.settings.model || saved.effort != self.settings.effort)
+        {
+            self.settings.model = saved.model;
+            self.settings.effort = saved.effort;
+            self.settings.save(&self.settings_path);
+        }
     }
 
     fn copy_last_code(&mut self) -> Outcome {
@@ -3630,7 +3685,7 @@ impl Chat {
                     self.settings.model = key;
                     // Levels differ per model; fall back to the model's default.
                     self.settings.effort = None;
-                    self.settings.save(&self.settings_path);
+                    self.remember_model();
                     let name = self
                         .entry()
                         .map_or(self.settings.model.clone(), |entry| entry.name.clone());
@@ -4098,7 +4153,7 @@ impl Chat {
             Command::NextEffort => self.cycle_effort(),
             Command::Effort(effort) => {
                 self.settings.effort = Some(effort);
-                self.settings.save(&self.settings_path);
+                self.remember_model();
                 self.notice = Some(format!("✓ thinking {} · next message", effort.label()));
             }
             Command::ToggleThinking => self.toggle_thinking(),
@@ -4615,6 +4670,7 @@ impl Chat {
         self.precompacted.remove(&id);
         self.agents.remove(&id);
         let _ = std::fs::remove_file(self.conversation_path(id));
+        let _ = std::fs::remove_file(self.model_path(id));
         // ponytail: subagents still running keep going and may save once
         // more; stop them through the worker if that ever matters.
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
@@ -4999,6 +5055,7 @@ impl Chat {
             Some(model) => model,
             None => fallback_model(&self.settings.model),
         };
+        self.save_session_model(doc);
         let cancel = CancellationToken::new();
         let inbox = Inbox::default();
         let job = Job {
@@ -7575,6 +7632,38 @@ mod motion_tests {
             all.contains("▸ Title of a1") && all.contains("1 agent"),
             "folded once done: {all}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_session_keeps_its_model_and_thinking() {
+        use shroom_ai::Effort;
+        let (mut chat, dir) = chat();
+        let a = chat.client.app().selected().unwrap().id;
+        // A session with a turn: empty ones are tidied away on restart.
+        chat.dispatch(Action::Append("❯ hi\nhello\n".into()));
+        chat.settings.model = "anthropic/claude-opus".into();
+        chat.settings.effort = Some(Effort::Max);
+        chat.remember_model();
+        chat.dispatch(Action::New);
+        let b = chat.client.app().selected().unwrap().id;
+        assert_eq!(
+            chat.settings.model, "anthropic/claude-opus",
+            "a new session keeps the pick"
+        );
+        chat.settings.model = "deepseek/deepseek-flash".into();
+        chat.settings.effort = Some(Effort::Low);
+        chat.remember_model();
+        chat.dispatch(Action::Select(a));
+        assert_eq!(chat.settings.model, "anthropic/claude-opus");
+        assert_eq!(chat.settings.effort, Some(Effort::Max));
+        chat.dispatch(Action::Select(b));
+        assert_eq!(chat.settings.effort, Some(Effort::Low));
+        drop(chat);
+        // A restart onto session a brings its pick back.
+        let reopened = Chat::open_in(dir.clone()).session(a);
+        assert_eq!(reopened.settings.model, "anthropic/claude-opus");
+        assert_eq!(reopened.settings.effort, Some(Effort::Max));
         let _ = std::fs::remove_dir_all(dir);
     }
 
