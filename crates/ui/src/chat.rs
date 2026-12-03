@@ -706,10 +706,37 @@ struct Settings {
     /// The window's session sidebar is open (ctrl+b).
     #[serde(default = "open")]
     sidebar: bool,
+    /// The window's density scale: 0 default, -1 comfortable, -2 compact
+    /// (Material's density; compact by default, as Flutter has it on
+    /// desktops).
+    #[serde(default = "compact")]
+    density: i8,
 }
 
 fn open() -> bool {
     true
+}
+
+fn compact() -> i8 {
+    -2
+}
+
+/// The density after `scale`: compact → default → comfortable → compact.
+fn next_density(scale: i8) -> i8 {
+    match scale {
+        0 => -1,
+        -1 => -2,
+        _ => 0,
+    }
+}
+
+/// A density scale's name.
+fn density_name(scale: i8) -> &'static str {
+    match scale {
+        0 => "default",
+        -1 => "comfortable",
+        _ => "compact",
+    }
 }
 
 impl Settings {
@@ -726,6 +753,7 @@ impl Settings {
             details: false,
             compaction: Vec::new(),
             sidebar: true,
+            density: compact(),
         })
     }
 
@@ -1656,6 +1684,7 @@ pub(crate) enum Command {
     ApiKey,
     ClaudeLogin,
     Sidebar,
+    Density,
     Session(DocId),
     /// One of the commands a plugin offered, by its place in
     /// `Chat::plugin_commands`.
@@ -2627,6 +2656,11 @@ impl Chat {
     }
 
     /// Show a one-shot message, e.g. when the client's clipboard write failed.
+    /// The window's Material density scale: 0, -1 or -2 (`/density`).
+    pub fn density(&self) -> i8 {
+        self.settings.density
+    }
+
     pub fn notice(&mut self, text: impl Into<String>) {
         self.notice = Some(text.into());
     }
@@ -4491,6 +4525,7 @@ impl Chat {
             Self::palette_row(Command::ApiKey),
             Self::palette_row(Command::ClaudeLogin),
             Self::palette_row(Command::Sidebar),
+            self.density_row(),
             Self::palette_row(Command::RenameSession),
             Self::palette_row(Command::DeleteSession),
             Self::palette_row(Command::Quit),
@@ -4784,6 +4819,7 @@ impl Chat {
         self.slash = false;
         let mut entries = self.thinking_rows();
         entries.push(self.folding_row());
+        entries.push(self.density_row());
         entries.push((
             Command::CompactionModels,
             "Choose compaction models…\tctrl+k in models".into(),
@@ -4815,6 +4851,17 @@ impl Chat {
             ));
         }
         rows
+    }
+
+    /// The window's density, now and what the row turns it to.
+    fn density_row(&self) -> (Command, String) {
+        let now = self.settings.density;
+        let about = format!(
+            "Density: {} → {} (window)",
+            density_name(now),
+            density_name(next_density(now))
+        );
+        Self::palette_row_about(Command::Density, &about)
     }
 
     /// "Fold reasoning and tool calls" or "Show …", as it reads right now.
@@ -4897,6 +4944,7 @@ impl Chat {
             Command::ApiKey => self.open_key(),
             Command::ClaudeLogin => return self.open_claude_login(),
             Command::Sidebar => self.toggle_sidebar(),
+            Command::Density => self.cycle_density(),
             Command::Plugin(index) => self.run_plugin(index, ""),
             Command::Session(id) => {
                 self.dispatch(Action::Select(id));
@@ -5055,6 +5103,14 @@ impl Chat {
             Key::Char(character) if !ctrl => self.picker.push(character),
             _ => {}
         }
+    }
+
+    /// The window's next density: compact, then default, then comfortable;
+    /// remembered.
+    fn cycle_density(&mut self) {
+        self.settings.density = next_density(self.settings.density);
+        self.settings.save(&self.settings_path);
+        self.notice(format!("✓ density {}", density_name(self.settings.density)));
     }
 
     /// Show or hide the window's session sidebar (ctrl+b); remembered.
@@ -9369,6 +9425,28 @@ mod motion_tests {
         let frames = settle(&mut chat, &mut t, 60);
         let last = row_with(frames.last().unwrap(), "first answer").unwrap();
         assert_ne!(last[0].paint.fg, NIGHT.bg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn density_starts_compact_and_cycles_through_the_palette() {
+        use crate::chat::{Command, Settings};
+        let (mut chat, dir) = chat();
+        assert_eq!(chat.density(), -2, "compact on desktops by default");
+        let row = chat.density_row();
+        assert_eq!(row.0, Command::Density);
+        assert!(row.1.contains("compact → default"), "{}", row.1);
+        let seen: Vec<i8> = (0..3)
+            .map(|_| {
+                chat.run_command(Command::Density);
+                chat.density()
+            })
+            .collect();
+        assert_eq!(seen, [0, -1, -2]);
+        // Remembered across restarts.
+        chat.run_command(Command::Density);
+        let saved = Settings::load(&chat.settings_path);
+        assert_eq!(saved.density, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

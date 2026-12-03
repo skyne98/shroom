@@ -132,7 +132,9 @@ impl FilterChip {
             ..ControlSpec::default()
         };
         let look = control.look(ui, spec);
-        let radius = Radii::of(look.corners, z, HEIGHT);
+        // `chip-container-height`: 4 less per density step.
+        let height = ui.dense(HEIGHT, LABEL.line);
+        let radius = Radii::of(look.corners, z, height);
         let icon = |glyph: &'static str, tone: Tone| icon_glyph(glyph, ICON, false, tone, z);
         let (start, end) = match (self.leading, self.trailing) {
             (None, None) => (PADDING_BARE, PADDING_BARE),
@@ -147,7 +149,7 @@ impl FilterChip {
         let container = div()
             .relative()
             .flex_none()
-            .h(px(HEIGHT * z))
+            .h(px(height * z))
             .pl(px(start * z))
             .pr(px(end * z))
             .flex()
@@ -160,7 +162,7 @@ impl FilterChip {
             .children(self.leading.map(|glyph| icon(glyph, c.leading)))
             .child(label_text(self.label.clone(), LABEL, c.label, z))
             .children(self.trailing.map(|glyph| icon(glyph, c.trailing)));
-        let mut target = control.target(z);
+        let mut target = control.target(ui);
         if let Some(open) = self.expanded {
             target = target.aria_expanded(open);
         }

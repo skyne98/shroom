@@ -137,6 +137,12 @@ own: shroom watches the file it was started from, and once nothing is running
 and the prompt is empty it replaces itself with the new one, on the same
 session.
 
+The window is compact by default, using Material's density scale as Flutter
+does on desktops: lists, fields, chips and buttons are 8 px shorter, with the
+same type, icons and side padding, and mouse targets are the controls'
+own size. Dialogs and menus keep their full size. `/density` (or the
+palette) cycles compact, default and comfortable; the choice is remembered.
+
 ## Mouse
 
 Both frontends take the pointer the same way, since the frame carries the

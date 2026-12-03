@@ -72,7 +72,60 @@ pub const TEXT_TOP: f32 = VERTICAL + LABEL_SMALL.line;
 /// `calculateHeight` keeps for the floated label (`minimizedLabelHalfHeight`
 /// x 2), the rows, padding; at least `MinHeight`.
 pub fn height(rows: usize) -> f32 {
-    (TEXT_TOP + INPUT.line * rows.max(1) as f32 + VERTICAL).max(MIN_HEIGHT)
+    Dense::at(0).height(rows)
+}
+
+/// The field at a density (Angular's `form-field` density tokens, Material
+/// Components Web's `filled-density`): 4 less per step. Down to -1 the
+/// label stays and both paddings give 2 a step; from -2 there is no room
+/// for a floated label, so it goes (the placeholder shows whenever the field
+/// is empty, the label stays its accessible name) and the row is centred.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dense {
+    pub min_height: f32,
+    /// A floated label is drawn.
+    pub label: bool,
+    /// The first input row's top, and the padding under the last.
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl Dense {
+    pub fn at(scale: i8) -> Self {
+        let scale = scale.clamp(-5, 0);
+        let min_height = crate::m3_state::dense(MIN_HEIGHT, scale, INPUT.line + 12.);
+        if scale >= -1 {
+            let less = (MIN_HEIGHT - min_height) / 2.;
+            Self {
+                min_height,
+                label: true,
+                top: TEXT_TOP - less,
+                bottom: VERTICAL - less,
+            }
+        } else {
+            let pad = (min_height - INPUT.line) / 2.;
+            Self {
+                min_height,
+                label: false,
+                top: pad,
+                bottom: pad,
+            }
+        }
+    }
+
+    pub fn height(&self, rows: usize) -> f32 {
+        (self.top + INPUT.line * rows.max(1) as f32 + self.bottom).max(self.min_height)
+    }
+
+    /// Where the label floats to (the top padding) and rests (centred in
+    /// one row's height).
+    pub fn label_float(&self) -> f32 {
+        LABEL_FLOAT - (MIN_HEIGHT - self.min_height) / 2.
+    }
+
+    pub fn label_rest(&self) -> f32 {
+        LABEL_REST - (MIN_HEIGHT - self.min_height) / 2.
+    }
 }
 
 /// The text's (and label's) inset from the field's edge, beside an icon or
@@ -282,6 +335,7 @@ impl TextField {
         let id = control_id(&self.key);
         let c = colors(ui.scheme);
         let look = ui.field(id, self.spec);
+        let d = Dense::at(ui.density());
         let p = look.label;
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
         // Only the hover layer: focus shows in the indicator and label.
@@ -309,7 +363,7 @@ impl TextField {
         let label = div()
             .absolute()
             .left_0()
-            .top(px(lerp(LABEL_REST, LABEL_FLOAT, p) * z))
+            .top(px(lerp(d.label_rest(), d.label_float(), p) * z))
             .whitespace_nowrap()
             .type_style(
                 Type {
@@ -321,18 +375,24 @@ impl TextField {
             )
             .text_color(c.label.mix(c.label_focused, look.focus).hsla())
             .child(self.label.clone());
-        let placeholder = self
-            .placeholder
-            .filter(|_| !self.spec.populated && look.placeholder > 0.)
+        // Without a floated label, the placeholder (or the label as one)
+        // shows whenever the field is empty.
+        let (placeholder, shown) = if d.label {
+            (self.placeholder, look.placeholder)
+        } else {
+            (Some(self.placeholder.unwrap_or(self.label.clone())), 1.)
+        };
+        let placeholder = placeholder
+            .filter(|_| !self.spec.populated && shown > 0.)
             .map(|text| {
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(TEXT_TOP * z))
+                    .top(px(d.top * z))
                     .whitespace_nowrap()
                     .type_style(INPUT, z)
                     .text_color(c.placeholder.hsla())
-                    .opacity(look.placeholder)
+                    .opacity(shown)
                     .child(text)
             });
         let icon_box = |icon: AnyElement| {
@@ -358,11 +418,11 @@ impl TextField {
             } else {
                 PADDING
             } * z))
-            .pt(px(TEXT_TOP * z))
-            .pb(px(VERTICAL * z))
+            .pt(px(d.top * z))
+            .pb(px(d.bottom * z))
             .flex()
             .flex_col()
-            .child(label)
+            .children(d.label.then_some(label))
             .children(placeholder)
             .children(self.rows);
         let target = div()
@@ -376,7 +436,7 @@ impl TextField {
             .relative()
             .flex_none()
             .min_w(px(MIN_WIDTH * z))
-            .min_h(px(MIN_HEIGHT * z))
+            .min_h(px(d.min_height * z))
             .flex()
             .items_stretch()
             .rounded_t(px(CORNER_TOP * z))
@@ -422,6 +482,25 @@ mod tests {
         assert_eq!((LABEL_REST, LABEL_FLOAT, TEXT_TOP), (16., 8., 24.));
         assert_eq!(text_inset(true), 52.);
         assert_eq!(text_inset(false), 16.);
+    }
+
+    #[test]
+    fn density_takes_4_a_step_and_drops_the_label_from_minus_2() {
+        assert_eq!(Dense::at(0).height(1), 56.);
+        assert_eq!(Dense::at(0).label_rest(), LABEL_REST);
+        assert_eq!(Dense::at(0).label_float(), LABEL_FLOAT);
+        let comfortable = Dense::at(-1);
+        assert!(comfortable.label);
+        assert_eq!(comfortable.height(1), 52.);
+        assert_eq!((comfortable.top, comfortable.bottom), (22., 6.));
+        assert_eq!(comfortable.label_rest() + INPUT.line / 2., 52. / 2.);
+        let compact = Dense::at(-2);
+        assert!(!compact.label);
+        assert_eq!(compact.height(1), 48.);
+        assert_eq!((compact.top, compact.bottom), (12., 12.));
+        assert_eq!(compact.height(3), 96.);
+        // Angular's filled tokens at -2..-5: 48, 44, 40, 36 (36 = 24 + 12).
+        assert_eq!(Dense::at(-5).height(1), 36.);
     }
 
     #[test]

@@ -18,8 +18,7 @@ mod m3_state;
 mod m3_text_field;
 
 use m3::{M3, shape};
-use m3_button::{Fab, IconButton, IconKind, Size};
-use m3_nav::DrawerItem;
+use m3_button::{IconButton, IconKind, Size};
 use m3_state::{TypeStyle, Ui};
 use std::ops::Range;
 use std::time::Duration;
@@ -51,14 +50,30 @@ const ZOOM_STEP: f32 = 1.1;
 /// The reading column in mono cells (~700 px at zoom 1), as in zeron.
 const COLUMN: usize = 84;
 /// Chrome sizes at zoom 1, in px.
-const SIDEBAR: f32 = 248.;
-// The sidebar is a navigation drawer sheet (`NavigationDrawerTokens`).
-const _: () = assert!(SIDEBAR >= m3_nav::SHEET_WIDTH.0 && SIDEBAR <= m3_nav::SHEET_WIDTH.1);
+/// The list pane of Material 3's list-detail layout (Compose
+/// `PaneScaffoldDirective.DefaultPreferredWidth`), shown from the expanded
+/// window class (840 wide) up; under that the chat takes the window.
+const SIDEBAR: f32 = 360.;
+const TWO_PANES: f32 = 840.;
 /// The small top app bar (`AppBarSmallTokens.ContainerHeight`).
 const HEADER: f32 = 64.;
-/// The row under the composer (model chip, notice, context ring): as tall
-/// as the chip's 48 target.
-const STATUS: f32 = m3_chip::TARGET;
+
+/// The top app bar at density `d` (Angular's M3 toolbar: 64, 60, 56, ...).
+fn header_h(d: i8) -> f32 {
+    m3_state::dense(HEADER, d, 48.)
+}
+
+/// The row under the composer (model chip, notice, context ring): the
+/// chip's target, or where density drops targets, the chip with a grid
+/// step over and under it.
+fn status_h(d: i8) -> f32 {
+    let chip = m3_state::dense(m3_chip::HEIGHT, d, m3_chip::LABEL.line);
+    if d >= -1 {
+        m3_chip::TARGET
+    } else {
+        chip + 2. * m3::space::S100
+    }
+}
 /// Between the transcript and the composer. Layout spacing, which the text
 /// field spec has no answer for: one step of the 8 dp grid (`space::S100`).
 const COMPOSER_GAP: f32 = m3::space::S100;
@@ -1067,8 +1082,9 @@ fn popup(
         )
 }
 
-/// The left sidebar: product mark, new-session button, the sessions with
-/// their state, and the working folder at the bottom.
+/// The left pane (Material 3's list-detail layout: the sessions are the
+/// list, the chat the detail): the product mark with the new-session action
+/// in a bar as tall as the header, then the sessions as a dense list.
 fn sidebar(
     chrome: &Chrome,
     m: Metrics,
@@ -1085,29 +1101,24 @@ fn sidebar(
     )))
     .size(px(26. * z))
     .rounded(px(shape::SMALL * z));
-    // The drawer's primary action: an extended FAB, lowered on its surface.
-    let new = div().px(px(12. * z)).pt(px(4. * z)).pb(px(8. * z)).child(
-        Fab::new("new-session", m3::icon::EDIT_SQUARE, "New session")
-            .extended("New session")
-            .lowered()
-            .keyshortcuts("Control+N")
-            .on_click(press_hint("ctrl+n new", cx))
-            .render(ui, cx),
-    );
-    // The sessions: navigation drawer items (the state as the icon, the
-    // age as the badge).
+    let new = IconButton::new(
+        "new-session",
+        IconKind::Standard,
+        m3::icon::EDIT_SQUARE,
+        "New session",
+    )
+    .keyshortcuts("Control+N")
+    .on_click(press_hint("ctrl+n new", cx))
+    .render(ui, cx);
+    // One line each: the title, and on the right what it is doing
+    // (answering, stopped) or else how old it is. No leading icon: the
+    // same one on every row would only take the title's room.
     let sessions: Vec<_> = chrome
         .sessions
         .iter()
         .map(|session| {
             let id = session.id;
-            let icon = match session.state.as_str() {
-                "answering" => m3::icon::BOLT,
-                "stopped" => m3::icon::STOP,
-                "" => m3::icon::CHAT_BUBBLE,
-                _ => m3::icon::SMART_TOY,
-            };
-            // `4 turns · 2h ago`: the age is the badge.
+            // `4 turns · 2h ago`: the age.
             let age = session
                 .detail
                 .rsplit(" · ")
@@ -1115,16 +1126,22 @@ fn sidebar(
                 .unwrap_or_default()
                 .trim_end_matches(" ago")
                 .to_string();
+            let trailing = if session.state.is_empty() {
+                age
+            } else {
+                session.state.clone()
+            };
             let aria = if session.state.is_empty() {
                 format!("{}, {}", session.title, session.detail)
             } else {
                 format!("{}, {}, {}", session.title, session.state, session.detail)
             };
             let root = cx.entity();
-            DrawerItem::new(format!("session-{id}"), session.title.clone())
+            m3_list::ListItem::new(format!("session-{id}"), session.title.clone())
+                .dense()
                 .selected(session.current)
-                .icon(icon)
-                .badge(age)
+                .container(SHELL)
+                .trailing(trailing)
                 .aria(aria)
                 .on_click(move |_, cx| {
                     root.update(cx, |root, cx| {
@@ -1150,34 +1167,35 @@ fn sidebar(
         .text_size(px(13. * z))
         .child(
             div()
-                .h(px(HEADER * z))
-                .px(px(20. * z))
-                .pt(px(4. * z))
+                .flex_none()
+                .h(px(header_h(ui.density()) * z))
+                .pl(px(m3::space::S200 * z))
+                .pr(px(m3::space::S50 * z))
                 .flex()
                 .items_center()
-                .gap(px(10. * z))
+                .gap(px(m3::space::S150 * z))
                 .child(mark)
                 .child(
                     div()
+                        .flex_1()
                         .type_style(m3::font::TITLE_MEDIUM, z)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(M3.on_surface))
                         .child("shroom"),
-                ),
+                )
+                .child(new),
         )
-        .child(new)
-        .child(m3_nav::headline("Sessions", ui))
         .child(
             div()
                 .id("session-list")
-                .role(gpui::Role::TabList)
+                .role(gpui::Role::ListBox)
                 .aria_label("Sessions")
                 .flex_1()
                 .overflow_y_scroll()
-                .pb(px(12. * z))
+                .px(px(m3::space::S100 * z))
+                .pb(px(m3::space::S150 * z))
                 .flex()
                 .flex_col()
-                .gap(px(m3_nav::ITEM_SPACE * z))
                 .children(sessions),
         )
         .into_any_element()
@@ -1188,7 +1206,7 @@ fn sidebar(
 /// composer.
 /// The small top app bar (`AppBarSmallTokens`, `AppBarTokens`): the
 /// navigation icon, the title over its subtitle, one action.
-fn header(chrome: &Chrome, ui: &Ui, cx: &mut Context<Root>) -> gpui::AnyElement {
+fn header(chrome: &Chrome, alone: bool, ui: &Ui, cx: &mut Context<Root>) -> gpui::AnyElement {
     let z = ui.zoom;
     let title = m3::font::TITLE_LARGE;
     let subtitle = m3::font::LABEL_MEDIUM;
@@ -1196,7 +1214,7 @@ fn header(chrome: &Chrome, ui: &Ui, cx: &mut Context<Root>) -> gpui::AnyElement 
         .id("header")
         .role(gpui::Role::Banner)
         .flex_none()
-        .h(px(HEADER * z))
+        .h(px(header_h(ui.density()) * z))
         .pl(px(m3::space::S50 * z))
         .pr(px(m3::space::S50 * z))
         .flex()
@@ -1246,17 +1264,21 @@ fn header(chrome: &Chrome, ui: &Ui, cx: &mut Context<Root>) -> gpui::AnyElement 
                         .child(SharedString::from(chrome.folder.clone())),
                 ),
         )
-        .child(
-            IconButton::new(
-                "new-session-top",
-                IconKind::Standard,
-                m3::icon::EDIT_SQUARE,
-                "New session",
+        // New session, here only while the list pane (which has it) is
+        // hidden.
+        .when(alone, |bar| {
+            bar.child(
+                IconButton::new(
+                    "new-session-top",
+                    IconKind::Standard,
+                    m3::icon::EDIT_SQUARE,
+                    "New session",
+                )
+                .keyshortcuts("Control+N")
+                .on_click(press_hint("ctrl+n new", cx))
+                .render(ui, cx),
             )
-            .keyshortcuts("Control+N")
-            .on_click(press_hint("ctrl+n new", cx))
-            .render(ui, cx),
-        )
+        })
         .into_any_element()
 }
 
@@ -1501,7 +1523,9 @@ impl Render for Root {
         // it stays hidden.
         let room = f32::from(viewport.width);
         let wanted = self.chat_sidebar();
-        let sidebar_w = if room < 760. * z {
+        let d = self.chat.density();
+        let field = m3_text_field::Dense::at(d);
+        let sidebar_w = if room < TWO_PANES * z {
             0.
         } else {
             SIDEBAR * z * wanted
@@ -1521,10 +1545,8 @@ impl Render for Root {
         // lines, taller than grid lines: last frame's count makes room.
         let input_rows =
             self.hit_area.last_input + 1 - self.hit_area.first_input.min(self.hit_area.last_input);
-        let chrome_h =
-            (HEADER + COMPOSER_GAP + STATUS + m3_text_field::TEXT_TOP + m3_text_field::VERTICAL)
-                * z
-                + input_rows as f32 * (m.input - m.line);
+        let chrome_h = (header_h(d) + COMPOSER_GAP + status_h(d) + field.top + field.bottom) * z
+            + input_rows as f32 * (m.input - m.line);
         // The grid counts a rule and a status row the window doesn't draw.
         let rows = ((f32::from(viewport.height) - chrome_h - m.pad / 2.) / m.line + 2.).max(4.);
         let frame = self.chat.frame(columns as usize, rows as usize);
@@ -1559,22 +1581,22 @@ impl Render for Root {
         let column = frame.column.clone();
         self.column = column.clone();
         let (field_left, _) = composer_span(&column, m, main_w);
-        let field_h = m3_text_field::height(frame.composer.len()) * z;
-        let field_top = f32::from(viewport.height) - STATUS * z - field_h;
+        let field_h = field.height(frame.composer.len()) * z;
+        let field_top = f32::from(viewport.height) - status_h(d) * z - field_h;
         let transcript_top = field_top
             - COMPOSER_GAP * z
             - (frame.viewport + frame.dock.len() + chip_rows) as f32 * m.line;
         self.origin = (sidebar_w + m.pad, transcript_top);
         self.hit_area = HitArea {
             left: sidebar_w,
-            top: HEADER * z,
-            bottom: f32::from(viewport.height) - STATUS * z,
+            top: header_h(d) * z,
+            bottom: f32::from(viewport.height) - status_h(d) * z,
             above,
             field_top,
             shift: frame.shift * m.line,
             composer: (
                 sidebar_w + m.pad + field_left + m3_text_field::text_inset(true) * z,
-                field_top + m3_text_field::TEXT_TOP * z,
+                field_top + field.top * z,
             ),
             first_input,
             last_input: frame.composer.end.saturating_sub(1),
@@ -1605,8 +1627,11 @@ impl Render for Root {
             self.focus.clone(),
             z,
             &M3,
-        );
-        let head = chrome.as_ref().map(|chrome| header(chrome, &ui, cx));
+        )
+        .with_density(d);
+        let head = chrome
+            .as_ref()
+            .map(|chrome| header(chrome, sidebar_w < 1., &ui, cx));
         // The dialog covers the whole window (sidebar and title bar too).
         let mut frame = frame;
         let dialog = frame.popup.take().map(|view| {
@@ -1614,7 +1639,8 @@ impl Render for Root {
                 .as_ref()
                 .map(|chrome| chrome.hints.clone())
                 .unwrap_or_default();
-            popup(view, hints, m, &ui, cx).into_any_element()
+            // Dialogs keep the default density (a focused task).
+            ui.at_density(0, || popup(view, hints, m, &ui, cx).into_any_element())
         });
         // The usage meter floats over the window's top right corner.
         let card = frame
@@ -1697,7 +1723,7 @@ fn usage_card(card: shroom_ui::chat::Widget, m: Metrics) -> gpui::AnyElement {
         .role(gpui::Role::Status)
         .aria_label("Account usage")
         .absolute()
-        .top(px(HEADER + PAD * z))
+        .top(px((HEADER + PAD) * z))
         .right(px(PAD * z))
         .flex()
         .flex_col()
@@ -1956,7 +1982,7 @@ fn chat_body(
         .flex_none()
         .ml(px(field_left))
         .w(px(field_w))
-        .h(px(STATUS * z))
+        .h(px(status_h(ui.density()) * z))
         .flex()
         .items_center()
         .justify_between()
@@ -2164,7 +2190,7 @@ fn effort_menu(
         // Left-aligned with the chip, which starts the status row.
         .left(px(inward))
         // Above its anchor, the chip's 48 target (the status row).
-        .bottom(px(STATUS * m.zoom))
+        .bottom(px(status_h(ui.density()) * m.zoom))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(m3_state::measure(

@@ -6,7 +6,7 @@
 //! formula). Components build on [`Ui`] and [`overlay`]; none animates or
 //! paints a state of its own.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -52,6 +52,9 @@ pub struct Ui<'a> {
     /// Device pixels per logical pixel (layout rounds to these).
     pub device: f32,
     pub scheme: &'static Scheme,
+    /// The density scale: 0 default, -1 comfortable, -2 compact (see
+    /// [`Ui::dense`]).
+    density: Cell<i8>,
 }
 
 impl<'a> Ui<'a> {
@@ -80,7 +83,41 @@ impl<'a> Ui<'a> {
             device: window.scale_factor(),
             scheme,
             pinned: HashSet::new(),
+            density: Cell::new(0),
         }
+    }
+
+    /// Draw at density `scale` (0, -1, -2, ...: Material's density scale).
+    pub fn with_density(self, scale: i8) -> Self {
+        self.density.set(scale.min(0));
+        self
+    }
+
+    pub fn density(&self) -> i8 {
+        self.density.get()
+    }
+
+    /// Run `f` at density `scale` (dialogs and menus stay at 0: Material
+    /// keeps density off focused tasks).
+    pub fn at_density<R>(&self, scale: i8, f: impl FnOnce() -> R) -> R {
+        let was = self.density.replace(scale.min(0));
+        let out = f();
+        self.density.set(was);
+        out
+    }
+
+    /// A component `height` at this density: 4 less per step (Material's
+    /// `baseSizeAdjustment`, Angular's density tokens), never under
+    /// `floor`. Padding, type and icons stay; content stays centred.
+    pub fn dense(&self, height: f32, floor: f32) -> f32 {
+        dense(height, self.density(), floor)
+    }
+
+    /// The minimum interactive size at this density: [`TARGET`] down to
+    /// -1; from -2 the component's own size (Angular's
+    /// `touch-target-display: none`, Flutter's `shrinkWrap` on desktop).
+    pub fn target(&self) -> f32 {
+        if self.density() >= -1 { TARGET } else { 0. }
     }
 
     /// Show components `ids` focused, as keyboard focus would (the
@@ -270,6 +307,16 @@ pub fn interact(
 /// material-web's touch target): every control's target is at least this.
 pub const TARGET: f32 = 48.;
 
+/// One density step (`VisualDensity.baseSizeAdjustment`: 4 per step).
+pub const DENSITY_STEP: f32 = 4.;
+
+/// `height` at density `scale`, never under `floor` (nor over `height`).
+pub fn dense(height: f32, scale: i8, floor: f32) -> f32 {
+    (height + DENSITY_STEP * f32::from(scale.min(0)))
+        .max(floor)
+        .min(height)
+}
+
 /// What every control's builder takes alike: its accessible label, click,
 /// keyboard shortcut and whether it is enabled. A builder holds one as
 /// `act` and gets the setters from [`act_setters!`].
@@ -388,16 +435,17 @@ impl Control {
         div().id(gpui::ElementId::Name(self.key.clone()))
     }
 
-    /// A root at least [`TARGET`] each way, its container centred in it
-    /// (for containers smaller than the target: buttons, chips).
-    pub fn target(&self, zoom: f32) -> Stateful<Div> {
+    /// A root at least [`Ui::target`] each way, its container centred in
+    /// it (for containers smaller than the target: buttons, chips).
+    pub fn target(&self, ui: &Ui) -> Stateful<Div> {
+        let size = ui.target() * ui.zoom;
         self.root()
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .min_w(px(TARGET * zoom))
-            .min_h(px(TARGET * zoom))
+            .min_w(px(size))
+            .min_h(px(size))
     }
 
     /// Wire `root` (from [`Control::root`] or [`Control::target`]): tab
@@ -1000,6 +1048,17 @@ mod tests {
         // The width is taken at the zoom in force when it is set.
         let menu = bare().zoom(0.5).outline(1., tone);
         assert_eq!(menu.outline, Some((0.5, tone)));
+    }
+
+    #[test]
+    fn density_takes_4_per_step_within_bounds() {
+        assert_eq!(dense(56., 0, 24.), 56.);
+        assert_eq!(dense(56., -1, 24.), 52.);
+        assert_eq!(dense(56., -2, 24.), 48.);
+        assert_eq!(dense(56., -4, 24.), 40.);
+        // Never under the floor, never over the default.
+        assert_eq!(dense(32., -5, 24.), 24.);
+        assert_eq!(dense(32., 3, 24.), 32.);
     }
 
     #[test]

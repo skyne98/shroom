@@ -182,6 +182,14 @@ pub static ALL: &[Spec] = &[
         run: Command::Sidebar,
     },
     Spec {
+        name: "density",
+        aliases: &[],
+        args: None,
+        about: "Change the window's density",
+        key: "",
+        run: Command::Density,
+    },
+    Spec {
         name: "rename",
         aliases: &[],
         args: None,

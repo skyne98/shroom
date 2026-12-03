@@ -22,6 +22,10 @@ use crate::m3_state::{
 
 /// `ItemOneLineContainerHeight` and `ItemTwoLineContainerHeight`.
 pub const HEIGHT: [f32; 2] = [56., 72.];
+/// A dense list's (Flutter `ListTile.dense`: 48 and 64; Angular Material's
+/// M3 `list-one-line-container-height` is 48 too): for lists scanned at
+/// a glance, as a pane of sessions.
+pub const HEIGHT_DENSE: [f32; 2] = [48., 64.];
 /// `ItemLeadingSpace`, `ItemTrailingSpace`.
 pub const PADDING: (f32, f32) = (16., 16.);
 /// Top and bottom: `InteractiveListTopPadding` with a precision pointer
@@ -120,6 +124,7 @@ pub struct ListItem {
     selected: Option<bool>,
     shapes: Shapes,
     container: Option<u32>,
+    dense: bool,
     act: Act,
 }
 
@@ -136,8 +141,16 @@ impl ListItem {
             selected: None,
             shapes: SHAPES,
             container: None,
+            dense: false,
             act: Act::default(),
         }
+    }
+
+    /// Part of a dense list: [`HEIGHT_DENSE`], then the window's density
+    /// on top, as Flutter's `dense` and `visualDensity` add up.
+    pub fn dense(mut self) -> Self {
+        self.dense = true;
+        self
     }
 
     pub fn supporting(mut self, text: impl Into<SharedString>) -> Self {
@@ -190,7 +203,15 @@ impl ListItem {
         let (off, on) = (colors(false, container, s), colors(true, container, s));
         let t = look.checked;
         let c = off.mix(on, t);
-        let height = HEIGHT[usize::from(self.supporting.is_some())];
+        // Density: 4 less per step, the content centred in what is left
+        // (the vertical padding gives way; the side padding stays).
+        let heights = if self.dense { HEIGHT_DENSE } else { HEIGHT };
+        let height = ui.dense(
+            heights[usize::from(self.supporting.is_some())],
+            HEADLINE.line,
+        );
+        let content = HEADLINE.line + self.supporting.as_ref().map_or(0., |_| SUPPORTING.line);
+        let padding_y = ((height - content) / 2.).clamp(0., PADDING_Y);
         let radius = Radii::of(look.corners, z, height);
         let text = div()
             .flex_1()
@@ -225,7 +246,7 @@ impl ListItem {
             .min_h(px(height * z))
             .pl(px(PADDING.0 * z))
             .pr(px(PADDING.1 * z))
-            .py(px(PADDING_Y * z))
+            .py(px(padding_y * z))
             .rounded_t(px(radius.top))
             .rounded_b(px(radius.bottom))
             .bg(c.container.hsla())
@@ -290,6 +311,12 @@ mod tests {
         assert_eq!(TRAILING, m3::font::LABEL_SMALL);
         // The padded line fits the one-line height with room to spare.
         assert!(HEADLINE.line + 2. * PADDING_Y <= HEIGHT[0]);
+        assert_eq!(HEIGHT_DENSE, [48., 64.]);
+        // Dense and compact (-2): 40, the headline centred, 8 over and under.
+        assert_eq!(
+            crate::m3_state::dense(HEIGHT_DENSE[0], -2, HEADLINE.line),
+            40.
+        );
     }
 
     #[test]

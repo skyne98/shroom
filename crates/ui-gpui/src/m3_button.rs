@@ -435,7 +435,7 @@ fn frame(ui: &Ui, f: Frame) -> AnyElement {
     let container = container
         .child(overlay(ui.places(), over))
         .children(f.children);
-    let target = f.control.target(z);
+    let target = f.control.target(ui);
     let semantics = f.toggle.map_or(Semantics::Button, Semantics::Toggle);
     f.control
         .wire(target, ui, f.label, semantics)
@@ -513,7 +513,9 @@ impl Button {
 
     pub fn render(self, ui: &Ui, cx: &mut App) -> AnyElement {
         let s = ui.scheme;
-        let m = self.size.button();
+        // Density takes height only (padding, type and icon stay).
+        let mut m = self.size.button();
+        m.height = ui.dense(m.height, m.label.line);
         let padding = self.padding();
         let control = Control::new(self.key, self.act, ui, cx);
         let checked = self.toggle == Some(true);
@@ -661,7 +663,13 @@ impl IconButton {
 
     pub fn render(self, ui: &Ui, cx: &mut App) -> AnyElement {
         let s = ui.scheme;
-        let m = self.size.icon_button();
+        // Density shrinks the state layer each way, down to the icon
+        // (Angular's `icon-button-state-layer-size`).
+        let mut m = self.size.icon_button();
+        let height = ui.dense(m.height, m.icon);
+        let less = (m.height - height) / 2.;
+        m.spaces = m.spaces.map(|space| (space - less).max(0.));
+        m.height = height;
         let control = Control::new(self.key, self.act, ui, cx);
         let enabled = control.enabled();
         let checked = self.toggle == Some(true);
