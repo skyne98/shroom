@@ -74,9 +74,16 @@ nix profile install github:skyne98/shroom
 ```
 
 NixOS flake: add the input `shroom.url = "github:skyne98/shroom"` (with
-`shroom.inputs.nixpkgs.follows = "nixpkgs"`) and put
+`shroom.inputs.nixpkgs.follows = "nixpkgs"`, and `shroom.inputs.crane.follows`
+if you have crane already) and put
 `inputs.shroom.packages.${system}.default` in your packages, or use
-`overlays.default`. The desktop app gets a launcher entry. API keys come from
+`overlays.default`. The desktop app gets a launcher entry.
+
+The build is two derivations (crane): `packages.deps` is every dependency,
+compiled from `Cargo.toml` and `Cargo.lock` alone, and the package builds
+shroom's own crates on top of it. A code change rebuilds in about 30 s instead
+of 4 min; only a change to the lockfile or a manifest builds the dependencies
+again. Push `.#deps` to a binary cache and nobody compiles them twice. API keys come from
 the environment (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, ...).
 
 ## Run
