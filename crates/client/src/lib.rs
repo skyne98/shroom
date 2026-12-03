@@ -1,6 +1,6 @@
 //! Client runtime shared by every frontend.
 
-use shroom_core::{Action, App, Effect, Event, Hooks, View};
+use shroom_core::{Action, App, Dialog, Effect, Event, Hooks, PluginCommand, View};
 
 /// Where effects go. In-process today; a socket/daemon transport slots in here
 /// without touching either client or the core.
@@ -47,6 +47,16 @@ impl Client {
         let mut view = self.app.view();
         self.hooks.view(&mut view);
         view
+    }
+
+    /// The commands plugins add to the one menu.
+    pub fn commands(&mut self) -> Vec<PluginCommand> {
+        self.hooks.commands()
+    }
+
+    /// Runs one of them: what it wants on screen, if anything.
+    pub fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
+        self.hooks.command(name, args)
     }
 
     pub fn app(&self) -> &App {

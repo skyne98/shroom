@@ -187,6 +187,26 @@ export function shroom_view(): i32 {
   return finish();
 }
 
+/// The commands this plugin adds to the one menu, asked once when it starts.
+export function shroom_commands(): i32 {
+  if (!reserve(128)) return 0;
+  putText("[{\"name\":\"asm-demo\",");
+  putText("\"about\":\"Open a card from the asm extension\"}]");
+  return finish();
+}
+
+/// /asm-demo: the card it puts on screen, closed with esc.
+export function shroom_command(): i32 {
+  if (!reserve(256)) return 0;
+  putText("{\"title\":\"asm-ext\",\"lines\":[\"views ");
+  putNumber(views);
+  putText(", actions ");
+  putNumber(actions);
+  putText("\",\"this card came from AssemblyScript\",");
+  putText("\"esc closes it\"]}");
+  return finish();
+}
+
 /// Every action counted, and passed on unchanged.
 export function shroom_action(): i32 {
   actions++;

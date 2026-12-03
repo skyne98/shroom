@@ -37,6 +37,14 @@ The directory is watched: rebuild a plugin and it is live on the next frame, no
 restart, no session lost (a plugin that fails to load is skipped, never run stale).
 Only the plugin whose file changed starts again, so a neighbour keeps its state.
 
+A plugin can also add commands to the one menu (the `/` and ctrl+p list):
+
+- shroom_commands() -> [{"name": "demo", "about": "Open a card"}]: asked once,
+  when the plugin starts. `/demo` then runs it, from the box or from the menu.
+- shroom_command({"name": "demo", "args": "..."}) -> {"title": "demo", "lines":
+  ["..."]}: the card to put on screen, over everything, closed with esc. An
+  empty reply shows nothing.
+
 State carries over rebuilds and restarts through two more optional exports:
 
 - shroom_state() -> JSON: the state to hand on. Asked before an instance is

@@ -60,6 +60,24 @@ fn main() {
     let frame = start.elapsed() / 10;
     println!("{bytes} bytes of transcript: {frame:?} a frame");
 
+    // What the plugins add to the menu, and what the first one puts on
+    // screen when it runs.
+    let commands = ext.commands();
+    for command in &commands {
+        println!("command /{}: {}", command.name, command.about);
+    }
+    if let Some(command) = commands.first() {
+        match ext.command(&command.name, "") {
+            Some(dialog) => {
+                println!("{}:", dialog.title);
+                for line in &dialog.lines {
+                    println!("  {line}");
+                }
+            }
+            None => println!("/{}: nothing to show", command.name),
+        }
+    }
+
     ext.flush();
     println!("state written under {}", dir.join("state").display());
 }

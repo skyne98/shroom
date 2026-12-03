@@ -13,6 +13,11 @@
 //!   error reply means it cannot start, and it is skipped (the old state is
 //!   kept for the next build).
 //! * `shroom_state`: no input, returns the state to hand on, as JSON.
+//! * `shroom_commands`: no input, returns the commands it adds to the one
+//!   menu, `[{"name": "demo", "about": "Open the demo card"}]`. Asked once,
+//!   when the plugin starts.
+//! * `shroom_command`: receives `{"name": "demo", "args": "..."}` and returns
+//!   what to put on screen, `{"title": "demo", "lines": ["..."]}`, or nothing.
 //!
 //! That is the whole "extend anything" surface: every action and every frame
 //! passes through here, and neither client knows plugins exist.
@@ -30,12 +35,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use extism::{Function, Manifest, Plugin, Wasm};
-use shroom_core::{Action, Hooks, View};
+use shroom_core::{Action, Dialog, Hooks, PluginCommand, View};
 
 pub const ACTION_HOOK: &str = "shroom_action";
 pub const VIEW_HOOK: &str = "shroom_view";
 pub const INIT_HOOK: &str = "shroom_init";
 pub const STATE_HOOK: &str = "shroom_state";
+pub const COMMANDS_HOOK: &str = "shroom_commands";
+pub const COMMAND_HOOK: &str = "shroom_command";
 
 /// How often the directory is looked at, at most: a rebuilt plugin should
 /// take effect on the next frame, not once per frame's worth of stats.
@@ -72,6 +79,8 @@ struct Loaded {
     /// The state last written to disk for it (so an unchanged one is not
     /// written again).
     saved: Option<Vec<u8>>,
+    /// What it added to the menu when it started.
+    commands: Vec<PluginCommand>,
 }
 
 impl Loaded {
@@ -85,12 +94,20 @@ impl Loaded {
             let old: &[u8] = old.unwrap_or(b"null");
             plugin.call::<&[u8], &[u8]>(INIT_HOOK, old).ok()?;
         }
+        // Asked once: a command is part of what the plugin is, like its
+        // hooks, and a rebuild asks again.
+        let commands = plugin
+            .call::<&[u8], Vec<u8>>(COMMANDS_HOOK, b"")
+            .ok()
+            .and_then(|reply| sonic_rs::from_slice::<Vec<PluginCommand>>(&reply).ok())
+            .unwrap_or_default();
         #[cfg(test)]
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
             stamp: (path, changed, len),
             plugin,
             saved: None,
+            commands,
         })
     }
 
@@ -104,6 +121,40 @@ impl Loaded {
         sonic_rs::from_slice::<sonic_rs::Value>(&state).ok()?;
         Some(state)
     }
+}
+
+/// The input of `shroom_command`: `{"name": "demo", "args": "..."}`, the
+/// two strings escaped (`serde` is not a dependency here, and neither is a
+/// second way to build a JSON object).
+fn command_payload(name: &str, args: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + args.len() + 24);
+    out.extend_from_slice(b"{\"name\":");
+    string(&mut out, name);
+    out.extend_from_slice(b",\"args\":");
+    string(&mut out, args);
+    out.push(b'}');
+    out
+}
+
+fn string(out: &mut Vec<u8>, text: &str) {
+    out.push(b'"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            ch if (ch as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", ch as u32).as_bytes());
+            }
+            ch => {
+                let mut bytes = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut bytes).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
 }
 
 /// How many plugins have been instantiated (tests check that a reload does
@@ -141,6 +192,7 @@ impl Ext {
             stamp: file_stamp(&path),
             plugin,
             saved: None,
+            commands: Vec::new(),
         });
         Ok(())
     }
@@ -362,6 +414,32 @@ impl Hooks for Ext {
         self.refresh();
     }
 
+    fn commands(&mut self) -> Vec<PluginCommand> {
+        self.refresh();
+        self.plugins
+            .iter()
+            .flat_map(|loaded| loaded.commands.iter().cloned())
+            .collect()
+    }
+
+    /// The plugin that declared the name runs it; its reply is the card.
+    fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
+        self.refresh();
+        let index = self
+            .plugins
+            .iter()
+            .position(|loaded| loaded.commands.iter().any(|command| command.name == name))?;
+        let payload = command_payload(name, args);
+        let reply = self.plugins[index]
+            .plugin
+            .call::<&[u8], Vec<u8>>(COMMAND_HOOK, &payload)
+            .ok()?;
+        if reply.is_empty() {
+            return None;
+        }
+        sonic_rs::from_slice(&reply).ok()
+    }
+
     fn flush(&mut self) {
         if !self.dir.as_os_str().is_empty() {
             self.save();
@@ -384,6 +462,43 @@ mod tests {
         0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // its empty body
     ];
 
+    /// A plugin with one command: it declares `/demo` and answers it with a
+    /// card. Its strings sit in its own memory, so it copies them out through
+    /// the kernel, a byte at a time, as a PDK plugin would.
+    const COMMANDS: &str = r#"
+
+(module
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (memory 2)
+  (data (i32.const 1024) "[{\"name\":\"demo\",\"about\":\"Open a card\"}]\00")
+  (data (i32.const 2048) "{\"title\":\"demo\",\"lines\":[\"hello from a plugin\"]}\00")
+  (func $say (param $from i32) (result i32)
+    (local $out i64) (local $i i32) (local $len i32)
+    (block $end
+      (loop $scan
+        (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $from) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (local.set $len (local.get $i))
+    (local.set $out (call $alloc (i64.extend_i32_u (local.get $len))))
+    (local.set $i (i32.const 0))
+    (block $copied
+      (loop $copy
+        (br_if $copied (i32.ge_u (local.get $i) (local.get $len)))
+        (call $store_u8
+          (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
+          (i32.load8_u (i32.add (local.get $from) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (call $output_set (local.get $out) (i64.extend_i32_u (local.get $len)))
+    (i32.const 0))
+  (func (export "shroom_commands") (result i32) (call $say (i32.const 1024)))
+  (func (export "shroom_command") (result i32) (call $say (i32.const 2048)))
+)
+
+"#;
     fn dir() -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -391,6 +506,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_plugin_adds_a_command_and_answers_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        std::fs::write(dir.join("demo.wasm"), wat::parse_str(COMMANDS).unwrap()).unwrap();
+        let mut ext = Ext::load_dir(&dir);
+
+        let commands = ext.commands();
+        assert_eq!(commands.len(), 1, "the menu has the plugin's command");
+        assert_eq!(commands[0].name, "demo");
+        assert_eq!(commands[0].about, "Open a card");
+
+        let dialog = ext.command("demo", "").expect("a card came back");
+        assert_eq!(dialog.title, "demo");
+        assert_eq!(dialog.lines, vec!["hello from a plugin".to_string()]);
+        assert!(ext.command("nope", "").is_none(), "nobody's command");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

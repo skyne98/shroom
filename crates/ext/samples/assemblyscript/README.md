@@ -21,14 +21,17 @@ kept (and handed to whatever replaces it).
 
 `bun install` on its own is enough for an editor: the build script does it too.
 
+`/asm-demo` — in the ctrl+p menu, or typed — puts a card on screen with the
+two counters on it; esc closes it.
+
 ## Trying it without the app
 
     cargo run -p shroom-ext --example try-plugin
 
 From the repository root: it loads every plugin in the extensions directory,
-runs a few frames and an action through the hooks, prints what came back and
-what a frame costs with a couple of thousand lines of transcript, then writes
-the state down. Running it twice shows the counters carried over; editing the
+runs a few frames and an action through the hooks, prints what came back, what
+a frame costs with a couple of thousand lines of transcript, and what each
+command answers, then writes the state down. Running it twice shows the counters carried over; editing the
 state file to the v1 shape (`42`) and running again shows the migration.
 
 ## How it talks to shroom
@@ -41,6 +44,8 @@ The hooks are JSON in, JSON out, and all of them are optional:
 | `shroom_view(view)` | every frame; the reply replaces the view (an empty reply keeps it) |
 | `shroom_action(action)` | every action; `null` in the reply drops it |
 | `shroom_state()` | the state to hand on: every couple of seconds, on replace and at quit |
+| `shroom_commands()` | once, at start: the commands it adds to the menu, `[{"name","about"}]` |
+| `shroom_command({"name","args"})` | when one is run: the card to show, `{"title","lines"}` |
 
 Two things are worth knowing before writing another one:
 

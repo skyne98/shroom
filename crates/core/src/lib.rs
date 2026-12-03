@@ -47,6 +47,23 @@ pub enum Event {
     Failed(String),
 }
 
+/// A command a plugin adds to the one menu: typing `/name` runs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCommand {
+    /// Without the slash.
+    pub name: String,
+    /// One line, right of the name.
+    pub about: String,
+}
+
+/// What a plugin's command put on screen: a card over everything, closed with
+/// esc (or enter). Plain strings, so every client draws it its own way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dialog {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tone {
     #[default]
@@ -82,6 +99,14 @@ pub trait Hooks {
         Some(action)
     }
     fn view(&mut self, _view: &mut View) {}
+    /// Commands to add to the one menu, in the order they should be offered.
+    fn commands(&mut self) -> Vec<PluginCommand> {
+        Vec::new()
+    }
+    /// Runs a command this hook offered: what it puts on screen, if anything.
+    fn command(&mut self, _name: &str, _args: &str) -> Option<Dialog> {
+        None
+    }
     /// Every event the runtime applies, in order.
     fn event(&mut self, _event: &Event) {}
     /// The process is about to go (a quit, or an exec into a new binary,
@@ -96,6 +121,19 @@ impl<A: Hooks, B: Hooks> Hooks for (A, B) {
     fn action(&mut self, action: Action) -> Option<Action> {
         let action = self.0.action(action)?;
         self.1.action(action)
+    }
+
+    fn commands(&mut self) -> Vec<PluginCommand> {
+        let mut commands = self.0.commands();
+        commands.extend(self.1.commands());
+        commands
+    }
+
+    /// The first hook that knows the name runs it.
+    fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
+        self.0
+            .command(name, args)
+            .or_else(|| self.1.command(name, args))
     }
 
     fn view(&mut self, view: &mut View) {

@@ -246,6 +246,8 @@ const QUEUED_ROWS: usize = 4;
 
 /// Lines the job log dialog shows at once (past a status line).
 const LOG_ROWS: usize = 12;
+/// Lines of a plugin's card shown at once (↑/↓ scroll the rest).
+const DIALOG_ROWS: usize = 14;
 /// Lines of a job's output the dialog keeps (a long build says the same
 /// thing a thousand times).
 const LOG_LINES: usize = 400;
@@ -1451,6 +1453,9 @@ pub(crate) enum Command {
     ClaudeLogin,
     Sidebar,
     Session(DocId),
+    /// One of the commands a plugin offered, by its place in
+    /// `Chat::plugin_commands`.
+    Plugin(usize),
 }
 
 pub struct Chat {
@@ -1513,6 +1518,11 @@ pub struct Chat {
     model_keys: Vec<String>,
     /// Commands behind the palette's items (item id = index).
     commands: Vec<Command>,
+    /// What the plugins add to the menu, as last asked.
+    plugin_commands: Vec<shroom_core::PluginCommand>,
+    /// A card a plugin's command put on screen, closed with esc.
+    dialog: Option<shroom_core::Dialog>,
+    dialog_scroll: usize,
     /// The picker was opened by a `/` in the box, so running a command spends
     /// the slash instead of leaving it as draft text.
     slash: bool,
@@ -1699,6 +1709,9 @@ impl Chat {
             pick: Pick::Sessions,
             model_keys: Vec::new(),
             commands: Vec::new(),
+            plugin_commands: Vec::new(),
+            dialog: None,
+            dialog_scroll: 0,
             slash: false,
             confirm: None,
             models_wanted: false,
@@ -2365,6 +2378,11 @@ impl Chat {
         if self.mode == Mode::Picker {
             // Click outside the popup closes it, like Esc.
             self.mode = Mode::Chat;
+            return Outcome::Redraw;
+        }
+        if self.dialog.is_some() {
+            // A card over everything: a click anywhere closes it, like Esc.
+            self.dialog = None;
             return Outcome::Redraw;
         }
         if self.log.is_some() {
@@ -3175,6 +3193,18 @@ impl Chat {
         self.notice = None;
         // The job log is a dialog over everything: it takes the keys while
         // it is open.
+        // A plugin's card sits over everything, the log included.
+        if self.dialog.is_some() {
+            match key {
+                Key::Esc | Key::Enter | Key::Char('q') => self.dialog = None,
+                Key::Up => self.scroll_dialog(1),
+                Key::Down => self.scroll_dialog(-1),
+                Key::PageUp => self.scroll_dialog(DIALOG_ROWS as isize),
+                Key::PageDown => self.scroll_dialog(-(DIALOG_ROWS as isize)),
+                _ => {}
+            }
+            return Outcome::Redraw;
+        }
         if self.log.is_some() {
             match key {
                 Key::Esc | Key::Enter | Key::Char('q') => self.log = None,
@@ -3615,11 +3645,42 @@ impl Chat {
     /// What `/name` in the box means. False leaves the text alone for the
     /// model, which is how `/usr/bin/env` stays a path.
     fn run_slash(&mut self, text: &str) -> bool {
-        let Some((spec, _args)) = command::parse(text) else {
+        if let Some((spec, _args)) = command::parse(text) {
+            self.run_command(spec.run);
+            return true;
+        }
+        // A plugin's name, with whatever follows it as arguments.
+        let rest = text.trim_start_matches('/');
+        let (name, args) = match rest.find(char::is_whitespace) {
+            Some(end) => (&rest[..end], rest[end..].trim()),
+            None => (rest, ""),
+        };
+        self.plugin_commands = self.client.commands();
+        let Some(index) = self
+            .plugin_commands
+            .iter()
+            .position(|command| command.name == name)
+        else {
             return false;
         };
-        self.run_command(spec.run);
+        self.run_plugin(index, args);
         true
+    }
+
+    /// Runs a plugin's command and shows the card it asked for, if any.
+    fn run_plugin(&mut self, index: usize, args: &str) {
+        let Some(command) = self.plugin_commands.get(index).cloned() else {
+            return;
+        };
+        match self.client.command(&command.name, args) {
+            Some(dialog) => {
+                self.dialog = Some(dialog);
+                self.dialog_scroll = 0;
+            }
+            None => {
+                self.notice = Some(format!("/{}: nothing to show", command.name));
+            }
+        }
     }
 
     /// The one menu: ctrl+p anywhere, `/` at the start of an empty box.
@@ -3654,6 +3715,15 @@ impl Chat {
             Self::palette_row(Command::DeleteSession),
             Self::palette_row(Command::Quit),
         ]);
+        // What the plugins add, after the built-in commands and before the
+        // sessions: /name runs one, ctrl+p lists them.
+        self.plugin_commands = self.client.commands();
+        for (index, command) in self.plugin_commands.iter().enumerate() {
+            entries.push((
+                Command::Plugin(index),
+                format!("/{}  {}", command.name, command.about),
+            ));
+        }
         let sessions = self.sessions();
         for (session, label) in sessions.iter().zip(self.session_labels(&sessions)) {
             entries.push((Command::Session(session.id), label));
@@ -4047,6 +4117,7 @@ impl Chat {
             Command::ApiKey => self.open_key(),
             Command::ClaudeLogin => return self.open_claude_login(),
             Command::Sidebar => self.toggle_sidebar(),
+            Command::Plugin(index) => self.run_plugin(index, ""),
             Command::Session(id) => {
                 self.dispatch(Action::Select(id));
                 self.scroll = 0;
@@ -5762,6 +5833,40 @@ impl Chat {
         }
     }
 
+    /// A plugin's card: its title, its lines, and how to close it.
+    fn dialog_popup(&self, dialog: &shroom_core::Dialog, cols: usize) -> Popup {
+        let widest = dialog
+            .lines
+            .iter()
+            .map(|line| line.chars().count())
+            .chain(std::iter::once(dialog.title.chars().count()))
+            .max()
+            .unwrap_or(0);
+        let width = (widest + 4).clamp(24, cols.saturating_sub(6).max(24));
+        let lines: Vec<(String, Paint)> = dialog
+            .lines
+            .iter()
+            .map(|line| (line.clone(), Paint::fg(NIGHT.code)))
+            .collect();
+        popup::log(
+            dialog.title.clone(),
+            "esc closes".to_string(),
+            &lines,
+            width,
+            DIALOG_ROWS,
+            self.dialog_scroll,
+        )
+    }
+
+    /// Scrolls the open card: `by` rows up (negative goes back down).
+    fn scroll_dialog(&mut self, by: isize) {
+        let Some(dialog) = self.dialog.as_ref() else {
+            return;
+        };
+        let most = dialog.lines.len().saturating_sub(DIALOG_ROWS);
+        self.dialog_scroll = self.dialog_scroll.saturating_add_signed(by).min(most);
+    }
+
     /// The open job log: its newest lines, `scroll` rows up from its last one
     /// (0 follows it as it prints).
     fn log_popup(&self, log: &JobLog, cols: usize) -> Option<Popup> {
@@ -5782,6 +5887,10 @@ impl Chat {
     /// The open list as a popup; `offset` is where its view is (in rows,
     /// gliding between whole rows while it scrolls).
     fn picker_popup(&self, cols: usize, offset: f64) -> Option<Popup> {
+        // A plugin's card sits over the picker, and over the log.
+        if let Some(dialog) = &self.dialog {
+            return Some(self.dialog_popup(dialog, cols));
+        }
         // The log dialog sits over everything, the picker included.
         if let Some(log) = &self.log {
             return self.log_popup(log, cols);
@@ -9269,6 +9378,78 @@ mod key_tests {
                 .all(|d| d.title != "keep me"),
             "deleted after y"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A plugin with one command: it declares `/demo` and answers it with a
+    /// card. Its strings sit in its own memory, so it copies them out through
+    /// the kernel, a byte at a time, as a PDK plugin would.
+    const COMMANDS: &str = r#"
+
+(module
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (memory 2)
+  (data (i32.const 1024) "[{\"name\":\"demo\",\"about\":\"Open a card\"}]\00")
+  (data (i32.const 2048) "{\"title\":\"demo\",\"lines\":[\"hello from a plugin\"]}\00")
+  (func $say (param $from i32) (result i32)
+    (local $out i64) (local $i i32) (local $len i32)
+    (block $end
+      (loop $scan
+        (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $from) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (local.set $len (local.get $i))
+    (local.set $out (call $alloc (i64.extend_i32_u (local.get $len))))
+    (local.set $i (i32.const 0))
+    (block $copied
+      (loop $copy
+        (br_if $copied (i32.ge_u (local.get $i) (local.get $len)))
+        (call $store_u8
+          (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
+          (i32.load8_u (i32.add (local.get $from) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (call $output_set (local.get $out) (i64.extend_i32_u (local.get $len)))
+    (i32.const 0))
+  (func (export "shroom_commands") (result i32) (call $say (i32.const 1024)))
+  (func (export "shroom_command") (result i32) (call $say (i32.const 2048)))
+)
+
+"#;
+
+    #[test]
+    fn a_plugin_adds_a_command_that_opens_a_card() {
+        let dir = std::env::temp_dir().join(format!("shroom-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        let wasm = wat::parse_str(COMMANDS).unwrap();
+        std::fs::write(dir.join("extensions/demo.wasm"), wasm).unwrap();
+        let mut chat = Chat::open_in(dir.clone());
+
+        // In the one menu, next to the built-in commands.
+        chat.open_palette();
+        assert!(
+            chat.picker
+                .matches()
+                .iter()
+                .any(|row| row.label.starts_with("/demo  Open a card")),
+            "the plugin's command is in the menu"
+        );
+        chat.key(Key::Esc, NONE);
+
+        // Typing it runs the plugin, and its card is what the frame draws.
+        assert!(chat.run_slash("/demo"), "a command, not text");
+        let dialog = chat.dialog.as_ref().expect("a card came back");
+        assert_eq!(dialog.title, "demo");
+        assert_eq!(dialog.lines, vec!["hello from a plugin".to_string()]);
+        let frame = chat.frame(80, 24);
+        assert!(frame.popup.is_some(), "the card is on screen");
+
+        // esc closes it.
+        chat.key(Key::Esc, NONE);
+        assert!(chat.dialog.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
