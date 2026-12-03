@@ -12,7 +12,11 @@
 //! passes through here, and neither client knows plugins exist.
 //!
 //! The directory is watched: a rebuilt, added or removed plugin takes effect
-//! on the next action or frame, with no restart and no session lost.
+//! on the next action or frame, with no restart and no session lost. A plugin's
+//! state is its instance's memory and globals: it is kept across frames and
+//! across other plugins' rebuilds, and only that plugin's own file changing
+//! starts it again from scratch. Nothing is persisted to disk (plugins have no
+//! filesystem access), so a restart begins everything empty.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -33,13 +37,40 @@ type Stamp = (PathBuf, Option<SystemTime>, u64);
 
 #[derive(Default)]
 pub struct Ext {
-    plugins: Vec<Plugin>,
-    /// Where they came from, and what that directory held when they were
-    /// loaded (None: never looked at).
+    plugins: Vec<Loaded>,
+    /// Where they came from, and when the directory was last looked at
+    /// (None: never).
     dir: PathBuf,
-    stamp: Vec<Stamp>,
     checked: Option<Instant>,
 }
+
+/// A loaded plugin with the file it came from: a plugin's state is its wasm
+/// memory and globals, so one is only ever thrown away when *its* file
+/// changes, never because a neighbour was rebuilt.
+struct Loaded {
+    stamp: Stamp,
+    plugin: Plugin,
+}
+
+impl Loaded {
+    /// Instantiates `path`'s module, remembering what the file looked like.
+    fn build(path: PathBuf) -> Option<Self> {
+        let (_, changed, len) = file_stamp(&path);
+        let manifest = Manifest::new([Wasm::file(&path)]);
+        let plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
+        #[cfg(test)]
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Self {
+            stamp: (path, changed, len),
+            plugin,
+        })
+    }
+}
+
+/// How many plugins have been instantiated (tests check that a reload does
+/// not rebuild the ones whose file did not change).
+#[cfg(test)]
+static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Ext {
     pub fn new() -> Self {
@@ -59,37 +90,53 @@ impl Ext {
     }
 
     pub fn load(&mut self, wasm: impl AsRef<Path>) -> Result<(), extism::Error> {
-        let manifest = Manifest::new([Wasm::file(wasm)]);
-        self.plugins
-            .push(Plugin::new(manifest, Vec::<Function>::new(), true)?);
+        let path = wasm.as_ref().to_path_buf();
+        let manifest = Manifest::new([Wasm::file(&path)]);
+        let plugin = Plugin::new(manifest, Vec::<Function>::new(), true)?;
+        self.plugins.push(Loaded {
+            stamp: file_stamp(&path),
+            plugin,
+        });
         Ok(())
     }
 
-    /// Loads the directory's plugins again, replacing the ones that ran.
+    /// Loads the directory's plugins again, in name order, keeping the
+    /// instances whose file did not change (their memory and globals are
+    /// their state).
     fn reload(&mut self) {
-        self.plugins.clear();
         self.checked = Some(Instant::now());
-        self.stamp = stamp(&self.dir);
-        for (path, _, _) in self.stamp.clone() {
-            let manifest = Manifest::new([Wasm::file(path)]);
-            if let Ok(plugin) = Plugin::new(manifest, Vec::<Function>::new(), true) {
-                self.plugins.push(plugin);
+        let mut old: std::collections::HashMap<PathBuf, Loaded> = std::mem::take(&mut self.plugins)
+            .into_iter()
+            .map(|loaded| (loaded.stamp.0.clone(), loaded))
+            .collect();
+        let mut plugins = Vec::new();
+        for stamp in stamp(&self.dir) {
+            match old.remove(&stamp.0) {
+                // Untouched: keep the plugin that is already running.
+                Some(loaded) if loaded.stamp == stamp => plugins.push(loaded),
+                _ => plugins.extend(Loaded::build(stamp.0)),
             }
         }
+        // Whatever is left was removed from the directory.
+        self.plugins = plugins;
     }
 
-    /// Reloads when the directory changed, at most every 250 ms: editing a
-    /// plugin is like the binary swapping itself in, it should not need a
-    /// restart.
+    /// Reloads what changed, at most every 250 ms: editing a plugin is like
+    /// the binary swapping itself in, it should not need a restart.
     fn refresh(&mut self) {
         if self.checked.is_some_and(|at| at.elapsed() < RELOAD_EVERY) {
             return;
         }
-        self.checked = Some(Instant::now());
-        if self.dir.as_os_str().is_empty() || stamp(&self.dir) == self.stamp {
+        if self.dir.as_os_str().is_empty() {
             return;
         }
-        self.reload();
+        let now = stamp(&self.dir);
+        let same = now.len() == self.plugins.len()
+            && now.iter().zip(&self.plugins).all(|(a, b)| *a == b.stamp);
+        if !same {
+            self.reload();
+        }
+        self.checked = Some(Instant::now());
     }
 
     pub fn len(&self) -> usize {
@@ -103,8 +150,8 @@ impl Ext {
     /// Runs `hook` through every plugin in load order, threading the payload
     /// through the chain. Errors and empty replies leave the payload alone.
     fn call(&mut self, hook: &str, mut payload: Vec<u8>) -> Vec<u8> {
-        for plugin in &mut self.plugins {
-            if let Ok(reply) = plugin.call::<&[u8], Vec<u8>>(hook, &payload)
+        for loaded in &mut self.plugins {
+            if let Ok(reply) = loaded.plugin.call::<&[u8], Vec<u8>>(hook, &payload)
                 && !reply.is_empty()
             {
                 payload = reply;
@@ -124,15 +171,18 @@ fn stamp(dir: &Path) -> Vec<Stamp> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
-        .map(|path| {
-            let meta = std::fs::metadata(&path).ok();
-            let changed = meta.as_ref().and_then(|meta| meta.modified().ok());
-            let len = meta.map_or(0, |meta| meta.len());
-            (path, changed, len)
-        })
+        .map(|path| file_stamp(&path))
         .collect();
     stamps.sort();
     stamps
+}
+
+/// One plugin file, with when it last changed and how long it is.
+fn file_stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok();
+    let changed = meta.as_ref().and_then(|meta| meta.modified().ok());
+    let len = meta.map_or(0, |meta| meta.len());
+    (path.to_path_buf(), changed, len)
 }
 
 impl Hooks for Ext {
@@ -195,6 +245,7 @@ mod tests {
 
     #[test]
     fn a_rebuilt_plugin_takes_effect_without_a_restart() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = dir();
         let mut ext = Ext::load_dir(&dir);
         assert!(ext.is_empty(), "nothing there yet");
@@ -225,8 +276,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The same module with an extra (ignored) custom section: a rebuild that
+    /// still loads.
+    const PLUGIN_V2: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+        0x03, 0x02, 0x01, 0x00, // one function of it
+        0x07, 0x0f, 0x01, 0x0b, b's', b'h', b'r', b'o', b'o', b'm', b'_', b'v', b'i', b'e', b'w',
+        0x00, 0x00, // exported as shroom_view
+        0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // its empty body
+        0x00, 0x02, 0x01, b'v', // custom section: v2
+    ];
+
+    /// The instantiation count is global: the tests that read it run one at a
+    /// time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn built() -> usize {
+        BUILT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn reloading_one_plugin_keeps_its_neighbours_state() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        std::fs::write(dir.join("a.wasm"), PLUGIN).unwrap();
+        std::fs::write(dir.join("b.wasm"), PLUGIN).unwrap();
+        let before = built();
+        let mut ext = Ext::load_dir(&dir);
+        assert_eq!(ext.len(), 2);
+        assert_eq!(built() - before, 2, "one instance each");
+
+        // Nothing changed: nothing is instantiated again.
+        ext.checked = None;
+        ext.view(&mut View::default());
+        assert_eq!(built() - before, 2, "no change, no rebuild");
+
+        // Rebuilding a leaves b's instance, and so its memory, alone.
+        std::fs::write(dir.join("a.wasm"), PLUGIN_V2).unwrap();
+        ext.checked = None;
+        ext.view(&mut View::default());
+        assert_eq!(ext.len(), 2);
+        assert_eq!(built() - before, 3, "only the rebuilt plugin is new");
+
+        // Removing b drops it alone.
+        std::fs::remove_file(dir.join("b.wasm")).unwrap();
+        ext.checked = None;
+        ext.view(&mut View::default());
+        assert_eq!(ext.len(), 1);
+        assert_eq!(built() - before, 3, "a kept running");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_directory_is_looked_at_at_most_every_quarter_second() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = dir();
         let mut ext = Ext::load_dir(&dir);
         ext.view(&mut View::default());

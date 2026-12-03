@@ -35,6 +35,9 @@ Both hooks are optional, JSON in / JSON out, chained in load order:
 
 The directory is watched: rebuild a plugin and it is live on the next frame, no
 restart, no session lost (a plugin that fails to load is skipped, never run stale).
+Only the plugin whose file changed starts again, so a neighbour keeps its state;
+the rest of a plugin's state is its wasm memory, which goes when its own file
+changes or the app restarts (plugins get no filesystem access to persist more).
 
 ## Install (Nix)
 
