@@ -942,13 +942,15 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
         return laid.rows;
     }
     let gutter = || run("│ ", Paint::fg(NIGHT.faint));
+    let indent = || run(STEP_INDENT, TEXT);
+    let inner = width.saturating_sub(STEP_INDENT.len());
     let rows = match role {
         Role::Thinking => {
             let mut rows = Vec::new();
             for line in group {
                 rows.extend(wrap(
-                    vec![gutter()],
-                    vec![gutter()],
+                    vec![indent(), gutter()],
+                    vec![indent(), gutter()],
                     vec![run(line.text.clone(), thought())],
                     width,
                     None,
@@ -956,8 +958,8 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
             }
             return rows;
         }
-        Role::Program | Role::Call => program_rows(group, width, false),
-        Role::Agent => agent_rows(group, width),
+        Role::Program | Role::Call => program_rows(group, inner, false),
+        Role::Agent => agent_rows(group, inner),
         _ => return Vec::new(),
     };
     let titled = matches!(role, Role::Program | Role::Agent) && group[0].role == role;
@@ -978,6 +980,7 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
                 }
                 _ => row.insert(0, gutter()),
             }
+            row.insert(0, indent());
             row
         })
         .collect()
@@ -1219,8 +1222,17 @@ fn summary_row(lines: &[Line], work: &[(usize, usize, Role)], width: usize, mark
             sans(Paint::fg(NIGHT.error)),
         ));
     }
-    spread(vec![run(mark, DIM), run(left, sans(DIM))], right, width)
+    // Indented under the text around it, so a run of steps reads as the
+    // work behind the answer rather than more of it.
+    spread(
+        vec![run(STEP_INDENT, TEXT), run(mark, DIM), run(left, sans(DIM))],
+        right,
+        width,
+    )
 }
+
+/// How far a folded step (and an opened one's gutter) sits in.
+const STEP_INDENT: &str = "  ";
 
 const THOUGHT: Paint = Paint {
     italic: true,
@@ -2279,24 +2291,24 @@ mod tests {
         let rows = texts(&transcript_rows(&body, 60, None, fold).rows);
         let head = rows
             .iter()
-            .position(|row| row.starts_with("▾ Kitty is running"))
+            .position(|row| row.starts_with("  ▾ Kitty is running"))
             .unwrap_or_else(|| panic!("{rows:#?}"));
         assert!(
-            rows[head - 1].starts_with("▸ Find kitty"),
+            rows[head - 1].starts_with("  ▸ Find kitty"),
             "no blank row above the header: {rows:#?}"
         );
         assert!(
-            rows[head + 1].starts_with("│ Kitty is running"),
+            rows[head + 1].starts_with("  │ Kitty is running"),
             "the body on a gutter, right under: {rows:#?}"
         );
         let end = head
             + 1
             + rows[head + 1..]
                 .iter()
-                .position(|row| !row.starts_with("│ "))
+                .position(|row| !row.starts_with("  │ "))
                 .unwrap();
         assert!(
-            rows[end].starts_with("▸ Reload the kitty server"),
+            rows[end].starts_with("  ▸ Reload the kitty server"),
             "no blank row under the body: {rows:#?}"
         );
         assert!(rows[head + 1..end].iter().any(|row| row.contains("USR1")));
@@ -2313,14 +2325,14 @@ mod tests {
         let rows = texts(&transcript_rows(&body, 60, None, fold).rows);
         let head = rows
             .iter()
-            .position(|row| row.starts_with("▾ Find kitty"))
+            .position(|row| row.starts_with("  ▾ Find kitty"))
             .unwrap_or_else(|| panic!("{rows:#?}"));
         assert!(
-            rows[head + 1].starts_with("│ ✓ sh    pgrep -af kitty"),
+            rows[head + 1].starts_with("  │ ✓ sh    pgrep -af kitty"),
             "{rows:#?}"
         );
         assert!(
-            rows[head + 2].starts_with("▸ Kitty is running"),
+            rows[head + 2].starts_with("  ▸ Kitty is running"),
             "{rows:#?}"
         );
         println!("{}", rows.join("\n"));

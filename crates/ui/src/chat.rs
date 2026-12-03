@@ -7391,16 +7391,16 @@ mod tests {
             .collect();
         let folded = hidden
             .iter()
-            .find(|row| row.starts_with("▸ read config"))
+            .find(|row| row.starts_with("  ▸ read config"))
             .unwrap_or_else(|| panic!("the program is one row: {hidden:#?}"));
         assert!(folded.contains("2 calls · 0.4s"), "{folded}");
         assert!(folded.contains("1 failed"), "{folded}");
         let thought = hidden
             .iter()
-            .find(|row| row.starts_with("▸ "))
+            .find(|row| row.starts_with("  ▸ "))
             .unwrap_or_else(|| panic!("the reasoning is its own row: {hidden:#?}"));
         assert!(
-            thought.starts_with("▸ look at the files") && thought.contains("words"),
+            thought.starts_with("  ▸ look at the files") && thought.contains("words"),
             "{thought}"
         );
         assert!(
@@ -7541,7 +7541,7 @@ mod tests {
         let at = frame
             .rows
             .iter()
-            .position(|row| line(row).starts_with("▸ read config"))
+            .position(|row| line(row).starts_with("  ▸ read config"))
             .expect("folded");
         let prompt = frame
             .rows
@@ -7552,8 +7552,9 @@ mod tests {
         assert!(chat.hover_row(at, 4), "a click target lights up");
         let frame = chat.frame(80, 24);
         let row = &frame.rows[at];
-        assert_eq!(row[0].text, "▸ ");
-        assert_eq!(row[0].paint.fg, crate::NIGHT.accent, "the mark lights up");
+        assert_eq!(row[0].text, "  ", "folded steps sit in");
+        assert_eq!(row[1].text, "▸ ");
+        assert_eq!(row[1].paint.fg, crate::NIGHT.accent, "the mark lights up");
         assert!(
             row.iter()
                 .all(|run| run.paint.bg == Some(crate::NIGHT.surface)),
@@ -7673,7 +7674,7 @@ mod tests {
         };
         let at = rows(&mut chat)
             .iter()
-            .position(|r| r.starts_with("▸ read config"))
+            .position(|r| r.starts_with("  ▸ read config"))
             .expect("a folded step");
         assert!(chat.hover_row(at, 4));
         assert!(
@@ -7687,11 +7688,11 @@ mod tests {
         let open = rows(&mut chat);
         let head = open
             .iter()
-            .position(|r| r.starts_with("▾ read config"))
+            .position(|r| r.starts_with("  ▾ read config"))
             .expect("an open step");
         let body_row = open
             .iter()
-            .position(|r| r.starts_with("│ ") && r.contains("cargo test"))
+            .position(|r| r.starts_with("  │ ") && r.contains("cargo test"))
             .expect("what it did, on the step's gutter");
         assert!(chat.hover_row(body_row, 4));
         assert_eq!(
@@ -7744,13 +7745,13 @@ mod tests {
         let rows = screen_text(&chat.frame(80, 20));
         let at = rows
             .iter()
-            .position(|r| r.starts_with("▸ read config"))
+            .position(|r| r.starts_with("  ▸ read config"))
             .unwrap_or_else(|| panic!("a folded step on screen: {rows:#?}"));
         let above: Vec<String> = rows[..at].to_vec();
         chat.click(at, 4, 1, super::Mods::default());
         let open = screen_text(&chat.frame(80, 20));
         assert!(
-            open[at].starts_with("▾ read config"),
+            open[at].starts_with("  ▾ read config"),
             "the header stays put: {open:#?}"
         );
         // An open step takes a blank row above its header; the rest above
@@ -7791,7 +7792,7 @@ mod tests {
         let rows = frame(&mut chat);
         let at = rows
             .iter()
-            .position(|r| r.starts_with("▸ read config"))
+            .position(|r| r.starts_with("  ▸ read config"))
             .expect("a folded step");
         // The answer under the step.
         let next = rows[at + 1..]
@@ -7804,7 +7805,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..40 {
             let rows = frame(&mut chat);
-            assert!(rows[at].starts_with("▾ read config"), "{rows:#?}");
+            assert!(rows[at].starts_with("  ▾ read config"), "{rows:#?}");
             seen.push(
                 rows.iter()
                     .skip(at + 1)
@@ -7860,7 +7861,7 @@ mod tests {
         let open = screen_text(&chat.frame(80, 20));
         let first = rows[top..]
             .iter()
-            .position(|r| r.starts_with("▸ ") || r.starts_with("> "))
+            .position(|r| r.starts_with("  ▸ ") || r.starts_with("> "))
             .map(|i| i + top);
         if let Some(first) = first.filter(|&i| rows[i].starts_with("> ")) {
             assert_eq!(open[first], rows[first], "the prompt stays: {open:#?}");
@@ -7895,11 +7896,11 @@ mod tests {
         let rows = text(&mut chat);
         let at = rows
             .iter()
-            .position(|r| r.starts_with("▸ read config"))
+            .position(|r| r.starts_with("  ▸ read config"))
             .expect("folded");
         assert!(
             rows.iter()
-                .any(|r| r.starts_with("▸ look at the files") && r.contains("words")),
+                .any(|r| r.starts_with("  ▸ look at the files") && r.contains("words")),
             "the reasoning is a step of its own: {rows:#?}"
         );
         assert!(
@@ -7911,10 +7912,10 @@ mod tests {
         let open = text(&mut chat);
         let head = open
             .iter()
-            .position(|r| r.starts_with("▾ read config"))
+            .position(|r| r.starts_with("  ▾ read config"))
             .unwrap_or_else(|| panic!("{open:#?}"));
         assert!(
-            open[head + 1].starts_with("│ "),
+            open[head + 1].starts_with("  │ "),
             "the body sits right under its header, on a gutter: {open:#?}"
         );
         assert!(
@@ -7923,33 +7924,33 @@ mod tests {
         );
         assert!(open.iter().any(|r| r.contains("│ ✗ sh    cargo test -q")));
         assert!(
-            open.iter().any(|r| r.starts_with("▸ look at the files")),
+            open.iter().any(|r| r.starts_with("  ▸ look at the files")),
             "the other step is untouched: {open:#?}"
         );
         let at = open
             .iter()
-            .position(|r| r.starts_with("▾ read config"))
+            .position(|r| r.starts_with("  ▾ read config"))
             .unwrap_or_else(|| panic!("an open run has a ▾ header: {open:#?}"));
         chat.click(at, 4, 1, super::Mods::default());
         assert!(
             text(&mut chat)
                 .iter()
-                .any(|r| r.starts_with("▸ read config")),
+                .any(|r| r.starts_with("  ▸ read config")),
             "closed again"
         );
         // And opening the reasoning leaves the program folded.
         let thinking = rows
             .iter()
-            .position(|r| r.starts_with("▸ look at the files"))
+            .position(|r| r.starts_with("  ▸ look at the files"))
             .expect("a reasoning step");
         chat.click(thinking, 4, 1, super::Mods::default());
         let one = text(&mut chat);
         assert!(
-            one.iter().any(|r| r.starts_with("│ look at the files")),
+            one.iter().any(|r| r.starts_with("  │ look at the files")),
             "{one:#?}"
         );
         assert!(
-            one.iter().any(|r| r.starts_with("▸ read config")),
+            one.iter().any(|r| r.starts_with("  ▸ read config")),
             "the program stays folded: {one:#?}"
         );
         // ctrl+o shows everything.
@@ -7997,7 +7998,7 @@ mod tests {
             .collect();
         let at = rows
             .iter()
-            .position(|row| row.starts_with("▸ Read the config"))
+            .position(|row| row.starts_with("  ▸ Read the config"))
             .unwrap_or_else(|| panic!("the step in flight is one row: {rows:#?}"));
         assert_ne!(
             frame.rows[at][0].paint.bg,
@@ -8022,11 +8023,12 @@ mod tests {
             .map(|r| r.iter().map(|run| run.text.as_str()).collect())
             .collect();
         assert!(
-            rows.iter().any(|row| row.starts_with("▾ Read the config")),
+            rows.iter()
+                .any(|row| row.starts_with("  ▾ Read the config")),
             "the click opened that step alone: {rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.starts_with("▸ first I look")),
+            rows.iter().any(|row| row.starts_with("  ▸ first I look")),
             "the others stay folded: {rows:#?}"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -8060,7 +8062,7 @@ mod tests {
             .map(|r| r.iter().map(|run| run.text.as_str()).collect())
             .collect();
         assert!(
-            rows.iter().any(|r| r.starts_with("▸ Read the config")),
+            rows.iter().any(|r| r.starts_with("  ▸ Read the config")),
             "a done step is one row: {rows:#?}"
         );
         assert!(
@@ -8068,7 +8070,7 @@ mod tests {
             "the current step is open: {rows:#?}"
         );
         assert!(
-            rows.iter().any(|r| r.starts_with("▸ first I look")),
+            rows.iter().any(|r| r.starts_with("  ▸ first I look")),
             "old reasoning reads as its first line: {rows:#?}"
         );
         // While reasoning streams, its newest lines show under one header.
@@ -8202,7 +8204,7 @@ mod tests {
         let summaries = laid
             .rows
             .iter()
-            .filter(|row| row.first().is_some_and(|run| run.text == "▸ "))
+            .filter(|row| row.get(1).is_some_and(|run| run.text == "▸ "))
             .count();
         assert_eq!(summaries, 3, "a row per step: two programs, one reasoning");
     }
