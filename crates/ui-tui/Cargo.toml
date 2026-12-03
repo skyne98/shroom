@@ -13,5 +13,6 @@ shroom-ui = { workspace = true }
 clap = { workspace = true }
 base64 = "0.22"
 ratatui = { workspace = true }
+unicode-width = "0.2"
 tachyonfx = { workspace = true }
 crossterm = { workspace = true }

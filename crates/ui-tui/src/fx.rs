@@ -76,10 +76,17 @@ impl Effects {
     /// Something is still moving: keep the frames coming.
     pub fn running(&self) -> bool {
         self.opening.is_some()
+            // The shimmer moves on its own: it needs the quick frames too.
+            || self.shimmer.is_some()
             || self.closing.is_some()
             || self.handoff.is_some()
             || (self.scrim > 0.0 && self.drawn.is_none())
             || (self.scrim < 1.0 && self.drawn.is_some())
+    }
+
+    /// A popup is still unfolding: its field's cursor waits until it has.
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
     }
 
     /// Something covers the transcript (a popup, or one on its way out):

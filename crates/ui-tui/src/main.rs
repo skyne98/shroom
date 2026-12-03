@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use clap::Parser;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use crossterm::terminal::supports_keyboard_enhancement;
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle, supports_keyboard_enhancement,
+};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -150,18 +153,116 @@ fn clipboard() -> Option<Clip> {
     if let Some(bytes) = clipboard_image() {
         return Some(Clip::Image(bytes));
     }
-    let tries: [(&str, &[&str]); 2] = [
+    let tries: [(&str, &[&str]); 4] = [
         ("wl-paste", &["--no-newline"]),
         ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["-bo"]),
+        ("pbpaste", &[]),
     ];
     tries.iter().find_map(|(program, args)| {
-        let out = std::process::Command::new(program)
-            .args(*args)
-            .output()
-            .ok()?;
-        (out.status.success() && !out.stdout.is_empty())
-            .then(|| Clip::Text(String::from_utf8_lossy(&out.stdout).into_owned()))
+        let out = output_within(program, args, CLIPBOARD_WAIT)?;
+        Some(Clip::Text(String::from_utf8_lossy(&out).into_owned()))
     })
+}
+
+/// The primary selection (what middle click pastes on Linux), if any.
+fn primary() -> Option<String> {
+    let tries: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["--primary", "--no-newline"]),
+        ("xclip", &["-selection", "primary", "-o"]),
+        ("xsel", &["-po"]),
+    ];
+    tries.iter().find_map(|(program, args)| {
+        let out = output_within(program, args, CLIPBOARD_WAIT)?;
+        Some(String::from_utf8_lossy(&out).into_owned())
+    })
+}
+
+/// How long a clipboard tool may take: one that hangs (an X server gone
+/// away, a selection owner that never answers) must not freeze the screen.
+const CLIPBOARD_WAIT: Duration = Duration::from_millis(800);
+
+/// What `program` prints, when it succeeds with something within `limit`;
+/// past it the program is killed.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    match receive.recv_timeout(limit) {
+        Ok(bytes) => {
+            let ok = child.wait().is_ok_and(|status| status.success());
+            (ok && !bytes.is_empty()).then_some(bytes)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// Hand `text` to `program` on its stdin, in the background (clipboard
+/// owners like xclip stay running until something else is copied). Whether
+/// it could be started.
+fn pipe_to(program: &str, args: &[&str], text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let text = text.to_string();
+    std::thread::spawn(move || {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    });
+    true
+}
+
+/// A display on this machine (not a session over ssh): local clipboard tools
+/// reach the user's clipboard.
+fn local_display() -> Option<&'static str> {
+    let env = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if env("SSH_CONNECTION") || env("SSH_TTY") {
+        None
+    } else if env("WAYLAND_DISPLAY") {
+        Some("wayland")
+    } else if env("DISPLAY") {
+        Some("x11")
+    } else if cfg!(target_os = "macos") {
+        Some("macos")
+    } else {
+        None
+    }
+}
+
+/// A selection made with the mouse goes to the primary selection too, as
+/// in every X and Wayland program: middle click pastes it elsewhere.
+fn set_primary(text: &str) {
+    match local_display() {
+        Some("wayland") => pipe_to("wl-copy", &["--primary"], text),
+        Some("x11") => pipe_to("xclip", &["-selection", "primary"], text),
+        _ => false,
+    };
 }
 
 /// An image on the system clipboard (Wayland, else X11), if there is one.
@@ -197,14 +298,52 @@ fn clipboard_image() -> Option<Vec<u8>> {
     None
 }
 
-/// OSC 52: the terminal puts it on the system clipboard (works over SSH; tmux
-/// needs `set -g set-clipboard on`).
+/// OSC 52: the terminal puts it on the system clipboard (works over SSH;
+/// inside tmux it is passed through to the terminal outside). On a local
+/// display the system's own tool gets it as well, for terminals that
+/// ignore OSC 52.
 fn copy(text: &str) -> std::io::Result<()> {
     use base64::Engine;
     let payload = base64::engine::general_purpose::STANDARD.encode(text);
+    match local_display() {
+        Some("wayland") => pipe_to("wl-copy", &[], text),
+        Some("x11") => pipe_to("xclip", &["-selection", "clipboard"], text),
+        Some("macos") => pipe_to("pbcopy", &[], text),
+        _ => false,
+    };
     let mut out = std::io::stdout();
-    write!(out, "\x1b]52;c;{payload}\x07")?;
+    out.write_all(osc(&format!("\x1b]52;c;{payload}\x07")).as_bytes())?;
     out.flush()
+}
+
+/// An escape sequence for the terminal itself: inside tmux it is wrapped so
+/// tmux hands it on instead of eating it.
+fn osc(sequence: &str) -> String {
+    if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
+    } else {
+        sequence.to_string()
+    }
+}
+
+/// A desktop notification through the terminal (OSC 777, or OSC 9 where
+/// that is the one understood), with a bell for terminals that only mark
+/// the tab.
+fn notify(body: &str) {
+    let body: String = body
+        .chars()
+        .filter(|c| !c.is_control() && *c != ';')
+        .collect();
+    let nine = std::env::var("TERM_PROGRAM").is_ok_and(|term| term == "iTerm.app")
+        || std::env::var_os("KITTY_WINDOW_ID").is_some();
+    let sequence = if nine {
+        format!("\x1b]9;{body}\x07")
+    } else {
+        format!("\x1b]777;notify;shroom;{body}\x07")
+    };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(format!("\x07{}", osc(&sequence)).as_bytes());
+    let _ = out.flush();
 }
 
 fn main() -> std::io::Result<()> {
@@ -232,6 +371,12 @@ fn main() -> std::io::Result<()> {
     // Pastes arrive as one event instead of a burst of keys (and Enter in a
     // pasted text no longer sends the prompt).
     let _ = execute!(out, EnableBracketedPaste);
+    // Focus reports: a run that ends while the terminal is in the
+    // background says so.
+    let _ = execute!(out, EnableFocusChange);
+    // Keep the terminal's own title to put back on the way out (XTWINOPS
+    // push; terminals without it ignore it).
+    let _ = write!(out, "\x1b[22;0t");
     // kitty protocol: shift+enter, ctrl+backspace, ctrl+shift+z become distinct.
     let enhanced = supports_keyboard_enhancement().unwrap_or(false)
         && execute!(
@@ -243,7 +388,13 @@ fn main() -> std::io::Result<()> {
     if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
+    let _ = execute!(
+        out,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        DisableFocusChange
+    );
+    let _ = write!(out, "\x1b[23;0t");
     ratatui::restore();
     match quiet? {
         Exit::Quit => Ok(()),
@@ -331,27 +482,94 @@ impl Clicks {
     }
 }
 
+/// Where the last frame put the things a pointer can reach that the core
+/// does not lay out itself: the popup box, the scrollbars, the card's ×.
+#[derive(Default)]
+struct Drawn {
+    /// The popup's box, its inside, and the item each inner row picks.
+    popup: Option<(Rect, Rect, Vec<Option<usize>>)>,
+    /// Scrollbars on screen: id, column, rows.
+    bars: Vec<(usize, u16, std::ops::Range<u16>)>,
+    /// The corner card's close button.
+    close: Option<Rect>,
+}
+
+impl Drawn {
+    /// The popup item under the pointer, if it is over one: Some(None) on
+    /// the popup but on no item (its field, its border).
+    fn popup_item(&self, column: u16, row: u16) -> Option<Option<usize>> {
+        let (rect, inner, items) = self.popup.as_ref()?;
+        // Dialogs with nothing to pick close on any click, like Esc.
+        if !items.iter().any(Option::is_some) {
+            return None;
+        }
+        let at = ratatui::layout::Position::new(column, row);
+        if !rect.contains(at) {
+            return None;
+        }
+        Some(
+            inner
+                .contains(at)
+                .then(|| items.get(usize::from(row - inner.y)).copied().flatten())
+                .flatten(),
+        )
+    }
+}
+
 /// A pointer event: hover, press, drag, release or wheel. Returns whether the
 /// screen has to be drawn again.
 fn pointer(
     chat: &mut Chat,
     event: &MouseEvent,
     clicks: &mut Clicks,
+    drawn: &Drawn,
     exit: &mut Option<Exit>,
 ) -> bool {
     let (row, col) = (event.row as usize, event.column as usize);
+    let at = ratatui::layout::Position::new(event.column, event.row);
     match event.kind {
-        MouseEventKind::Moved => chat.hover_row(row, col),
+        MouseEventKind::Moved => {
+            let mut changed = false;
+            for (id, column, rows) in &drawn.bars {
+                let on = *column == event.column && rows.contains(&event.row);
+                changed |= chat.hover_bar(*id, on);
+            }
+            match drawn.popup_item(event.column, event.row) {
+                Some(Some(index)) => chat.hover_item(index) | changed,
+                Some(None) => changed,
+                None => chat.hover_row(row, col) | changed,
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) => {
-            let count = clicks.pressed(event.column, event.row);
-            *exit = apply(chat.click(row, col, count, mods(event.modifiers)), chat);
+            if drawn.close.is_some_and(|close| close.contains(at)) {
+                chat.close_widget();
+                return true;
+            }
+            match drawn.popup_item(event.column, event.row) {
+                Some(Some(index)) => *exit = apply(chat.pick(index), chat),
+                // On the popup but no item: the field, a border. Nothing.
+                Some(None) => {}
+                None => {
+                    let count = clicks.pressed(event.column, event.row);
+                    *exit = apply(chat.click(row, col, count, mods(event.modifiers)), chat);
+                }
+            }
+            true
+        }
+        MouseEventKind::Down(MouseButton::Middle) => {
+            if let Some(text) = primary() {
+                chat.paste(&text);
+            }
             true
         }
         MouseEventKind::Drag(MouseButton::Left) => chat.drag(row, col),
         MouseEventKind::Up(MouseButton::Left) => {
-            // The selection stays picked (ctrl+c copies it); the row the
-            // pointer went down on may have moved, so let go of the hover.
-            let _ = chat.release();
+            // The selection stays picked (ctrl+c copies it), and goes to the
+            // primary selection; the row the pointer went down on may have
+            // moved, so let go of the hover.
+            if let Some(text) = chat.release().filter(|text| !text.is_empty()) {
+                set_primary(&text);
+            }
             chat.unhover();
             true
         }
@@ -374,6 +592,16 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     let mut told = false;
     let mut clicks = Clicks::default();
     let mut exit: Option<Exit> = None;
+    // What the last frame put where, for the pointer.
+    let mut drawn = Drawn::default();
+    // The terminal's title as last set, and whether it has focus (as far as
+    // it says; one that never reports counts as focused).
+    let mut title = String::new();
+    let mut focused = true;
+    let mut was_answering = chat.answering();
+    // The theme's background painted under everything, unless the
+    // terminal's own (a transparent one) should show through.
+    let opaque = std::env::var_os("SHROOM_TRANSPARENT").is_none_or(|value| value == "0");
     // Keys that may be the start of a terminal reply, kept for a moment so the
     // rest of the reply can be dropped with them (see `stray_reply`).
     let mut held: Vec<Event> = Vec::new();
@@ -411,24 +639,78 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             }
         }
         // Idle: no layout, no draw. Generating: animate every tick.
+        // The title names the session, marked while the model works.
+        let answering = chat.answering();
+        let name = chat.title().unwrap_or_else(|| "shroom".into());
+        let wanted = if answering {
+            format!("✻ {name} — shroom")
+        } else {
+            format!("{name} — shroom")
+        };
+        if wanted != title {
+            let _ = execute!(std::io::stdout(), SetTitle(&wanted));
+            title = wanted;
+        }
+        // A run ended while the terminal was in the background: say so.
+        if was_answering && !answering && !focused {
+            notify(&format!("shroom: {name} is done"));
+        }
+        was_answering = answering;
         if dirty || chat.animating() || effects.running() {
             let mut shown = Vec::new();
+            // One update: the terminal shows the frame whole, not half drawn.
+            let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             terminal.draw(|frame| {
                 let area = frame.area();
                 let screen = chat.frame(area.width as usize, area.height as usize);
                 shown = screen.pictures.clone();
                 let busy = screen.busy.map(|row| row as u16);
+                let caret = caret_at(&screen.rows);
                 let lines: Vec<Line> = screen.rows.into_iter().map(line).collect();
-                frame.render_widget(Paragraph::new(lines), area);
+                let mut grid = Paragraph::new(lines);
+                if opaque {
+                    grid = grid.style(Style::new().bg(rgb(NIGHT.bg)));
+                }
+                frame.render_widget(grid, area);
+                drawn = Drawn::default();
                 for bar in &screen.bars {
                     draw_bar(frame.buffer_mut(), area, bar);
+                    drawn.bars.push(bar_spot(area, bar));
                 }
                 if let Some(widget) = screen.widget {
-                    draw_widget(frame, area, widget);
+                    drawn.close = Some(draw_widget(frame, area, widget));
                 }
-                let popup = screen.popup.map(|popup| draw_popup(frame, area, popup));
+                let popup = screen.popup.map(|popup| {
+                    let placed = draw_popup(frame, area, popup);
+                    if let Some(bar) = &placed.bar {
+                        drawn.bars.push(bar_spot(placed.inner, bar));
+                    }
+                    drawn.popup = Some((placed.rect, placed.inner, placed.items));
+                    (placed.rect, placed.caret)
+                });
                 let now = std::time::Instant::now();
-                effects.after(frame.buffer_mut(), area, popup, busy, now);
+                effects.after(
+                    frame.buffer_mut(),
+                    area,
+                    popup.map(|(rect, _)| rect),
+                    busy,
+                    now,
+                );
+                // The terminal's own cursor sits where typing goes, so an
+                // input method opens there: the popup's field, once it has
+                // unfolded, else the prompt's caret.
+                match popup {
+                    Some((_, Some(at))) if !effects.opening() => frame.set_cursor_position(at),
+                    Some(_) => {}
+                    None => {
+                        if let Some((row, col)) = caret
+                            && row < area.height
+                            && col < area.width
+                        {
+                            frame.set_cursor_position((area.x + col, area.y + row));
+                        }
+                    }
+                }
             })?;
             if let Some(kitty) = pictures.as_mut() {
                 // A popup covers the transcript: pictures would draw over it,
@@ -446,6 +728,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     });
                 kitty.draw(visible, (0, 0), cell, &mut std::io::stdout())?;
             }
+            let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
             dirty = false;
         }
 
@@ -483,7 +766,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         for ev in batch {
             match ev {
                 Event::Mouse(mouse) => {
-                    if pointer(chat, &mouse, &mut clicks, &mut exit) {
+                    if pointer(chat, &mouse, &mut clicks, &drawn, &mut exit) {
                         dirty = true;
                     }
                 }
@@ -495,7 +778,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         }
         'events: for ev in keys {
             match ev {
-                Event::Key(press) if press.kind == KeyEventKind::Press => {
+                // A held key repeats (where the terminal reports repeats).
+                Event::Key(press) if press.kind != KeyEventKind::Release => {
                     let Some(key) = key(press.code) else {
                         continue 'events;
                     };
@@ -523,6 +807,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     dirty = true;
                 }
                 Event::Resize(..) => dirty = true,
+                Event::FocusGained => focused = true,
+                Event::FocusLost => focused = false,
                 _ => {}
             }
         }
@@ -535,28 +821,46 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     result
 }
 
-/// Scrollbar as glyphs. Terminals have no hover here (the mouse isn't
-/// captured, so text selection keeps working), so it is always collapsed:
-/// just the thumb, no track.
+/// Scrollbar as glyphs: the thumb, and while the pointer is on it (or it
+/// is dragged) a faint track along its rows, both brightening as it opens.
 fn draw_bar(buf: &mut ratatui::buffer::Buffer, area: Rect, bar: &shroom_ui::layout::Bar) {
+    let open = f64::from(bar.openness());
+    if open > 0.0 {
+        let track = shroom_ui::motion::mix(NIGHT.surface, NIGHT.faint, open);
+        for row in bar.rows.clone() {
+            let at = (area.x + bar.col as u16, area.y + row as u16);
+            if let Some(cell) = buf.cell_mut(at) {
+                cell.set_symbol("│").set_fg(rgb(track));
+            }
+        }
+    }
+    let thumb = shroom_ui::motion::mix(NIGHT.faint, NIGHT.dim, open);
     for row in bar.thumb.clone() {
         let at = (area.x + bar.col as u16, area.y + row as u16);
         if let Some(cell) = buf.cell_mut(at) {
-            cell.set_symbol("┃").set_fg(rgb(NIGHT.faint));
+            cell.set_symbol("┃").set_fg(rgb(thumb));
         }
     }
 }
 
+/// Where a bar drawn in `area` is on screen: its id, column and rows.
+fn bar_spot(area: Rect, bar: &shroom_ui::layout::Bar) -> (usize, u16, std::ops::Range<u16>) {
+    let rows = (area.y + bar.rows.start as u16)..(area.y + bar.rows.end as u16);
+    (bar.id, area.x + bar.col as u16, rows)
+}
+
 /// The corner card (usage): a bordered box pinned to the top right, over the
-/// rows, so the transcript keeps its full width.
-fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::Widget) {
+/// rows, so the transcript keeps its full width. Returns where its close
+/// button (× on the top border) is.
+fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::Widget) -> Rect {
     let widest = widget
         .rows
         .iter()
         .map(|row| row.chars().count())
         .max()
         .unwrap_or(0)
-        .max(widget.title.chars().count());
+        // The title, and the × after it.
+        .max(widget.title.chars().count() + 4);
     let width = (widest as u16 + 4).clamp(12, area.width);
     let height = (widget.rows.len() as u16 + 2).clamp(3, area.height);
     let rect = Rect {
@@ -569,6 +873,7 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", widget.title))
+        .title(Line::from(" × ").right_aligned())
         .title_style(Style::new().fg(rgb(NIGHT.dim)))
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
         .style(Style::new().bg(rgb(NIGHT.surface)));
@@ -580,11 +885,30 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
         .map(|row| Line::from(Span::styled(row, Style::new().fg(rgb(NIGHT.text)))))
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
+    // " × " ends one cell before the corner; the × is its middle, and a
+    // click on either space beside it counts.
+    Rect {
+        x: rect.right().saturating_sub(4),
+        y: rect.y,
+        width: 3,
+        height: 1,
+    }
 }
 
-/// Any popup: centered bordered box, rows painted like the main grid.
-/// Returns the box it took.
-fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) -> Rect {
+/// A popup as drawn: its box, the inside, the item each inner row picks,
+/// its scrollbar and where its caret is.
+struct Placed {
+    rect: Rect,
+    inner: Rect,
+    items: Vec<Option<usize>>,
+    bar: Option<shroom_ui::layout::Bar>,
+    caret: Option<(u16, u16)>,
+}
+
+/// Any popup: centered bordered box, rows painted like the main grid. Its
+/// header (the model list's column names) sits on the top border, right
+/// aligned, the title centered.
+fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) -> Placed {
     let width = (popup.width as u16 + 2).min(area.width);
     let height = (popup.rows.len() as u16 + 2).min(area.height);
     let rect = Rect {
@@ -594,13 +918,27 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) -> Rect {
         height,
     };
     frame.render_widget(Clear, rect);
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", popup.title))
         .title_alignment(Alignment::Center)
         .title_style(Style::new().fg(rgb(NIGHT.dim)))
         .border_style(Style::new().fg(rgb(NIGHT.dim)))
         .style(Style::new().bg(rgb(NIGHT.surface)));
+    if let Some(header) = popup.header.as_deref().filter(|header| !header.is_empty()) {
+        // Only when it fits beside the title, which matters more.
+        use unicode_width::UnicodeWidthStr;
+        let room = usize::from(width).saturating_sub(popup.title.width() + 8);
+        if header.width() + 2 <= room / 2 {
+            block = block.title(
+                Line::from(Span::styled(
+                    format!(" {header} "),
+                    Style::new().fg(rgb(NIGHT.muted)),
+                ))
+                .right_aligned(),
+            );
+        }
+    }
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let lines: Vec<Line> = popup.rows.into_iter().map(line).collect();
@@ -608,10 +946,32 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) -> Rect {
     if let Some(bar) = &popup.bar {
         draw_bar(frame.buffer_mut(), inner, bar);
     }
-    if let Some((row, col)) = popup.caret {
-        frame.set_cursor_position((inner.x + col as u16, inner.y + row as u16));
+    let caret = popup
+        .caret
+        .map(|(row, col)| (inner.x + col as u16, inner.y + row as u16));
+    Placed {
+        rect,
+        inner,
+        items: popup.items,
+        bar: popup.bar,
+        caret,
     }
-    rect
+}
+
+/// Where the prompt's caret is painted, (row, column) in cells: the
+/// terminal's cursor goes there too, for input methods and screen readers.
+fn caret_at(rows: &[shroom_ui::layout::Row]) -> Option<(u16, u16)> {
+    use unicode_width::UnicodeWidthStr;
+    rows.iter().enumerate().find_map(|(y, row)| {
+        let mut x = 0;
+        for part in row {
+            if part.paint == shroom_ui::layout::CARET {
+                return Some((y as u16, x as u16));
+            }
+            x += part.text.width();
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -657,7 +1017,9 @@ mod tests {
             rows: vec!["12% of the week".into()],
         };
         terminal
-            .draw(|frame| super::draw_widget(frame, frame.area(), card))
+            .draw(|frame| {
+                super::draw_widget(frame, frame.area(), card);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rows: Vec<String> = (0..12)
@@ -711,6 +1073,73 @@ mod tests {
             !rows.iter().any(|row| row.contains("line 4")),
             "nothing past the lines it was given: {rows:#?}"
         );
+    }
+
+    #[test]
+    fn the_model_list_header_sits_on_the_top_border() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let items = vec![
+            (0, "sonnet\t200k".to_string(), true),
+            (1, "opus\t200k".to_string(), false),
+        ];
+        let mut popup = shroom_ui::popup::picker("models".into(), "", &items, 50, 2, 0);
+        popup.header = Some("context".into());
+        let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
+        let mut placed = None;
+        terminal
+            .draw(|frame| placed = Some(super::draw_popup(frame, frame.area(), popup)))
+            .unwrap();
+        let placed = placed.unwrap();
+        let buffer = terminal.backend().buffer();
+        let top: String = (0..70)
+            .map(|x| buffer[(x, placed.rect.y)].symbol())
+            .collect();
+        assert!(top.contains("models") && top.contains("context"), "{top:?}");
+        // Each inner row knows the item a click there picks.
+        assert!(placed.items.contains(&Some(1)), "{:?}", placed.items);
+    }
+
+    #[test]
+    fn an_open_scrollbar_shows_its_track() {
+        let area = ratatui::layout::Rect::new(0, 0, 4, 10);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let bar = shroom_ui::layout::Bar {
+            col: 2,
+            rows: 0..10,
+            thumb: 3..5,
+            id: 0,
+            open: 0,
+        };
+        super::draw_bar(&mut buf, area, &bar);
+        assert_eq!(buf[(2, 0)].symbol(), " ", "closed: no track");
+        assert_eq!(buf[(2, 3)].symbol(), "┃");
+        let open = shroom_ui::layout::Bar { open: 1000, ..bar };
+        super::draw_bar(&mut buf, area, &open);
+        assert_eq!(buf[(2, 0)].symbol(), "│", "open: the track");
+        assert_eq!(buf[(2, 4)].symbol(), "┃");
+    }
+
+    #[test]
+    fn the_caret_cell_is_found() {
+        use shroom_ui::layout::{CARET, INPUT, run};
+        let rows = vec![vec![], vec![run("> héllo", INPUT), run(" ", CARET)]];
+        assert_eq!(super::caret_at(&rows), Some((1, 7)));
+        assert_eq!(super::caret_at(&rows[..1]), None);
+    }
+
+    #[test]
+    fn tmux_gets_its_escapes_wrapped() {
+        // Only the wrapping: whether TMUX is set is the environment's.
+        let wrapped = format!(
+            "\x1bPtmux;{}\x1b\\",
+            "\x1b]52;c;eA==\x07".replace('\x1b', "\x1b\x1b")
+        );
+        if std::env::var_os("TMUX").is_some() {
+            assert_eq!(super::osc("\x1b]52;c;eA==\x07"), wrapped);
+        } else {
+            assert_eq!(super::osc("\x1b]52;c;eA==\x07"), "\x1b]52;c;eA==\x07");
+        }
     }
 
     #[test]

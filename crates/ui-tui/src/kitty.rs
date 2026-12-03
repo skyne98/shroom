@@ -87,16 +87,19 @@ impl Kitty {
                 .iter()
                 .find(|shown| self.ids.get(&shown.picture.png) == Some(&id))
                 .map_or(rows, |shown| shown.picture.rows);
-            let crop = if skip > 0 && cell_px.1 > 0 {
-                format!(
-                    ",y={},h={}",
-                    skip as u32 * cell_px.1,
-                    rows as u32 * cell_px.1
-                )
+            // The picture fills full_rows cells, so a cell row covers
+            // height / full_rows of the image's own pixels (not the cell's).
+            let height = pictures
+                .iter()
+                .find(|shown| self.ids.get(&shown.picture.png) == Some(&id))
+                .and_then(|shown| png_size(&shown.picture.png))
+                .map_or(full_rows as u32 * cell_px.1, |(_, height)| height);
+            let crop = if skip > 0 && full_rows > 0 {
+                let per_row = |rows: usize| rows as u64 * u64::from(height) / full_rows as u64;
+                format!(",y={},h={}", per_row(skip), per_row(rows).max(1))
             } else {
                 String::new()
             };
-            let _ = full_rows;
             commands.push_str(&format!(
                 "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},c={cols},r={rows},C=1,z=1,q=2{crop}\x1b\\\x1b8",
                 y + 1,
@@ -119,6 +122,18 @@ impl Kitty {
     }
 }
 
+/// A PNG's width and height in pixels, from its header.
+fn png_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut head = [0u8; 24];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let word = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    Some((word(16), word(20)))
+}
+
 fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -136,7 +151,7 @@ mod tests {
                 col: 4,
                 cols: 20,
                 rows: 8,
-                png: PathBuf::from("/tmp/a.png"),
+                png: PathBuf::from("/nonexistent/shroom-a.png"),
             },
             skip,
             visible: 8 - skip,
@@ -153,7 +168,7 @@ mod tests {
             .unwrap();
         let first = String::from_utf8(out.clone()).unwrap();
         assert!(first.contains("a=t,t=f,f=100,i=1"), "transmitted by path");
-        assert!(first.contains(&base64(b"/tmp/a.png")));
+        assert!(first.contains(&base64(b"/nonexistent/shroom-a.png")));
         assert!(
             first.contains("\x1b[4;15H"),
             "placed at row 4, col 15: {first:?}"
@@ -185,6 +200,26 @@ mod tests {
             String::from_utf8(out).unwrap().contains("a=d,d=a"),
             "gone when off screen"
         );
+    }
+
+    #[test]
+    fn a_cut_picture_crops_in_the_image_s_own_pixels() {
+        // A 400×800 image over 8 rows: each row is 100 of its pixels,
+        // whatever the cell size.
+        let path = std::env::temp_dir().join(format!("shroom-kitty-{}.png", std::process::id()));
+        let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        head.extend(400u32.to_be_bytes());
+        head.extend(800u32.to_be_bytes());
+        std::fs::write(&path, &head).unwrap();
+        assert_eq!(png_size(&path), Some((400, 800)));
+        let mut cut = shown(0, 3);
+        cut.picture.png = path.clone();
+        let mut kitty = Kitty::default();
+        let mut out = Vec::new();
+        kitty.draw(&[cut], (0, 0), (8, 16), &mut out).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let written = String::from_utf8(out).unwrap();
+        assert!(written.contains("y=300,h=500"), "{written:?}");
     }
 
     #[test]

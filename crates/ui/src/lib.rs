@@ -73,7 +73,7 @@ pub enum Mode {
 /// The bottom line: only the keys that do something *right now*.
 pub fn hints(mode: Mode, typing: bool, generating: bool) -> &'static str {
     match mode {
-        Mode::Picker => "enter open · ↑/↓ move · esc close",
+        Mode::Picker => "enter open · ↑/↓ move · esc close · ctrl+u clear",
         Mode::Chat if generating && typing => "enter steer · shift+enter newline · esc stop",
         Mode::Chat if generating => "type to steer · esc stop · ctrl+o details",
         Mode::Chat if typing => "enter send · shift+enter newline · ctrl+c clear",
@@ -224,6 +224,29 @@ pub const USER: &str = "❯ ";
 
 /// Body text for one user prompt: every line marked, so multi-line prompts
 /// stay one turn.
+/// The user's prompts in `body`, oldest first, each whole (its lines
+/// joined): what alt+↑ steps back through.
+pub fn prompts(body: &[String]) -> Vec<String> {
+    let mut prompts: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in transcript(body) {
+        if line.role != Role::User {
+            open = false;
+            continue;
+        }
+        match prompts.last_mut() {
+            Some(last) if open => {
+                last.push('\n');
+                last.push_str(&line.text);
+            }
+            _ => prompts.push(line.text),
+        }
+        open = true;
+    }
+    prompts.retain(|prompt| !prompt.trim().is_empty());
+    prompts
+}
+
 pub fn user_turn(prompt: &str) -> String {
     prompt
         .lines()

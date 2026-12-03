@@ -159,3 +159,35 @@ targets:
   flourishes: popups sweep open and dissolve away over a dimmed screen, the
   working line shimmers, and an update restarts with a dissolve.
   `SHROOM_REDUCED_MOTION=1` turns them off.
+- in a list popup the pointer highlights a row and a click picks it; a click
+  outside closes it. The welcome screen's example tasks are clickable too.
+- the status bar's right side is three controls: the session name (ctrl+s),
+  the model (ctrl+l) and its thinking level (ctrl+t); the one under the
+  pointer is underlined.
+- the usage card closes with its `×` (`/usage` shows it again).
+- in a terminal, a mouse selection also goes to the primary selection and a
+  middle click pastes it (wl-clipboard or xclip). Hovering a scrollbar shows
+  its track.
+
+## Keys worth knowing
+
+- **enter** sends; **shift+enter**, **alt+enter** or **ctrl+j** (for
+  terminals that can't tell shift+enter apart) start a new line.
+- **alt+↑ / alt+↓** step through this session's earlier prompts; past the
+  newest, what you were typing comes back.
+- In lists: **pgup/pgdn** page, **home/end** jump, **ctrl+u** clears the
+  filter.
+- **f1** lists every key.
+
+## Terminal integration
+
+- The title shows the session, with `✻` while the model works. A run that
+  finishes while the terminal is unfocused rings the bell and sends a
+  desktop notification (OSC 777, or OSC 9 on kitty and iTerm).
+- Frames are drawn as synchronized updates, so nothing tears.
+- Copying uses OSC 52 (wrapped for tmux), plus wl-copy/xclip/pbcopy on a
+  local display. Pasting tries wl-paste, xclip, xsel and pbpaste, each with
+  a timeout.
+- The theme paints its own background; `SHROOM_TRANSPARENT=1` lets the
+  terminal's show through.
+- Short notices (`✓ copied`) go after about 3 s, others after 8 s.

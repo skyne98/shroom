@@ -6772,6 +6772,7 @@ dependencies = [
  "ratatui",
  "shroom-ui",
  "tachyonfx",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

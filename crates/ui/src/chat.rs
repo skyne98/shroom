@@ -288,6 +288,9 @@ struct Folding {
 
 /// Matches shown at once in the session picker.
 const PICKER_ROWS: usize = 8;
+/// How long a passing notice stays: a done or a nudge, anything else.
+const NOTICE_SHORT: std::time::Duration = std::time::Duration::from_secs(3);
+const NOTICE_LONG: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// One prompt for the agent thread.
 struct Job {
@@ -1509,6 +1512,8 @@ enum Hit {
     Zones(Vec<Zone>),
     /// Prompt row, index into `Chat::input_map`.
     Input(usize),
+    /// A welcome screen's example task: a click puts it in the prompt.
+    Starter(usize),
 }
 
 /// A clickable column range and the key it presses.
@@ -1637,6 +1642,12 @@ pub struct Chat {
     motions: Motions,
     seen: Option<Seen>,
     seen_notice: Option<String>,
+    /// The notice on show and since when, so a passing one can go.
+    notice_since: Option<(String, std::time::Instant)>,
+    /// alt+↑ walking the session's prompts: which one, of how many.
+    recalled: Option<(usize, usize)>,
+    /// The text being written before alt+↑ replaced it.
+    draft: String,
     seen_pick: Option<(usize, String)>,
     /// The popup as last drawn open, shown while it closes.
     last_popup: Option<Popup>,
@@ -1867,6 +1878,9 @@ impl Chat {
             folding: None,
             seen: None,
             seen_notice: None,
+            notice_since: None,
+            recalled: None,
+            draft: String::new(),
             seen_pick: None,
             last_popup: None,
             pixels: false,
@@ -2219,9 +2233,19 @@ impl Chat {
     /// row itself (false while it is on the rest of a code panel, which lifts
     /// the button without pointing at the head that copies), and whether it
     /// is on the × at the row's end.
-    fn look(&self) -> (Option<usize>, bool, bool) {
+    fn look(&self) -> (Option<usize>, bool, bool, Option<usize>) {
         let on = self.hovered.is_some() && self.pointer == self.hovered;
-        (self.hovered, on, self.crossed())
+        (self.hovered, on, self.crossed(), self.zone_under())
+    }
+
+    /// The status control (a zone of the last frame) the pointer is on.
+    fn zone_under(&self) -> Option<usize> {
+        match self.hits.get(self.pointer?)? {
+            Some(Hit::Zones(zones)) => zones
+                .iter()
+                .position(|(range, ..)| range.contains(&self.pointer_col)),
+            _ => None,
+        }
     }
 
     /// The pointer is on a hovered row's cancel button: the cells
@@ -2254,11 +2278,11 @@ impl Chat {
         if col < self.margin || col >= self.margin + self.cols {
             return None;
         }
-        match self.hits.get(row).and_then(Option::as_ref) {
-            Some(Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_)) => {
-                return Some(row);
-            }
-            _ => {}
+        if let Some(
+            Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_) | Hit::Starter(_),
+        ) = self.hits.get(row).and_then(Option::as_ref)
+        {
+            return Some(row);
         }
         self.lights
             .iter()
@@ -2390,6 +2414,68 @@ impl Chat {
         } else {
             motion::SLOW
         }
+    }
+
+    /// A passing notice goes after a while: a done (`✓`) or a nudge after
+    /// [`NOTICE_SHORT`], anything else after [`NOTICE_LONG`]; an update
+    /// waiting for a quiet moment stays. Returns whether one went.
+    fn expire_notice(&mut self, now: std::time::Instant) -> bool {
+        let Some(notice) = self.notice.clone() else {
+            self.notice_since = None;
+            return false;
+        };
+        let since = match &self.notice_since {
+            Some((shown, since)) if *shown == notice => *since,
+            _ => {
+                self.notice_since = Some((notice, now));
+                return false;
+            }
+        };
+        let life = if notice.starts_with("update ready") {
+            return false;
+        } else if notice.starts_with('✓') || notice.contains("again to quit") {
+            NOTICE_SHORT
+        } else {
+            NOTICE_LONG
+        };
+        if now.duration_since(since) < life {
+            return false;
+        }
+        self.notice = None;
+        self.notice_since = None;
+        true
+    }
+
+    /// The viewed session's name, for a window or terminal title.
+    pub fn title(&self) -> Option<String> {
+        self.client
+            .app()
+            .selected()
+            .map(|doc| short_title(&doc.title, 48))
+    }
+
+    /// The model is answering (in any session).
+    pub fn answering(&self) -> bool {
+        self.clock.generating()
+    }
+
+    /// The corner card's close button: hide it until `/usage` again.
+    pub fn close_widget(&mut self) {
+        if std::mem::take(&mut self.account_shown) {
+            self.notice = Some("usage hidden · /usage shows it again".into());
+        }
+    }
+
+    /// The pointer is over popup item `index` (a match index from
+    /// [`Popup::items`]): it becomes the highlighted one. Returns whether
+    /// that changed.
+    pub fn hover_item(&mut self, index: usize) -> bool {
+        if self.mode != Mode::Picker || self.picker.index() == index {
+            return false;
+        }
+        self.confirm = None;
+        self.picker.select(index);
+        true
     }
 
     /// Show a one-shot message, e.g. when the client's clipboard write failed.
@@ -2669,6 +2755,7 @@ impl Chat {
                 self.picking = true;
                 return Outcome::Redraw;
             }
+            Some(Hit::Starter(index)) => self.use_starter(index),
             Some(Hit::Input(spot)) => {
                 self.picked = None;
                 let at = self.offset(spot, col);
@@ -2786,7 +2873,7 @@ impl Chat {
 
     /// Drain agent output and catalog refreshes. True when the screen changed.
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.expire_notice(std::time::Instant::now());
         // A preview finished: lay the transcript out again with it.
         if crate::thumbs::take_ready() {
             self.cache = None;
@@ -4628,9 +4715,16 @@ impl Chat {
 
     /// Every key and what the marks on screen mean, searchable (f1).
     fn open_help(&mut self) {
-        let lines: [(&str, &str); 24] = [
+        let lines: [(&str, &str); 28] = [
             ("Send the message", "enter"),
-            ("New line in the message", "shift+enter"),
+            ("New line in the message", "shift+enter · ctrl+j"),
+            ("Earlier prompts of this session", "alt+↑ alt+↓"),
+            (
+                "Lists: page, first, last, clear the filter",
+                "pgup pgdn home end ctrl+u",
+            ),
+            ("Paste the primary selection (terminal)", "middle click"),
+            ("Hide the usage card", "/usage · click ×"),
             ("Stop the answer", "esc"),
             ("Rewind to an earlier prompt", "esc esc"),
             ("All commands, or / to type one", "ctrl+p"),
@@ -5226,6 +5320,11 @@ impl Chat {
             Key::Esc => self.mode = Mode::Chat,
             Key::Up => self.picker.move_by(-1),
             Key::Down => self.picker.move_by(1),
+            Key::PageUp => self.picker.move_by(-(PICKER_ROWS as isize)),
+            Key::PageDown => self.picker.move_by(PICKER_ROWS as isize),
+            Key::Home => self.picker.select(0),
+            Key::End => self.picker.select(usize::MAX),
+            Key::Char('u') if ctrl => self.picker.clear(),
             Key::Backspace => self.picker.backspace(),
             Key::Enter => return self.open_selected(),
             Key::Delete => self.confirm = self.picked_session(),
@@ -5269,6 +5368,10 @@ impl Chat {
     /// Browser-textarea editing; arrows past the first/last line scroll chat.
     fn chat_key(&mut self, key: Key, mods: Mods) -> Outcome {
         let Mods { ctrl, shift, alt } = mods;
+        // Any other key keeps the recalled prompt as typed text.
+        if !(alt && matches!(key, Key::Up | Key::Down)) {
+            self.recalled = None;
+        }
         let page = self.viewport.max(1) as isize;
         let editor = &mut self.editor;
         match key {
@@ -5299,6 +5402,11 @@ impl Chat {
             }
             // Terminals without the kitty protocol send ctrl+backspace as ^H.
             Key::Char('h') if ctrl => editor.backspace(true),
+            // A newline where shift+enter does not reach the app (^J).
+            Key::Char('j') if ctrl => editor.insert("\n"),
+            // Earlier prompts of this session, newest first.
+            Key::Up if alt && !shift => self.recall(-1),
+            Key::Down if alt && !shift => self.recall(1),
             // A leading slash opens the same menu ctrl+p does; the slash stays
             // in the box so an unknown name (a path) can still be typed and sent.
             Key::Char('/') if editor.is_empty() => {
@@ -5374,6 +5482,37 @@ impl Chat {
             _ => {}
         }
         Outcome::Redraw
+    }
+
+    /// alt+↑ / alt+↓: step through this session's prompts (`by` < 0 older),
+    /// the text being written kept to come back to past the newest.
+    fn recall(&mut self, by: isize) {
+        let prompts = crate::prompts(&self.client.view().transcript);
+        if prompts.is_empty() {
+            self.notice = Some("no earlier prompts in this session".into());
+            return;
+        }
+        let next = match self.recalled.take() {
+            None if by > 0 => return,
+            None => {
+                self.draft = self.editor.text().to_string();
+                Some(prompts.len() - 1)
+            }
+            Some((at, _)) => (at as isize + by)
+                .try_into()
+                .ok()
+                .filter(|&at: &usize| at < prompts.len())
+                .or((by < 0).then_some(0)),
+        };
+        let text = match next {
+            Some(at) => {
+                self.recalled = Some((at, prompts.len()));
+                prompts[at].clone()
+            }
+            None => std::mem::take(&mut self.draft),
+        };
+        self.editor = Editor::default();
+        self.editor.insert(&text);
     }
 
     fn send(&mut self) {
@@ -5753,11 +5892,20 @@ impl Chat {
         // An empty session: its welcome, as rows (the window draws its own
         // over them).
         let welcome = self.welcome();
+        // Where its example tasks start, so a click can pick one.
+        let mut starters_at = None;
         if let Some(welcome) = &welcome
             && cache.laid.rows.is_empty()
             && !self.pixels
         {
             cache.laid.rows = Self::welcome_rows(welcome, width);
+            // They sit above the blank row and the f1 line that end it.
+            starters_at = cache
+                .laid
+                .rows
+                .len()
+                .checked_sub(2 + welcome.starters.len())
+                .map(|first| (first, welcome.starters.len()));
         }
         // The welcome giving way to the chat (or back) is a new picture.
         if welcome.is_some() != self.was_welcome {
@@ -6060,6 +6208,14 @@ impl Chat {
                     hits[pad + row - start] = Some(Hit::Copy(copy));
                 }
             }
+            if let Some((first, count)) = starters_at {
+                for index in 0..count {
+                    let row = first + index;
+                    if (start..end).contains(&row) {
+                        hits[pad + row - start] = Some(Hit::Starter(index));
+                    }
+                }
+            }
             // Folded rows of stored turns open on click (the turn in flight
             // keeps changing, so its folds are not targets).
             for &(row, key) in &cache.laid.folds {
@@ -6089,7 +6245,7 @@ impl Chat {
                         layout::hover_copy(row, copy.cols.clone());
                     }
                 }
-                Some(Hit::Unqueue(_) | Hit::Job(_)) => {
+                Some(Hit::Unqueue(_) | Hit::Job(_) | Hit::Starter(_)) => {
                     if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
                         layout::hover_row(row);
                     }
@@ -6176,6 +6332,24 @@ impl Chat {
             cache.laid = full;
         }
         self.cache = Some(cache);
+        // The status control under the pointer lights up.
+        let mut status = status;
+        if self.mouse
+            && self.pointer == Some(screen.len())
+            && let Some((range, ..)) = zones
+                .iter()
+                .find(|(range, ..)| range.contains(&self.pointer_col))
+        {
+            layout::paint_cols(
+                &mut status,
+                range.clone(),
+                Paint {
+                    underline: true,
+                    hover: true,
+                    ..TEXT
+                },
+            );
+        }
         hits.push(self.mouse.then_some(Hit::Zones(zones)));
         let status_at = screen.len();
         screen.push(status);
@@ -6186,7 +6360,12 @@ impl Chat {
                 None => Vec::new(),
                 Some(Hit::Input(_)) => vec![(0..cols, Cursor::Text)],
                 Some(
-                    Hit::Copy(_) | Hit::Open(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_),
+                    Hit::Copy(_)
+                    | Hit::Open(_)
+                    | Hit::Unfold(_)
+                    | Hit::Unqueue(_)
+                    | Hit::Job(_)
+                    | Hit::Starter(_),
                 ) => {
                     vec![(0..cols, Cursor::Pointer)]
                 }
@@ -6770,18 +6949,23 @@ impl Chat {
         );
         let session = session.as_str();
         // Narrow screens keep the key hints; the model name goes first.
-        let model = if cols >= 72 {
+        let (name, effort) = if cols >= 72 {
             let name = match self.settings.model.split_once('|') {
                 Some((_, id)) => id,
                 None => self.settings.model.rsplit('/').next().unwrap_or_default(),
             };
             let effort = self
                 .effort()
-                .map(|e| format!(" · {} thinking", e.label()))
+                .map(|e| format!("{} thinking", e.label()))
                 .unwrap_or_default();
-            format!(" · {name}{effort}")
+            (name.to_string(), effort)
         } else {
-            String::new()
+            (String::new(), String::new())
+        };
+        let model = match (name.is_empty(), effort.is_empty()) {
+            (true, _) => String::new(),
+            (false, true) => format!(" · {name}"),
+            (false, false) => format!(" · {name} · {effort}"),
         };
         // Elapsed time only while answering; the spinner row shows it too,
         // so the bar stays short.
@@ -6865,6 +7049,9 @@ impl Chat {
                 Some(Hit::Copy(_)) if self.pointer == self.hovered => {
                     items.push("click copies the code");
                 }
+                Some(Hit::Starter(_)) if self.pointer == self.hovered => {
+                    items.push("click puts it in the prompt");
+                }
                 Some(Hit::Job(_)) if self.pointer == self.hovered => {
                     items.push(if self.crossed() {
                         "click stops the job"
@@ -6880,7 +7067,11 @@ impl Chat {
             if chat && self.scroll > 0 && !typing {
                 items.push("ctrl+end newest");
             }
-            if self.log.is_some() {
+            if self.dialog.is_some() {
+                // A plugin's card: it takes the keys while it is open.
+                items.clear();
+                items.extend(["esc close", "↑/↓ scroll", "click closes"]);
+            } else if self.log.is_some() {
                 // The dialog takes the keys; nothing else does anything.
                 items.clear();
                 items.extend(["esc close", "↑/↓ scroll", "click closes"]);
@@ -6899,7 +7090,32 @@ impl Chat {
             ctrl: true,
             ..Mods::default()
         };
-        zones.push((right, Key::Char('s'), ctrl));
+        // The right side is three controls: the session (ctrl+s), the model
+        // (ctrl+l) and its thinking level (ctrl+t). The context meter only
+        // reads out.
+        let mut at = right.start;
+        let mut part = |width: usize, gap: usize| {
+            let start = (at + gap).min(right.end);
+            let end = (start + width).min(right.end);
+            at = end;
+            start..end
+        };
+        let parts = [
+            (part(session.width(), 0), Key::Char('s')),
+            (
+                part(name.width(), 3 * usize::from(!name.is_empty())),
+                Key::Char('l'),
+            ),
+            (
+                part(effort.width(), 3 * usize::from(!effort.is_empty())),
+                Key::Char('t'),
+            ),
+        ];
+        for (range, key) in parts {
+            if !range.is_empty() {
+                zones.push((range, key, ctrl));
+            }
+        }
         (row, zones)
     }
 }
@@ -10732,5 +10948,159 @@ mod image_tests {
             "{notice}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The terminal niceties: clickable starters and status controls, list
+/// paging, prompt recall, passing notices.
+#[cfg(test)]
+mod ux_tests {
+    use super::{Chat, Hit, Key, Mode, Mods, PICKER_ROWS};
+    use shroom_core::Action;
+
+    const CTRL: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    const ALT: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+
+    fn chat() -> (Chat, std::path::PathBuf) {
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        (chat.with_mouse().with_reduced_motion(true), dir)
+    }
+
+    fn text(row: &[crate::layout::Run]) -> String {
+        row.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn clicking_a_welcome_starter_puts_it_in_the_prompt() {
+        let (mut chat, dir) = chat();
+        let frame = chat.frame(80, 24);
+        let rows: Vec<String> = frame.rows.iter().map(|row| text(row)).collect();
+        let at = rows
+            .iter()
+            .position(|row| row.contains("Find and fix a failing test"))
+            .expect("the starter is on screen");
+        let col = rows[at].find("Find").unwrap();
+        assert!(chat.hover_row(at, col), "it lights up under the pointer");
+        chat.click(at, col, 1, Mods::default());
+        assert_eq!(chat.editor.text(), "Find and fix a failing test");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_status_right_side_is_separate_controls() {
+        let (mut chat, dir) = chat();
+        chat.dispatch(Action::Append("hello\n".into()));
+        let frame = chat.frame(100, 24);
+        let line = text(&frame.rows[frame.status]);
+        let Some(Some(Hit::Zones(zones))) = chat.hits.get(frame.status).cloned() else {
+            panic!("the status row has zones: {line:?}");
+        };
+        // The right side's, after any hint with the same key.
+        let zone = |want: char| {
+            zones
+                .iter()
+                .rfind(|(_, key, mods)| *key == Key::Char(want) && *mods == CTRL)
+                .map(|(range, ..)| range.clone())
+        };
+        let session = zone('s').expect("session zone");
+        let model = zone('l').expect("model zone");
+        assert!(session.end <= model.start, "{session:?} {model:?}");
+        // Zones count from the content column.
+        let cells: String = line
+            .chars()
+            .skip(chat.margin + model.start)
+            .take(model.len())
+            .collect();
+        assert_eq!(cells, "deepseek-flash", "in {line:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_pages_jumps_and_clears() {
+        let (mut chat, dir) = chat();
+        chat.open_palette();
+        assert_eq!(chat.mode, Mode::Picker);
+        let len = chat.picker.len();
+        assert!(len > 2 * PICKER_ROWS, "the palette is long: {len}");
+        let none = Mods::default();
+        chat.key(Key::PageDown, none);
+        assert_eq!(chat.picker.index(), PICKER_ROWS);
+        chat.key(Key::End, none);
+        assert_eq!(chat.picker.index(), len - 1);
+        chat.key(Key::PageUp, none);
+        assert_eq!(chat.picker.index(), len - 1 - PICKER_ROWS);
+        chat.key(Key::Home, none);
+        assert_eq!(chat.picker.index(), 0);
+        chat.key(Key::Char('z'), none);
+        chat.key(Key::Char('q'), none);
+        assert_eq!(chat.picker.query, "zq");
+        chat.key(Key::Char('u'), CTRL);
+        assert!(chat.picker.query.is_empty());
+        assert_eq!(chat.picker.len(), len);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_j_is_a_newline_and_alt_up_recalls_prompts() {
+        let (mut chat, dir) = chat();
+        chat.dispatch(Action::Append(format!(
+            "{}one\n\n{}two\n\n",
+            crate::user_turn("first"),
+            crate::user_turn("second")
+        )));
+        chat.key(Key::Char('a'), Mods::default());
+        chat.key(Key::Char('j'), CTRL);
+        chat.key(Key::Char('b'), Mods::default());
+        assert_eq!(chat.editor.text(), "a\nb");
+        chat.key(Key::Up, ALT);
+        assert_eq!(chat.editor.text(), "second");
+        chat.key(Key::Up, ALT);
+        assert_eq!(chat.editor.text(), "first");
+        chat.key(Key::Up, ALT);
+        assert_eq!(chat.editor.text(), "first", "stays on the oldest");
+        chat.key(Key::Down, ALT);
+        assert_eq!(chat.editor.text(), "second");
+        chat.key(Key::Down, ALT);
+        assert_eq!(chat.editor.text(), "a\nb", "past the newest: the draft");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn passing_notices_go_and_updates_stay() {
+        let (mut chat, dir) = chat();
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        chat.notice = Some("✓ copied".into());
+        assert!(!chat.expire_notice(start), "starts its clock");
+        assert!(!chat.expire_notice(at(1)));
+        assert!(chat.expire_notice(at(4)));
+        assert!(chat.notice.is_none());
+        chat.notice = Some("something went wrong".into());
+        chat.expire_notice(start);
+        assert!(!chat.expire_notice(at(4)));
+        assert!(chat.expire_notice(at(9)));
+        chat.notice = Some("update ready · restarting when idle".into());
+        chat.expire_notice(start);
+        assert!(!chat.expire_notice(at(60)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prompts_come_back_whole_and_in_order() {
+        let body = format!(
+            "{}an answer\n\n{}",
+            crate::user_turn("one\ntwo lines"),
+            crate::user_turn("three")
+        );
+        let lines: Vec<String> = body.lines().map(String::from).collect();
+        assert_eq!(crate::prompts(&lines), vec!["one\ntwo lines", "three"]);
     }
 }

@@ -67,6 +67,16 @@ dissolves out and coalesces back in (`SHROOM_RESTARTED`). Rules:
 - Live only in ui-tui; the window does its own (Material) version in gpui.
 - Tested in `fx.rs` on plain `Buffer`s with a fake clock.
 
+### Terminal client: what it keeps from the last frame
+
+`ui-tui`'s `Drawn` holds what it drew outside the core's grid: the popup's box
+and which item each inner row picks (clicks and hover go to `Chat::pick` and
+`Chat::hover_item`, as in gpui), the scrollbars' cells (`Chat::hover_bar`),
+and the usage card's `×` (`Chat::close_widget`). Everything else the
+pointer reaches is a `Hit` in the frame. The terminal's cursor is placed on
+the painted `layout::CARET` cell, or on the popup field once it has
+unfolded, so input methods open in the right place.
+
 ## Window: only to-spec Material 3 Expressive components
 
 Everything in the gpui window is built from Material 3 Expressive components
