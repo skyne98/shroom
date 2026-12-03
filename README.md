@@ -177,7 +177,32 @@ targets:
   newest, what you were typing comes back.
 - In lists: **pgup/pgdn** page, **home/end** jump, **ctrl+u** clears the
   filter.
+- Editing works as in a browser textarea: **ctrl+←/→** move by word,
+  **shift** with any motion selects (**ctrl+shift+←/→** by word,
+  **shift+home/end**, **ctrl+shift+home/end** to either end),
+  **ctrl+backspace / ctrl+delete** delete a word, **shift+delete** cuts the
+  selection. The readline keys **alt+b / alt+f / alt+d** work too.
+- **ctrl+c** copies the selection (else clears the box; twice quits);
+  **ctrl+shift+c** and **ctrl+insert** only copy. **ctrl+v**,
+  **ctrl+shift+v** and **shift+insert** paste.
 - **f1** lists every key.
+
+Terminals keep some ctrl+shift keys for themselves (kitty: copy, tabs,
+scrolling, font size). shroom sets the kitty user variable `shroom` while it
+runs, so kitty.conf can hand them over only then:
+
+```
+map --when-focus-on var:shroom kitty_mod+c copy_or_noop
+map --when-focus-on var:shroom kitty_mod+z
+map --when-focus-on var:shroom kitty_mod+left
+map --when-focus-on var:shroom kitty_mod+right
+map --when-focus-on var:shroom kitty_mod+up
+map --when-focus-on var:shroom kitty_mod+down
+map --when-focus-on var:shroom kitty_mod+home
+map --when-focus-on var:shroom kitty_mod+end
+map --when-focus-on var:shroom kitty_mod+delete
+map --when-focus-on var:shroom kitty_mod+backspace
+```
 
 ## Terminal integration
 

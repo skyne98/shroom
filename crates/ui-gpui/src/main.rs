@@ -399,6 +399,7 @@ impl Root {
             "pagedown" => Key::PageDown,
             "home" => Key::Home,
             "end" => Key::End,
+            "insert" => Key::Insert,
             f if f.len() <= 3 && f.starts_with('f') && f[1..].parse::<u8>().is_ok() => {
                 Key::F(f[1..].parse().unwrap_or(0))
             }
@@ -420,7 +421,9 @@ impl Root {
         };
         if let Some(zoom) = zoom {
             self.set_zoom(zoom);
-        } else if mods.ctrl && key == Key::Char('v') {
+        } else if (mods.ctrl && matches!(key, Key::Char('v' | 'V')))
+            || (mods.shift && !mods.ctrl && key == Key::Insert)
+        {
             self.paste_clipboard(cx);
         } else {
             let outcome = self.chat.key(key, mods);

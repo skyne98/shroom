@@ -75,6 +75,7 @@ fn key(code: KeyCode) -> Option<Key> {
         KeyCode::PageDown => Key::PageDown,
         KeyCode::Home => Key::Home,
         KeyCode::End => Key::End,
+        KeyCode::Insert => Key::Insert,
         KeyCode::F(n) => Key::F(n),
         _ => return None,
     })
@@ -133,6 +134,28 @@ fn reply_prefix(events: &[Event]) -> bool {
         && body
             .bytes()
             .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
+}
+
+/// ctrl+v, ctrl+shift+v (where the terminal passes it on) and shift+insert
+/// paste from the system clipboard.
+fn pastes(key: Key, flags: Mods) -> bool {
+    match key {
+        Key::Char('v' | 'V') => flags.ctrl && !flags.alt,
+        Key::Insert => flags.shift && !flags.ctrl,
+        _ => false,
+    }
+}
+
+/// Tells kitty shroom has the window (`var:shroom`), so a kitty.conf line
+/// can hand its ctrl+shift keys (copy, tab and scroll moves) to shroom
+/// while it runs; `on: false` takes it back. Other terminals ignore it.
+fn mark_focus(on: bool) -> String {
+    // "MQ==" is base64 for "1"; no value removes the variable.
+    osc(if on {
+        "\x1b]1337;SetUserVar=shroom=MQ==\x07"
+    } else {
+        "\x1b]1337;SetUserVar=shroom\x07"
+    })
 }
 
 fn mods(modifiers: KeyModifiers) -> Mods {
@@ -377,6 +400,13 @@ fn main() -> std::io::Result<()> {
     // Keep the terminal's own title to put back on the way out (XTWINOPS
     // push; terminals without it ignore it).
     let _ = write!(out, "\x1b[22;0t");
+    let _ = write!(out, "{}", mark_focus(true));
+    // A panic must not leave kitty's keys handed over to a shell.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print!("{}", mark_focus(false));
+        hook(info);
+    }));
     // kitty protocol: shift+enter, ctrl+backspace, ctrl+shift+z become distinct.
     let enhanced = supports_keyboard_enhancement().unwrap_or(false)
         && execute!(
@@ -395,6 +425,7 @@ fn main() -> std::io::Result<()> {
         DisableFocusChange
     );
     let _ = write!(out, "\x1b[23;0t");
+    let _ = write!(out, "{}", mark_focus(false));
     ratatui::restore();
     match quiet? {
         Exit::Quit => Ok(()),
@@ -786,7 +817,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     let mut flags = mods(press.modifiers);
                     // Terminals don't pass clipboard images on; ask the system
                     // clipboard. Text in it still arrives as a normal paste.
-                    if flags.ctrl && key == Key::Char('v') {
+                    if pastes(key, flags) {
                         match clipboard() {
                             Some(Clip::Image(bytes)) => chat.attach_image(bytes, "clipboard"),
                             Some(Clip::Text(text)) => chat.paste(&text),
@@ -976,7 +1007,36 @@ fn caret_at(rows: &[shroom_ui::layout::Row]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::stray_reply;
+    use super::{Key, key, mods, pastes, stray_reply};
+    use shroom_ui::chat::Mods;
+
+    #[test]
+    fn editing_keys_map_with_their_modifiers() {
+        assert_eq!(key(KeyCode::Insert), Some(Key::Insert));
+        assert_eq!(key(KeyCode::Delete), Some(Key::Delete));
+        let all = KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT;
+        assert_eq!(
+            mods(all),
+            Mods {
+                ctrl: true,
+                shift: true,
+                alt: true
+            }
+        );
+    }
+
+    #[test]
+    fn paste_keys() {
+        let ctrl = mods(KeyModifiers::CONTROL);
+        let ctrl_shift = mods(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let shift = mods(KeyModifiers::SHIFT);
+        assert!(pastes(Key::Char('v'), ctrl));
+        assert!(pastes(Key::Char('V'), ctrl_shift));
+        assert!(pastes(Key::Char('v'), ctrl_shift));
+        assert!(pastes(Key::Insert, shift));
+        assert!(!pastes(Key::Insert, ctrl), "ctrl+insert copies");
+        assert!(!pastes(Key::Char('v'), shift));
+    }
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn burst(text: &str) -> Vec<Event> {

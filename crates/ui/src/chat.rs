@@ -51,6 +51,21 @@ pub enum Key {
     End,
     /// A function key: F1 = 1 … F12 = 12.
     F(u8),
+    /// ctrl+insert copies, shift+insert pastes (the CUA keys).
+    Insert,
+}
+
+/// One shape for a key however the terminal or window reported it: ctrl
+/// with an upper-case letter is that letter with shift (ctrl+shift+c comes
+/// as `C` from some, as `c` with shift from others).
+fn normalize(key: Key, mut mods: Mods) -> (Key, Mods) {
+    match key {
+        Key::Char(c) if mods.ctrl && c.is_ascii_uppercase() => {
+            mods.shift = true;
+            (Key::Char(c.to_ascii_lowercase()), mods)
+        }
+        _ => (key, mods),
+    }
 }
 
 /// Modifier keys held with a key or click.
@@ -3620,6 +3635,7 @@ impl Chat {
     }
 
     pub fn key(&mut self, key: Key, mods: Mods) -> Outcome {
+        let (key, mods) = normalize(key, mods);
         self.notice = None;
         // The job log is a dialog over everything: it takes the keys while
         // it is open.
@@ -3670,6 +3686,9 @@ impl Chat {
         if mods.ctrl {
             match key {
                 Key::Char('q') => return Outcome::Quit,
+                // ctrl+shift+c and ctrl+insert only ever copy.
+                Key::Char('c') if mods.shift => return self.copy_selection(),
+                Key::Insert => return self.copy_selection(),
                 // Copies a selection; else clears the box, and twice quits (as in pi).
                 Key::Char('c') => {
                     if let Some(text) = self.selected_text().filter(|_| self.mode == Mode::Chat) {
@@ -3773,6 +3792,18 @@ impl Chat {
             self.settings.model = saved.model;
             self.settings.effort = saved.effort;
             self.settings.save(&self.settings_path);
+        }
+    }
+
+    /// Copy what is selected, or say there is nothing: unlike ctrl+c it
+    /// never clears the box or quits.
+    fn copy_selection(&mut self) -> Outcome {
+        match self.selected_text().filter(|_| self.mode == Mode::Chat) {
+            Some(text) => self.copied(text),
+            None => {
+                self.notice = Some("nothing selected to copy".into());
+                Outcome::Redraw
+            }
         }
     }
 
@@ -3998,6 +4029,7 @@ impl Chat {
                 done(self);
             }
             Key::Esc => done(self),
+            Key::Backspace | Key::Char('h') if ctrl => self.picker.backspace_word(),
             Key::Backspace => self.picker.backspace(),
             Key::Char('u') if ctrl => self.picker.clear(),
             Key::Char(character) if !ctrl => self.picker.push(character),
@@ -4715,9 +4747,15 @@ impl Chat {
 
     /// Every key and what the marks on screen mean, searchable (f1).
     fn open_help(&mut self) {
-        let lines: [(&str, &str); 28] = [
+        let lines: [(&str, &str); 31] = [
             ("Send the message", "enter"),
             ("New line in the message", "shift+enter · ctrl+j"),
+            ("Move or select by word", "ctrl+← → · ctrl+shift+← →"),
+            (
+                "Delete a word; cut the selection",
+                "ctrl+bksp ctrl+del · shift+del",
+            ),
+            ("Copy only; paste", "ctrl+shift+c ctrl+ins · shift+ins"),
             ("Earlier prompts of this session", "alt+↑ alt+↓"),
             (
                 "Lists: page, first, last, clear the filter",
@@ -4850,6 +4888,7 @@ impl Chat {
                 self.picker.clear();
                 self.mode = Mode::Chat;
             }
+            Key::Backspace | Key::Char('h') if ctrl => self.picker.backspace_word(),
             Key::Backspace => self.picker.backspace(),
             Key::Char('u') if ctrl => self.picker.clear(),
             Key::Char(character) if !ctrl => self.picker.push(character),
@@ -5325,6 +5364,7 @@ impl Chat {
             Key::Home => self.picker.select(0),
             Key::End => self.picker.select(usize::MAX),
             Key::Char('u') if ctrl => self.picker.clear(),
+            Key::Backspace | Key::Char('h') if ctrl => self.picker.backspace_word(),
             Key::Backspace => self.picker.backspace(),
             Key::Enter => return self.open_selected(),
             Key::Delete => self.confirm = self.picked_session(),
@@ -5392,14 +5432,28 @@ impl Chat {
             Key::Char('k') if ctrl => self.open_key(),
             Key::Char('b') if ctrl => self.toggle_sidebar(),
             Key::Char('a') if ctrl => self.editor.select_all(),
-            Key::Char('z' | 'Z') if ctrl && shift => editor.redo(),
-            Key::Char('Z') if ctrl => editor.redo(),
+            Key::Char('z') if ctrl && shift => editor.redo(),
             Key::Char('z') if ctrl => editor.undo(),
             Key::Char('x') if ctrl => {
                 if let Some(text) = editor.cut() {
                     return self.copied(text);
                 }
             }
+            // shift+delete cuts a selection (the CUA key); without one it deletes.
+            Key::Delete if shift && !ctrl && !alt && editor.selection().is_some() => {
+                if let Some(text) = editor.cut() {
+                    return self.copied(text);
+                }
+            }
+            // Word motions as readline has them: what macOS terminals send
+            // for option+←/→, and alt+d deletes the next word.
+            Key::Char('b' | 'B') if alt && !ctrl => {
+                editor.left(true, shift || key == Key::Char('B'))
+            }
+            Key::Char('f' | 'F') if alt && !ctrl => {
+                editor.right(true, shift || key == Key::Char('F'))
+            }
+            Key::Char('d') if alt && !ctrl => editor.delete(true),
             // Terminals without the kitty protocol send ctrl+backspace as ^H.
             Key::Char('h') if ctrl => editor.backspace(true),
             // A newline where shift+enter does not reach the app (^J).
@@ -11102,5 +11156,158 @@ mod ux_tests {
         );
         let lines: Vec<String> = body.lines().map(String::from).collect();
         assert_eq!(crate::prompts(&lines), vec!["one\ntwo lines", "three"]);
+    }
+}
+
+#[cfg(test)]
+mod editing_key_tests {
+    use super::{Key, Mods, Outcome};
+
+    fn mods(ctrl: bool, shift: bool, alt: bool) -> Mods {
+        Mods { ctrl, shift, alt }
+    }
+
+    fn typed(text: &str) -> super::Chat {
+        let (mut chat, _dir) = super::motion_tests::chat_in_dir();
+        chat.paste(text);
+        chat
+    }
+
+    #[test]
+    fn ctrl_shift_c_copies_however_it_is_reported() {
+        for (key, flags) in [
+            (Key::Char('c'), mods(true, true, false)),
+            (Key::Char('C'), mods(true, true, false)),
+            (Key::Char('C'), mods(true, false, false)),
+            (Key::Insert, mods(true, false, false)),
+        ] {
+            let mut chat = typed("hello world");
+            chat.key(Key::Left, mods(true, true, false));
+            let outcome = chat.key(key, flags);
+            assert_eq!(outcome, Outcome::Copy("world".into()), "{key:?} {flags:?}");
+            assert_eq!(chat.editor.text(), "hello world", "the text stays");
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_c_without_a_selection_neither_clears_nor_quits() {
+        let mut chat = typed("draft");
+        let shift_c = mods(true, true, false);
+        assert_eq!(chat.key(Key::Char('c'), shift_c), Outcome::Redraw);
+        assert_eq!(chat.key(Key::Char('C'), shift_c), Outcome::Redraw);
+        assert_eq!(chat.editor.text(), "draft");
+    }
+
+    #[test]
+    fn ctrl_c_still_copies_a_selection() {
+        let mut chat = typed("one two");
+        chat.key(Key::Left, mods(true, true, false));
+        assert_eq!(
+            chat.key(Key::Char('c'), mods(true, false, false)),
+            Outcome::Copy("two".into())
+        );
+    }
+
+    #[test]
+    fn word_motions_and_selections() {
+        let mut chat = typed("alpha beta gamma");
+        let ctrl = mods(true, false, false);
+        chat.key(Key::Left, ctrl);
+        chat.key(Key::Left, ctrl);
+        assert_eq!(chat.editor.cursor(), 6, "at beta");
+        chat.key(Key::Right, mods(true, true, false));
+        assert_eq!(chat.editor.selected(), Some("beta"));
+        chat.key(Key::Right, mods(false, true, false));
+        assert_eq!(chat.editor.selected(), Some("beta "));
+        chat.key(Key::Home, mods(false, true, false));
+        assert_eq!(
+            chat.editor.selected(),
+            Some("alpha "),
+            "back past the anchor"
+        );
+        chat.key(Key::End, mods(true, true, false));
+        assert_eq!(
+            chat.editor.selected(),
+            Some("beta gamma"),
+            "the anchor stays"
+        );
+        // alt+b / alt+f, as macOS terminals send option+←/→.
+        chat.key(Key::End, mods(false, false, false));
+        chat.key(Key::Char('b'), mods(false, false, true));
+        assert_eq!(chat.editor.cursor(), 11);
+        chat.key(Key::Char('B'), mods(false, true, true));
+        assert_eq!(chat.editor.selected(), Some("beta "));
+    }
+
+    #[test]
+    fn shift_up_and_down_select_lines() {
+        let mut chat = typed("one\ntwo");
+        chat.key(Key::Up, mods(false, true, false));
+        assert_eq!(chat.editor.selected(), Some("\ntwo"));
+        chat.key(Key::Up, mods(false, true, false));
+        assert_eq!(
+            chat.editor.selected(),
+            Some("one\ntwo"),
+            "first line: to the start"
+        );
+        chat.key(Key::Down, mods(false, true, false));
+        assert_eq!(
+            chat.editor.selected(),
+            Some("two"),
+            "column 0 of the line below"
+        );
+    }
+
+    #[test]
+    fn word_deletes_and_shift_delete_cuts() {
+        let mut chat = typed("alpha beta gamma");
+        chat.key(Key::Backspace, mods(true, false, false));
+        assert_eq!(chat.editor.text(), "alpha beta ");
+        chat.key(Key::Char('h'), mods(true, false, false));
+        assert_eq!(chat.editor.text(), "alpha ", "^H is ctrl+backspace");
+        chat.key(Key::Home, mods(false, false, false));
+        chat.key(Key::Delete, mods(true, false, false));
+        assert_eq!(chat.editor.text(), " ");
+        let mut chat = typed("alpha beta");
+        chat.key(Key::Home, mods(false, false, false));
+        chat.key(Key::Char('d'), mods(false, false, true));
+        assert_eq!(chat.editor.text(), " beta", "alt+d");
+        chat.key(Key::End, mods(false, false, false));
+        chat.key(Key::Left, mods(true, true, false));
+        assert_eq!(
+            chat.key(Key::Delete, mods(false, true, false)),
+            Outcome::Copy("beta".into())
+        );
+        assert_eq!(chat.editor.text(), " ");
+        chat.key(Key::Home, mods(false, false, false));
+        chat.key(Key::Delete, mods(false, true, false));
+        assert_eq!(chat.editor.text(), "", "no selection: a plain delete");
+    }
+
+    #[test]
+    fn ctrl_shift_z_redoes_however_it_is_reported() {
+        for (key, flags) in [
+            (Key::Char('z'), mods(true, true, false)),
+            (Key::Char('Z'), mods(true, true, false)),
+            (Key::Char('Z'), mods(true, false, false)),
+        ] {
+            let mut chat = typed("abc");
+            chat.key(Key::Backspace, mods(false, false, false));
+            chat.key(Key::Char('z'), mods(true, false, false));
+            assert_eq!(chat.editor.text(), "abc");
+            chat.key(key, flags);
+            assert_eq!(chat.editor.text(), "ab", "{key:?} {flags:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_in_a_list_filter_drops_a_word() {
+        let mut chat = typed("");
+        chat.key(Key::Char('s'), mods(true, false, false));
+        for c in "foo bar".chars() {
+            chat.key(Key::Char(c), mods(false, false, false));
+        }
+        chat.key(Key::Backspace, mods(true, false, false));
+        assert_eq!(chat.picker.query, "foo ");
     }
 }

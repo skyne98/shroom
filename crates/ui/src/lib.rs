@@ -590,6 +590,17 @@ impl Picker {
         self.follow();
     }
 
+    /// ctrl+backspace: the query's last word, and the spaces after it.
+    pub fn backspace_word(&mut self) {
+        let kept = self.query.trim_end().len();
+        let cut = self.query[..kept]
+            .rfind(char::is_whitespace)
+            .map_or(0, |at| at + 1);
+        self.query.truncate(cut);
+        self.index = 0;
+        self.follow();
+    }
+
     pub fn clear(&mut self) {
         self.query.clear();
         self.index = 0;
