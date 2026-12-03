@@ -1,0 +1,11 @@
+{
+  "name": "shroom-extensions",
+  "private": true,
+  "description": "shroom's own extensions: tasks and goal (AssemblyScript)",
+  "scripts": {
+    "build": "./build.sh"
+  },
+  "devDependencies": {
+    "assemblyscript": "0.28.21"
+  }
+}
