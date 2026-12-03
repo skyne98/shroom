@@ -2308,6 +2308,10 @@ mod tests {
             text(&narrow[0])
         );
 
+        assert_eq!(age(12.34), "12.3s");
+        assert_eq!(age(65.4), "1m05s");
+        assert_eq!(age(600.0), "10m00s");
+
         // A long command keeps its time and its line on the row.
         let long = vec![shroom_js::Running {
             id: "j9".into(),
