@@ -1,0 +1,11 @@
+{
+  "name": "shroom-ext-assemblyscript",
+  "private": true,
+  "description": "A test extension for shroom, in AssemblyScript",
+  "scripts": {
+    "build": "./build.sh"
+  },
+  "devDependencies": {
+    "assemblyscript": "^0.28.2"
+  }
+}
