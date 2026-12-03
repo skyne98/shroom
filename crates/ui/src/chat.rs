@@ -2111,7 +2111,17 @@ impl Chat {
     /// True while something moves or an answer is in flight: clients redraw
     /// every [`Chat::frame_interval`] then.
     pub fn animating(&self) -> bool {
-        self.clock.generating() || self.motions.active() || self.controls.busy()
+        self.clock.generating() || self.motions.active() || self.controls.busy() || self.jobs_busy()
+    }
+
+    /// A background job of the viewed session is still going: its clock in the
+    /// dock keeps the frames coming while nothing else moves.
+    fn jobs_busy(&self) -> bool {
+        self.client
+            .app()
+            .selected()
+            .and_then(|doc| self.jobs(doc.id))
+            .is_some_and(|jobs| jobs.busy())
     }
 
     /// How soon the next frame is due: one display frame while something
@@ -2788,7 +2798,9 @@ impl Chat {
     }
 
     fn dock(&self, doc: DocId, width: usize) -> Vec<Row> {
-        let mut rows = Vec::new();
+        // Background jobs first: what the session is running, then the agents.
+        let mut rows = self.job_rows(doc, width);
+        let mut agents = Vec::new();
         for segment in self.agent_rows(doc) {
             let Segment::Agent {
                 id,
@@ -2814,13 +2826,25 @@ impl Chat {
             }]));
             let mut laid = layout::turn_rows(&lines, width, None, layout::Fold::all(), true).rows;
             laid.resize(DOCK_ROWS, Row::new());
-            rows.extend(laid);
+            agents.extend(laid);
         }
+        if !rows.is_empty() && !agents.is_empty() {
+            agents.insert(0, Row::new());
+        }
+        rows.extend(agents);
         // Air between the transcript and the dock.
         if !rows.is_empty() {
             rows.insert(0, Row::new());
         }
         rows
+    }
+
+    /// The session's running background jobs, as dock rows.
+    fn job_rows(&self, doc: DocId, width: usize) -> Vec<Row> {
+        let Some(jobs) = self.jobs(doc) else {
+            return Vec::new();
+        };
+        layout::job_rows(&jobs.running(), width)
     }
 
     /// Running subagents of `doc` as live rows: each with its current

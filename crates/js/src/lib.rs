@@ -1238,6 +1238,20 @@ impl Job {
         self.ended.send_replace(true);
     }
 
+    /// Its newest line of output: stdout's, or stderr's when it printed
+    /// nothing there.
+    fn newest(&self) -> Option<String> {
+        let (out, err) = self.live.tails(600)?;
+        let last = |text: &str| {
+            text.lines()
+                .rev()
+                .map(str::trim)
+                .map(one_line)
+                .find(|line| !line.is_empty())
+        };
+        last(&out).or_else(|| last(&err))
+    }
+
     fn status(&self) -> &'static str {
         match self.state.lock().as_deref() {
             Ok(JobState::Running) => "running",
@@ -1288,7 +1302,44 @@ impl Drop for Jobs {
     }
 }
 
+/// A job still running, as a UI lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Running {
+    /// Its id, for `jobs.wait`.
+    pub id: String,
+    /// What it runs: "sh cargo build".
+    pub call: String,
+    /// How long it has been going, in seconds.
+    pub secs: f64,
+    /// Its newest line of output, when it has printed anything.
+    pub line: Option<String>,
+}
+
 impl Jobs {
+    /// A job is still running. Cheap enough to ask every frame: no output is
+    /// read.
+    pub fn busy(&self) -> bool {
+        self.list
+            .lock()
+            .is_ok_and(|list| list.iter().any(|job| job.status() == "running"))
+    }
+
+    /// The jobs running now, oldest first.
+    pub fn running(&self) -> Vec<Running> {
+        let Ok(list) = self.list.lock() else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter(|job| job.status() == "running")
+            .map(|job| Running {
+                id: job.id.clone(),
+                call: one_line(&job.call),
+                secs: (job.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                line: job.newest(),
+            })
+            .collect()
+    }
+
     /// Keep `task` running as a new job; its id.
     fn adopt(
         &self,
@@ -2323,6 +2374,39 @@ mod tests {
             )
             .unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_lists_the_jobs_still_going() {
+        let dir = temp();
+        let limits = Limits {
+            timeout: Duration::from_secs(10),
+            ..Limits::default()
+        };
+        let jobs = limits.jobs.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!jobs.busy(), "nothing runs yet");
+        run(
+            "await sh('echo started; sleep 5', {interactive: true})",
+            &dir,
+            limits,
+            tx,
+        )
+        .await;
+        assert!(jobs.busy(), "the session stays a job");
+        let running = jobs.running();
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0].call, "sh echo started; sleep 5");
+        assert!(running[0].id.starts_with('j'), "{running:?}");
+        assert!(
+            running[0].secs < 5.0,
+            "how long it has been going: {running:?}"
+        );
+        assert_eq!(
+            running[0].line.as_deref(),
+            Some("started"),
+            "its newest line: {running:?}"
+        );
     }
 
     #[tokio::test]

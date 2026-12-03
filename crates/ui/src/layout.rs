@@ -324,6 +324,50 @@ pub fn soft_break(row: &[Run]) -> Option<&'static str> {
     }
 }
 
+/// Adds a piece to a row if there is room, clipped to it.
+fn add(row: &mut Row, used: &mut usize, width: usize, text: &str, paint: Paint) {
+    let room = width.saturating_sub(*used);
+    if room == 0 {
+        return;
+    }
+    let piece = clip(text, room);
+    *used += piece.width();
+    if !piece.is_empty() {
+        row.push(run(piece, paint));
+    }
+}
+
+/// Running jobs the dock shows at most; the rest are counted.
+const DOCK_JOBS: usize = 3;
+
+/// One row per running job: what it is, how long it has been at it, and its
+/// newest line, clipped to `width`.
+pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for job in running.iter().take(DOCK_JOBS) {
+        let mut row = Row::new();
+        let mut used = 0;
+        add(&mut row, &mut used, width, "⏵ ", Paint::fg(NIGHT.accent));
+        add(&mut row, &mut used, width, &job.call, TEXT);
+        add(
+            &mut row,
+            &mut used,
+            width,
+            &format!(" · {:.1}s", job.secs),
+            DIM,
+        );
+        if let Some(line) = &job.line {
+            add(&mut row, &mut used, width, &format!(" · {line}"), DIM);
+        }
+        rows.push(row);
+    }
+    if running.len() > DOCK_JOBS {
+        let more = running.len() - DOCK_JOBS;
+        rows.push(vec![run(format!("… {more} more running"), DIM)]);
+    }
+    rows
+}
+
 /// Adds a piece to a row, joining it to the run before it when they share a
 /// paint. The wrap below walks the text a word at a time, and one run per word
 /// costs several times what the words do: a 77-column line of prose is fifteen
@@ -2197,6 +2241,56 @@ mod tests {
     fn slice_keeps_styles() {
         let row = vec![run("ab", TEXT), run("cd", DIM)];
         assert_eq!(slice(&row, 1..3), [run("b", TEXT), run("c", DIM)]);
+    }
+
+    #[test]
+    fn running_jobs_get_a_dock_row_each() {
+        let text = |row: &Row| -> String { row.iter().map(|run| run.text.as_str()).collect() };
+        let jobs = vec![
+            shroom_js::Running {
+                id: "j1".into(),
+                call: "sh cargo build".into(),
+                secs: 12.34,
+                line: Some("compiling shroom-ui".into()),
+            },
+            shroom_js::Running {
+                id: "j2".into(),
+                call: "sh npm start".into(),
+                secs: 0.4,
+                line: None,
+            },
+        ];
+        let rows = job_rows(&jobs, 60);
+        let texts: Vec<String> = rows.iter().map(|row| text(row)).collect();
+        assert_eq!(texts[0], "⏵ sh cargo build · 12.3s · compiling shroom-ui");
+        assert_eq!(texts[1], "⏵ sh npm start · 0.4s");
+        assert_eq!(rows[0][0].paint.fg, crate::NIGHT.accent, "the mark leads");
+        assert_eq!(rows[0][1].paint, TEXT, "the call reads");
+        assert_eq!(rows[0][3].paint, DIM, "its line is secondary");
+
+        // Narrow: pieces are clipped, never wrapped.
+        let narrow = job_rows(&jobs, 20);
+        for row in &narrow {
+            assert!(row.iter().map(|run| run.text.width()).sum::<usize>() <= 20);
+        }
+        assert!(
+            text(&narrow[0]).starts_with("⏵ sh cargo build"),
+            "{:?}",
+            text(&narrow[0])
+        );
+
+        // More than the dock shows: the rest are counted.
+        let many: Vec<_> = (0..5)
+            .map(|i| shroom_js::Running {
+                id: format!("j{i}"),
+                call: format!("sh job {i}"),
+                secs: 1.0,
+                line: None,
+            })
+            .collect();
+        let rows = job_rows(&many, 60);
+        assert_eq!(rows.len(), DOCK_JOBS + 1);
+        assert_eq!(text(rows.last().unwrap()), "… 2 more running");
     }
 
     #[test]
