@@ -631,6 +631,48 @@ mod tests {
     }
 
     #[test]
+    fn a_log_dialog_keeps_its_lines_inside_the_box() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use shroom_ui::layout::DIM;
+        let lines: Vec<(String, shroom_ui::layout::Paint)> = (0..4)
+            .map(|i| (format!("line {i} of output"), DIM))
+            .collect();
+        let popup = shroom_ui::popup::log(
+            "j1 · sh make".into(),
+            "running 2.0s".into(),
+            &lines,
+            24,
+            8,
+            0,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal
+            .draw(|frame| super::draw_popup(frame, frame.area(), popup))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..14)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let all = rows.join("\n");
+        for what in [
+            "j1 · sh make",
+            "running 2.0s",
+            "line 0 of output",
+            "line 3 of output",
+        ] {
+            assert!(all.contains(what), "{what:?} missing: {rows:#?}");
+        }
+        // The box is clamped to the rows it has: the last line sits inside it.
+        let box_rows: Vec<&String> = rows.iter().filter(|row| row.contains('│')).collect();
+        assert!(box_rows.len() >= 5, "{rows:#?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("line 4")),
+            "nothing past the lines it was given: {rows:#?}"
+        );
+    }
+
+    #[test]
     fn presses_in_a_row_count_up_like_a_mouse() {
         let mut clicks = super::Clicks::default();
         assert_eq!(clicks.pressed(4, 7), 1);

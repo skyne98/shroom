@@ -82,6 +82,48 @@ pub fn field(title: String, text: &str, placeholder: &str, width: usize) -> Popu
     }
 }
 
+/// A job's log: a line saying how it is doing, then its output, the newest
+/// at the bottom, the view `scroll` rows up from there (0 follows it as the
+/// job prints). Past `window` lines a bar appears in the box's edge.
+pub fn log(
+    title: String,
+    status: String,
+    lines: &[(String, Paint)],
+    width: usize,
+    window: usize,
+    scroll: usize,
+) -> Popup {
+    let width = width.max(20);
+    let total = lines.len();
+    let window = window.clamp(1, total.max(1));
+    let scroll = scroll.min(total.saturating_sub(window));
+    let top = total.saturating_sub(window + scroll);
+    let mut rows = vec![cell(&status, width, DIM)];
+    // Window clients draw the labels (a name and a hint), not the rows.
+    let mut labels = vec![None];
+    for (line, paint) in &lines[top..(top + window).min(total)] {
+        rows.push(cell(line, width, *paint));
+        labels.push(Some((line.clone(), String::new())));
+    }
+    let bar = crate::layout::bar(width, 1, window, total, top)
+        .map(|bar| bar.with(crate::layout::LIST_BAR));
+    Popup {
+        open: 1.0,
+        title,
+        width,
+        items: vec![None; rows.len()],
+        caret: None,
+        bar,
+        window,
+        shift: 0.0,
+        field: None,
+        labels,
+        selected: None,
+        header: None,
+        rows,
+    }
+}
+
 /// Filter field on top, then the visible window of matches.
 /// `items`: (match index, label, selected); `total` matches in all, the
 /// first shown being match `top` (for the scrollbar).

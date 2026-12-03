@@ -1315,6 +1315,19 @@ pub struct Running {
     pub line: Option<String>,
 }
 
+/// A job as a log dialog shows it: what it runs, how it is doing, and the
+/// last of what it printed.
+#[derive(Clone, Debug)]
+pub struct Log {
+    pub id: String,
+    pub call: String,
+    pub status: String,
+    /// How long it ran (or has been running), in seconds.
+    pub secs: f64,
+    pub out: String,
+    pub err: String,
+}
+
 impl Jobs {
     /// A job is still running. Cheap enough to ask every frame: no output is
     /// read.
@@ -1338,6 +1351,55 @@ impl Jobs {
                 line: job.newest(),
             })
             .collect()
+    }
+
+    /// `id`'s log: the last `chars` of its stdout and stderr, for a dialog.
+    pub fn log(&self, id: &str, chars: usize) -> Option<Log> {
+        let list = self.list.lock().ok()?;
+        let job = list.iter().find(|job| job.id == id)?;
+        let (out, err) = job.live.tails(chars).unwrap_or_default();
+        let secs = match job.state.lock().as_deref() {
+            Ok(JobState::Ended(_, took) | JobState::Stopped(took)) => took.as_secs_f64(),
+            _ => job.started.elapsed().as_secs_f64(),
+        };
+        Some(Log {
+            id: job.id.clone(),
+            call: one_line(&job.call),
+            status: job.status().to_string(),
+            secs: (secs * 10.0).round() / 10.0,
+            out,
+            err,
+        })
+    }
+
+    /// Stop `id` for good, without waiting (a click in the dock): it runs
+    /// the same way `jobs.stop` does, TERM then KILL, but returns at once so
+    /// the UI never blocks. False when there is no such job, or it is over.
+    pub fn stop(&self, id: &str) -> bool {
+        let Ok(job) = self.find(id) else {
+            return false;
+        };
+        if job.status() != "running" {
+            return false;
+        }
+        // The model is not waiting on it (the user ended it): nothing to tell.
+        job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
+        job.end(JobState::Stopped(job.started.elapsed()));
+        let pid = job.live.pid();
+        if let Some(pid) = pid {
+            // TERM first, so it can clean up (a lock, a temp file); the grace
+            // runs on a plain thread: the UI calls this outside any runtime.
+            signal_group(pid, "TERM");
+            let abort = job.abort.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(STOP_GRACE);
+                abort.abort();
+                signal_group(pid, "KILL");
+            });
+        } else {
+            job.abort.abort();
+        }
+        true
     }
 
     /// Keep `task` running as a new job; its id.
@@ -2407,6 +2469,27 @@ mod tests {
             Some("started"),
             "its newest line: {running:?}"
         );
+
+        // Its log, for the dock's dialog: what it runs, how it is doing, and
+        // what it printed.
+        let id = running[0].id.clone();
+        let log = jobs.log(&id, 2000).expect("a job to show");
+        assert_eq!(log.id, id);
+        assert_eq!(log.call, "sh echo started; sleep 5");
+        assert_eq!(log.status, "running", "{log:?}");
+        assert!(log.out.contains("started"), "{log:?}");
+        assert!(log.err.is_empty(), "{log:?}");
+        assert!(log.secs < 5.0, "how long it has been going: {log:?}");
+
+        // The dock's × stops it at once, with no waiting on the task.
+        assert!(jobs.stop(&id), "the UI can stop it");
+        assert!(!jobs.busy(), "stopped before it returns");
+        assert!(jobs.running().is_empty());
+        let log = jobs.log(&id, 2000).expect("its log outlives it");
+        assert_eq!(log.status, "stopped", "{log:?}");
+        assert!(!jobs.stop(&id), "already stopped: nothing to do");
+        assert!(!jobs.stop("j99"), "no such job");
+        assert!(jobs.log("j99", 100).is_none(), "no such log");
     }
 
     #[tokio::test]

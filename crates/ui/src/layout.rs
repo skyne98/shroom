@@ -338,10 +338,13 @@ fn add(row: &mut Row, used: &mut usize, width: usize, text: &str, paint: Paint) 
 }
 
 /// Running jobs the dock shows at most; the rest are counted.
-const DOCK_JOBS: usize = 3;
+pub const DOCK_JOBS: usize = 3;
+
+/// The cells a dock row keeps free at its end, for the × that cancels the job.
+pub const CROSS: usize = 3;
 
 /// How long a job has been going: "12.3s", then "1m05s".
-fn age(secs: f64) -> String {
+pub fn age(secs: f64) -> String {
     if secs < 60.0 {
         return format!("{secs:.1}s");
     }
@@ -349,9 +352,11 @@ fn age(secs: f64) -> String {
     format!("{}m{:02}s", total / 60, total % 60)
 }
 
-/// One row per running job: what it is, how long it has been at it, and its
-/// newest line, clipped to `width`.
-pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
+/// One row per running job, with its id: what it is, how long it has been at
+/// it, and its newest line, clipped to `width` less the cells the cancel
+/// button takes (see [`cross`]). The row counting the rest has no id.
+pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<(Row, Option<String>)> {
+    let width = width.saturating_sub(CROSS);
     let mut rows = Vec::new();
     for job in running.iter().take(DOCK_JOBS) {
         let mut row = Row::new();
@@ -373,13 +378,33 @@ pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
         if let Some(line) = &job.line {
             add(&mut row, &mut used, width, &format!(" · {line}"), DIM);
         }
-        rows.push(row);
+        rows.push((row, Some(job.id.clone())));
     }
     if running.len() > DOCK_JOBS {
         let more = running.len() - DOCK_JOBS;
-        rows.push(vec![run(format!("… {more} more running"), DIM)]);
+        rows.push((vec![run(format!("… {more} more running"), DIM)], None));
     }
     rows
+}
+
+/// Paints the × that cancels a dock row, in the cells [`job_rows`] left
+/// free at its end, while the pointer is on the row. On the × itself it turns
+/// red.
+pub fn cross(row: &mut Row, width: usize, on: bool, over: bool) {
+    if !on {
+        return;
+    }
+    let used: usize = row.iter().map(|run| run.text.width()).sum();
+    let fill = width.saturating_sub(used + CROSS);
+    if fill > 0 {
+        row.push(run(" ".repeat(fill), DIM));
+    }
+    let paint = if over {
+        Paint::fg(NIGHT.error)
+    } else {
+        Paint::fg(NIGHT.muted)
+    };
+    row.push(run(" × ", paint));
 }
 
 /// Adds a piece to a row, joining it to the run before it when they share a
@@ -2275,20 +2300,23 @@ mod tests {
             },
         ];
         let rows = job_rows(&jobs, 60);
-        let texts: Vec<String> = rows.iter().map(|row| text(row)).collect();
+        let texts: Vec<String> = rows.iter().map(|(row, _)| text(row)).collect();
         assert_eq!(
             texts[0],
             "⏵ j1 sh cargo build · 12.3s · compiling shroom-ui"
         );
         assert_eq!(texts[1], "⏵ j2 sh npm start · 0.4s");
+        let ids: Vec<Option<&str>> = rows.iter().map(|(_, id)| id.as_deref()).collect();
+        assert_eq!(ids, [Some("j1"), Some("j2")], "each row names its job");
         let paint = |run: &str| {
             rows[0]
+                .0
                 .iter()
                 .find(|piece| piece.text == run)
                 .unwrap_or_else(|| panic!("{run:?} on the row: {texts:?}"))
                 .paint
         };
-        assert_eq!(rows[0][0].paint.fg, crate::NIGHT.accent, "the mark leads");
+        assert_eq!(rows[0].0[0].paint.fg, crate::NIGHT.accent, "the mark leads");
         assert_eq!(paint("j1"), DIM, "the id, for jobs.wait");
         assert_eq!(paint("sh cargo build"), TEXT, "the call reads");
         assert_eq!(
@@ -2297,15 +2325,36 @@ mod tests {
             "its last line is secondary"
         );
 
-        // Narrow: pieces are clipped, never wrapped.
+        // Narrow: pieces are clipped, never wrapped, and the last three
+        // cells stay free for the ×.
         let narrow = job_rows(&jobs, 20);
-        for row in &narrow {
-            assert!(row.iter().map(|run| run.text.width()).sum::<usize>() <= 20);
+        for (row, _) in &narrow {
+            assert!(row.iter().map(|run| run.text.width()).sum::<usize>() <= 20 - CROSS);
         }
         assert!(
-            text(&narrow[0]).starts_with("⏵ j1 sh cargo build"),
+            text(&narrow[0].0).starts_with("⏵ j1 sh cargo"),
             "{:?}",
-            text(&narrow[0])
+            text(&narrow[0].0)
+        );
+
+        // The × sits at the row's end, red while the pointer is on it.
+        let mut row = rows[0].0.clone();
+        cross(&mut row, 60, false, false);
+        assert_eq!(text(&row), texts[0], "no pointer, no button");
+        cross(&mut row, 60, true, false);
+        assert_eq!(width(&row), 60, "the button closes the row");
+        assert!(text(&row).ends_with(" × "), "{:?}", text(&row));
+        assert_eq!(
+            row.last().unwrap().paint.fg,
+            crate::NIGHT.muted,
+            "the × shows dim under the pointer"
+        );
+        let mut row = rows[0].0.clone();
+        cross(&mut row, 60, true, true);
+        assert_eq!(
+            row.last().unwrap().paint.fg,
+            crate::NIGHT.error,
+            "red on the × itself"
         );
 
         assert_eq!(age(12.34), "12.3s");
@@ -2319,7 +2368,7 @@ mod tests {
             secs: 3.0,
             line: Some("tick".into()),
         }];
-        let row = text(&job_rows(&long, 60)[0]);
+        let row = text(&job_rows(&long, 60)[0].0);
         assert!(
             row.contains(" · 3.0s · tick"),
             "the time and the line survive a long call: {row:?}"
@@ -2336,7 +2385,9 @@ mod tests {
             .collect();
         let rows = job_rows(&many, 60);
         assert_eq!(rows.len(), DOCK_JOBS + 1);
-        assert_eq!(text(rows.last().unwrap()), "… 2 more running");
+        let (row, id) = rows.last().unwrap();
+        assert_eq!(text(row), "… 2 more running");
+        assert_eq!(*id, None, "the count is no job");
     }
 
     #[test]

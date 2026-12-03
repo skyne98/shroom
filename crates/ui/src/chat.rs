@@ -244,6 +244,14 @@ const DOCK_ROWS: usize = 2;
 /// queued; a last row says how many are left).
 const QUEUED_ROWS: usize = 4;
 
+/// Lines the job log dialog shows at once (past a status line).
+const LOG_ROWS: usize = 12;
+/// Lines of a job's output the dialog keeps (a long build says the same
+/// thing a thousand times).
+const LOG_LINES: usize = 400;
+/// Characters of a job's output read for the dialog each frame.
+const LOG_CHARS: usize = 60_000;
+
 /// The transcript as the last frame showed it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -1327,6 +1335,9 @@ enum Hit {
     Unfold(usize),
     /// A queued steering message: a click drops it from the queue.
     Unqueue(String),
+    /// A running job's dock row: a click opens its log, or on the × at its
+    /// end, stops it.
+    Job(String),
     /// Column ranges that act like pressing a key (status hints).
     Zones(Vec<Zone>),
     /// Prompt row, index into `Chat::input_map`.
@@ -1335,6 +1346,14 @@ enum Hit {
 
 /// A clickable column range and the key it presses.
 type Zone = (Range<usize>, Key, Mods);
+
+/// The job log dialog: whose job, and how far up from its newest line the
+/// view is scrolled (0 follows it as it prints).
+struct JobLog {
+    jobs: Arc<shroom_js::Jobs>,
+    id: String,
+    scroll: usize,
+}
 
 /// The key a hint like `ctrl+p sessions` or `esc close` names, if any.
 /// Instructions (`type to filter`, `click copy`, `↑/↓ move`) are not clickable.
@@ -1584,6 +1603,11 @@ pub struct Chat {
     /// The row under the pointer itself (a code panel lights its button for
     /// the whole block, not only the head).
     pointer: Option<usize>,
+    /// Its column in the content (margin taken): on a row's last cells, the
+    /// pointer is on the × that cancels it.
+    pointer_col: usize,
+    /// The open job log, a dialog over everything.
+    log: Option<JobLog>,
     /// Rows of every block that lights a head row under the pointer (a code
     /// panel its copy button, an opened step its ▾ header), and that row.
     lights: Vec<(std::ops::Range<usize>, usize)>,
@@ -1722,6 +1746,8 @@ impl Chat {
             hover_targets: HashMap::new(),
             hovered: None,
             pointer: None,
+            pointer_col: 0,
+            log: None,
             lights: Vec::new(),
             controls: motion::Controls::default(),
             shown_from: (0, 0),
@@ -1978,16 +2004,24 @@ impl Chat {
     pub fn hover_row(&mut self, row: usize, col: usize) -> bool {
         let before = self.look();
         self.pointer = Some(row);
+        self.pointer_col = col.saturating_sub(self.margin);
         self.hovered = self.target_at(row, col);
         before != self.look()
     }
 
-    /// What the hover paints: the lifted row, and whether the pointer is on
-    /// that row itself (false while it is on the rest of a code panel, which
-    /// lifts the button without pointing at the head that copies).
-    fn look(&self) -> (Option<usize>, bool) {
+    /// What the hover paints: the lifted row, whether the pointer is on that
+    /// row itself (false while it is on the rest of a code panel, which lifts
+    /// the button without pointing at the head that copies), and whether it
+    /// is on the × at the row's end.
+    fn look(&self) -> (Option<usize>, bool, bool) {
         let on = self.hovered.is_some() && self.pointer == self.hovered;
-        (self.hovered, on)
+        (self.hovered, on, self.crossed())
+    }
+
+    /// The pointer is on a hovered row's cancel button: the cells
+    /// [`layout::CROSS`] wide at its end.
+    fn crossed(&self) -> bool {
+        self.hovered.is_some() && self.cols > 0 && self.pointer_col + layout::CROSS >= self.cols
     }
 
     /// The doc on screen: the one a click's folds belong to.
@@ -2008,14 +2042,16 @@ impl Chat {
     /// something, the head of its code panel when it is inside one. A column
     /// beside the content column points at nothing: the margin is no row's.
     fn target_at(&self, row: usize, col: usize) -> Option<usize> {
-        if self.mode != Mode::Chat {
+        if self.mode != Mode::Chat || self.log.is_some() {
             return None;
         }
         if col < self.margin || col >= self.margin + self.cols {
             return None;
         }
         match self.hits.get(row).and_then(Option::as_ref) {
-            Some(Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_)) => return Some(row),
+            Some(Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_)) => {
+                return Some(row);
+            }
             _ => {}
         }
         self.lights
@@ -2115,7 +2151,12 @@ impl Chat {
     /// True while something moves or an answer is in flight: clients redraw
     /// every [`Chat::frame_interval`] then.
     pub fn animating(&self) -> bool {
-        self.clock.generating() || self.motions.active() || self.controls.busy() || self.jobs_busy()
+        self.clock.generating()
+            || self.motions.active()
+            || self.controls.busy()
+            || self.jobs_busy()
+            // A log dialog follows a job as it prints.
+            || self.log.is_some()
     }
 
     /// A background job of the viewed session is still going: its clock in the
@@ -2268,6 +2309,11 @@ impl Chat {
     /// list scrolls its view and leaves the selection alone; otherwise the
     /// transcript scrolls. Fractions add up, so slow touchpad strokes move.
     pub fn wheel(&mut self, rows: f32) {
+        // Over the log dialog the wheel scrolls the log, not the transcript.
+        if self.log.is_some() {
+            self.scroll_log(rows as isize);
+            return;
+        }
         if self.wheel_mode != self.mode {
             self.wheel_mode = self.mode;
             self.wheel_rest = 0.0;
@@ -2315,6 +2361,11 @@ impl Chat {
             self.mode = Mode::Chat;
             return Outcome::Redraw;
         }
+        if self.log.is_some() {
+            // A dialog over everything: a click anywhere closes it, like Esc.
+            self.log = None;
+            return Outcome::Redraw;
+        }
         if self.on_scrollbar(row, col) {
             self.scrubbing = true;
             self.scrub(row);
@@ -2331,6 +2382,26 @@ impl Chat {
                     queue.remove(at);
                 }
                 self.notice("✓ dropped the queued message");
+                return Outcome::Redraw;
+            }
+            Some(Hit::Job(id)) => {
+                let doc = self.viewed_doc();
+                let Some(jobs) = self.jobs(doc) else {
+                    return Outcome::Redraw;
+                };
+                if self.cols > 0 && col + layout::CROSS >= self.cols {
+                    // The × at the row's end stops it, TERM then KILL.
+                    if jobs.stop(&id) {
+                        self.notice(&format!("✓ stopped {id}"));
+                    }
+                } else {
+                    // Anywhere else on the row opens its log.
+                    self.log = Some(JobLog {
+                        jobs,
+                        id,
+                        scroll: 0,
+                    });
+                }
                 return Outcome::Redraw;
             }
             Some(Hit::Unfold(key)) => {
@@ -2771,7 +2842,7 @@ impl Chat {
     /// The dock: exactly DOCK_ROWS rows per running subagent of `doc`.
     /// One queued steering message: its text dim and one row high, with the
     /// × that drops it flush right while the pointer is on the row.
-    fn queued_row(&self, text: &str, cols: usize, hovered: bool) -> Row {
+    fn queued_row(&self, text: &str, cols: usize, hovered: bool, crossed: bool) -> Row {
         let text = text.replace('\n', " ");
         let room = cols.saturating_sub(4 + 3);
         let body = if text.width() > room {
@@ -2780,10 +2851,11 @@ impl Chat {
             text
         };
         let fill = cols.saturating_sub(4 + body.width() + 3);
-        let (mark, paint) = if hovered {
-            ("×", Paint::fg(NIGHT.muted))
-        } else {
-            (" ", DIM)
+        let (mark, paint) = match (hovered, crossed) {
+            // Red on the × itself: a click there drops the message.
+            (true, true) => ("×", Paint::fg(NIGHT.error)),
+            (true, false) => ("×", Paint::fg(NIGHT.muted)),
+            (false, _) => (" ", DIM),
         };
         vec![
             run("  ❯ ", DIM),
@@ -2801,7 +2873,7 @@ impl Chat {
             .unwrap_or_default()
     }
 
-    fn dock(&self, doc: DocId, width: usize) -> Vec<Row> {
+    fn dock(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
         // Background jobs first: what the session is running, then the agents.
         let mut rows = self.job_rows(doc, width);
         let mut agents = Vec::new();
@@ -2835,16 +2907,17 @@ impl Chat {
         if !rows.is_empty() && !agents.is_empty() {
             agents.insert(0, Row::new());
         }
-        rows.extend(agents);
+        rows.extend(agents.into_iter().map(|row| (row, None)));
         // Air between the transcript and the dock.
         if !rows.is_empty() {
-            rows.insert(0, Row::new());
+            rows.insert(0, (Row::new(), None));
         }
         rows
     }
 
-    /// The session's running background jobs, as dock rows.
-    fn job_rows(&self, doc: DocId, width: usize) -> Vec<Row> {
+    /// The session's running background jobs, as dock rows, each with the id
+    /// of the job it stands for (so a click can act on it).
+    fn job_rows(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
         let Some(jobs) = self.jobs(doc) else {
             return Vec::new();
         };
@@ -3094,6 +3167,21 @@ impl Chat {
 
     pub fn key(&mut self, key: Key, mods: Mods) -> Outcome {
         self.notice = None;
+        // The job log is a dialog over everything: it takes the keys while
+        // it is open.
+        if self.log.is_some() {
+            match key {
+                Key::Esc | Key::Enter | Key::Char('q') => self.log = None,
+                Key::Up => self.scroll_log(1),
+                Key::Down => self.scroll_log(-1),
+                Key::PageUp => self.scroll_log(LOG_ROWS as isize),
+                Key::PageDown => self.scroll_log(-(LOG_ROWS as isize)),
+                Key::Home => self.scroll_log(isize::MAX),
+                Key::End => self.scroll_log(isize::MIN),
+                _ => {}
+            }
+            return Outcome::Redraw;
+        }
         // The effort panel takes ←/→ and closes on Esc or Enter.
         if self.effort_open {
             match key {
@@ -5333,7 +5421,7 @@ impl Chat {
                         layout::hover_copy(row, copy.cols.clone());
                     }
                 }
-                Some(Hit::Unqueue(_)) => {
+                Some(Hit::Unqueue(_) | Hit::Job(_)) => {
                     if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
                         layout::hover_row(row);
                     }
@@ -5345,9 +5433,18 @@ impl Chat {
 
         // The dock unfolds from its top as it grows (oldest agent first).
         let dock_at = screen.len();
-        for row in dock.into_iter().take(dock_shown) {
+        // A job's row carries the × that stops it at its end, shown while the
+        // pointer is on the row (red: on the ×).
+        for (index, (mut row, job)) in dock.into_iter().take(dock_shown).enumerate() {
+            let pointer = self.hovered == Some(dock_at + index);
+            match job {
+                Some(id) => {
+                    layout::cross(&mut row, cols, pointer, pointer && self.crossed());
+                    hits.push(Some(Hit::Job(id)));
+                }
+                None => hits.push(None),
+            }
             screen.push(row);
-            hits.push(None);
         }
         let dock_range = dock_at..screen.len();
         let rule = screen.len();
@@ -5355,7 +5452,8 @@ impl Chat {
         hits.push(None);
         for text in queued.iter().take(QUEUED_ROWS) {
             let row = screen.len();
-            screen.push(self.queued_row(text, cols, self.hovered == Some(row)));
+            let hovered = self.hovered == Some(row);
+            screen.push(self.queued_row(text, cols, hovered, hovered && self.crossed()));
             hits.push(Some(Hit::Unqueue(text.clone())));
         }
         if queued.len() > QUEUED_ROWS {
@@ -5416,7 +5514,9 @@ impl Chat {
             .map(|hit| match hit {
                 None => Vec::new(),
                 Some(Hit::Input(_)) => vec![(0..cols, Cursor::Text)],
-                Some(Hit::Copy(_) | Hit::Open(_) | Hit::Unfold(_) | Hit::Unqueue(_)) => {
+                Some(
+                    Hit::Copy(_) | Hit::Open(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_),
+                ) => {
                     vec![(0..cols, Cursor::Pointer)]
                 }
                 Some(Hit::Zones(zones)) => zones
@@ -5622,10 +5722,64 @@ impl Chat {
         })
     }
 
+    /// A job's output as log rows: stdout, then stderr, newest last.
+    fn log_lines(job: &shroom_js::Log) -> Vec<(String, Paint)> {
+        let mut lines = Vec::new();
+        for (text, paint) in [(&job.out, DIM), (&job.err, Paint::fg(NIGHT.error))] {
+            let all: Vec<&str> = text.lines().collect();
+            let from = all.len().saturating_sub(LOG_LINES);
+            for line in &all[from..] {
+                lines.push((line.replace('\t', "    "), paint));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(("nothing printed yet".to_string(), DIM));
+        }
+        lines
+    }
+
+    /// Scrolls the open log: `by` rows up (older; negative goes back down).
+    fn scroll_log(&mut self, by: isize) {
+        let Some((jobs, id, scroll)) = self
+            .log
+            .as_ref()
+            .map(|log| (log.jobs.clone(), log.id.clone(), log.scroll))
+        else {
+            return;
+        };
+        let total = jobs
+            .log(&id, LOG_CHARS)
+            .map_or(0, |job| Self::log_lines(&job).len());
+        let most = total.saturating_sub(LOG_ROWS);
+        if let Some(log) = self.log.as_mut() {
+            log.scroll = scroll.saturating_add_signed(by).min(most);
+        }
+    }
+
+    /// The open job log: its newest lines, `scroll` rows up from its last one
+    /// (0 follows it as it prints).
+    fn log_popup(&self, log: &JobLog, cols: usize) -> Option<Popup> {
+        let job = log.jobs.log(&log.id, LOG_CHARS)?;
+        let lines = Self::log_lines(&job);
+        let width = 96.min(cols.saturating_sub(10)).max(24);
+        let took = layout::age(job.secs);
+        let when = if job.status == "running" {
+            format!("running {took}")
+        } else {
+            format!("{} after {took}", job.status)
+        };
+        let title = format!("{} · {}", job.id, layout::clip(&job.call, 40));
+        Some(popup::log(title, when, &lines, width, LOG_ROWS, log.scroll))
+    }
+
     /// The picker as data (None when closed).
     /// The open list as a popup; `offset` is where its view is (in rows,
     /// gliding between whole rows while it scrolls).
     fn picker_popup(&self, cols: usize, offset: f64) -> Option<Popup> {
+        // The log dialog sits over everything, the picker included.
+        if let Some(log) = &self.log {
+            return self.log_popup(log, cols);
+        }
         if self.mode == Mode::Picker && self.pick == Pick::Rename {
             let width = 56.min(cols.saturating_sub(10));
             return Some(popup::field(
@@ -5988,6 +6142,13 @@ impl Chat {
                 Some(Hit::Copy(_)) if self.pointer == self.hovered => {
                     items.push("click copies the code");
                 }
+                Some(Hit::Job(_)) if self.pointer == self.hovered => {
+                    items.push(if self.crossed() {
+                        "click stops the job"
+                    } else {
+                        "click shows its log"
+                    });
+                }
                 _ => {}
             }
             if chat && !self.attached.is_empty() && !typing {
@@ -5996,7 +6157,13 @@ impl Chat {
             if chat && self.scroll > 0 && !typing {
                 items.push("ctrl+end newest");
             }
-            items.extend(hints(self.mode, typing, self.clock.generating()).split(" · "));
+            if self.log.is_some() {
+                // The dialog takes the keys; nothing else does anything.
+                items.clear();
+                items.extend(["esc close", "↑/↓ scroll", "click closes"]);
+            } else {
+                items.extend(hints(self.mode, typing, self.clock.generating()).split(" · "));
+            }
             items.truncate(HINTS);
             let _ = has_code;
             layout::status_row(&items.join(" · "), DIM, &info, cols)
@@ -7949,11 +8116,28 @@ mod motion_tests {
         assert!(at > before.viewport, "queued rows sit under the transcript");
 
         assert!(chat.hover_row(at, 4), "the row takes the hover");
-        let rows = text(&chat.frame_at(COLS, ROWS, t));
+        let frame = chat.frame_at(COLS, ROWS, t);
+        let rows = text(&frame);
         assert!(
             rows[at].contains('×'),
             "the drop mark shows: {:?}",
             rows[at]
+        );
+        let mark = |frame: &Frame| {
+            frame.rows[at]
+                .iter()
+                .find(|run| run.text.contains('×'))
+                .expect("the drop mark")
+                .paint
+                .fg
+        };
+        assert_eq!(mark(&frame), NIGHT.muted, "dim under the pointer");
+        // On the × itself it turns red: a click there drops the message.
+        assert!(chat.hover_row(at, COLS - 2), "the × is its own target");
+        assert_eq!(
+            mark(&chat.frame_at(COLS, ROWS, t)),
+            NIGHT.error,
+            "red on the ×"
         );
 
         chat.click(at, COLS - 2, 1, Mods::default());
@@ -7970,6 +8154,110 @@ mod motion_tests {
         assert!(
             rows.iter().any(|row| row.contains("second thing")),
             "{rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_job_row_stops_the_job_on_its_cross_and_opens_its_log_elsewhere() {
+        let (mut chat, dir) = chat();
+        let doc = chat.client.app().selected().unwrap().id;
+        let (outbox, _rx) = std::sync::mpsc::channel();
+        let jobs = super::jobs_of(&chat.worker.doc_jobs, doc, &outbox);
+        // Jobs need a runtime; the dock only reads them, so it stays up.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let limits = || shroom_js::Limits {
+            timeout: std::time::Duration::from_secs(10),
+            jobs: jobs.clone(),
+            ..Default::default()
+        };
+        let start = |code: &str| {
+            let (log, _calls) = tokio::sync::mpsc::unbounded_channel();
+            rt.block_on(shroom_js::run(code, &dir, limits(), log));
+        };
+        start("await sh('echo hello from the job; sleep 30', {interactive: true})");
+        let mut t = Instant::now();
+        chat.frame_at(COLS, ROWS, t);
+        let frame = chat.frame_at(COLS, ROWS, t);
+        let rows = text(&frame);
+        let at = rows
+            .iter()
+            .position(|row| row.contains("⏵ j1"))
+            .unwrap_or_else(|| panic!("the job is in the dock: {rows:?}"));
+        assert!(at > frame.viewport, "below the transcript: {rows:?}");
+        assert!(
+            !rows[at].contains('×'),
+            "no button until the pointer: {:?}",
+            rows[at]
+        );
+
+        // The pointer on the row brings the × out dim, at the row's end.
+        assert!(chat.hover_row(at, 4), "the row takes the hover");
+        let frame = chat.frame_at(COLS, ROWS, t);
+        assert!(text(&frame)[at].contains('×'), "{:?}", text(&frame)[at]);
+        let cross = |frame: &Frame| {
+            frame.rows[at]
+                .iter()
+                .find(|run| run.text.contains('×'))
+                .expect("the mark")
+                .paint
+                .fg
+        };
+        assert_eq!(cross(&frame), NIGHT.muted, "dim under the pointer");
+
+        // On the × itself it turns red.
+        assert!(chat.hover_row(at, COLS - 2), "the × is its own target");
+        assert!(chat.crossed());
+        let frame = chat.frame_at(COLS, ROWS, t);
+        assert_eq!(cross(&frame), NIGHT.error, "red on the ×");
+
+        // Clicking it stops the job: the row goes at once.
+        chat.click(at, COLS - 2, 1, Mods::default());
+        assert!(jobs.running().is_empty(), "stopped");
+        assert!(
+            chat.notice
+                .clone()
+                .unwrap_or_default()
+                .contains("stopped j1"),
+            "{:?}",
+            chat.notice
+        );
+
+        // Anywhere else on a row opens its log, live, over everything.
+        start("await sh('echo line one; echo line two; sleep 30', {interactive: true})");
+        t += FRAME;
+        let rows = text(&chat.frame_at(COLS, ROWS, t));
+        let at = rows
+            .iter()
+            .position(|row| row.contains("⏵ j2"))
+            .unwrap_or_else(|| panic!("the second job: {rows:?}"));
+        chat.click(at, 6, 1, Mods::default());
+        assert!(chat.log.is_some(), "the dialog opened");
+        let frames = settle(&mut chat, &mut t, 60);
+        let popup = frames.last().unwrap().popup.clone().expect("a dialog");
+        assert!(popup.title.contains("j2"), "{:?}", popup.title);
+        let status: String = popup.rows[0].iter().map(|run| run.text.as_str()).collect();
+        assert!(status.starts_with("running "), "{status:?}");
+        let shown: Vec<String> = popup
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        assert!(
+            shown.iter().any(|row| row.contains("line one"))
+                && shown.iter().any(|row| row.contains("line two")),
+            "its output is in the dialog: {shown:?}"
+        );
+        // Esc closes it, and the transcript has the keys again.
+        chat.key(Key::Esc, Mods::default());
+        assert!(chat.log.is_none());
+        let frames = settle(&mut chat, &mut t, 60);
+        assert!(
+            frames.last().unwrap().popup.is_none(),
+            "the dialog folded away"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
