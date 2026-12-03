@@ -283,6 +283,8 @@ struct Job {
     /// The session's checkpoint folder and this prompt's mark: the files
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
+    /// What the plugins add to the `js` tool, with the docs that teach it.
+    plugins: Option<(Arc<dyn shroom_js::Host>, String)>,
 }
 
 enum Msg {
@@ -347,6 +349,129 @@ fn jobs_of(jobs: &DocJobs, doc: DocId, outbox: &Sender<Msg>) -> Arc<shroom_js::J
         .clone()
 }
 
+/// Several hosts' functions in one `js` tool: each call goes to the host
+/// that offers its name (subagents, then the plugins).
+struct Hosts {
+    hosts: Vec<Arc<dyn shroom_js::Host>>,
+    names: Vec<&'static str>,
+}
+
+impl Hosts {
+    fn new(hosts: Vec<Arc<dyn shroom_js::Host>>) -> Self {
+        let mut names: Vec<&'static str> = Vec::new();
+        for host in &hosts {
+            for name in host.names() {
+                if !names.contains(name) {
+                    names.push(name);
+                }
+            }
+        }
+        Self { hosts, names }
+    }
+
+    fn owner(&self, name: &str) -> Option<&Arc<dyn shroom_js::Host>> {
+        self.hosts.iter().find(|host| host.names().contains(&name))
+    }
+}
+
+impl shroom_js::Host for Hosts {
+    fn names(&self) -> &[&'static str] {
+        &self.names
+    }
+
+    fn timeout(&self, name: &str, args: &[serde_json::Value]) -> Option<std::time::Duration> {
+        self.owner(name)?.timeout(name, args)
+    }
+
+    fn target(&self, name: &str, args: &[serde_json::Value]) -> String {
+        self.owner(name)
+            .map(|host| host.target(name, args))
+            .unwrap_or_default()
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: Vec<serde_json::Value>,
+    ) -> shroom_js::HostFuture<'a> {
+        match self.owner(name) {
+            Some(host) => host.call(name, args),
+            None => Box::pin(async move { Err(format!("{name}: nobody offers it")) }),
+        }
+    }
+}
+
+/// Plugin names as `&'static str` (what [`shroom_js::Host::names`] wants):
+/// each distinct name is leaked once, however often plugins reload.
+fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(known) = names.iter().find(|known| **known == name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    names.push(leaked);
+    leaked
+}
+
+/// The functions plugins add to the model's `js` tool: a call goes to the
+/// plugin that offered the name, with which session it is for.
+struct PluginTools {
+    ext: shroom_ext::Shared,
+    names: Vec<&'static str>,
+    session: String,
+}
+
+impl shroom_js::Host for PluginTools {
+    fn names(&self) -> &[&'static str] {
+        &self.names
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: Vec<serde_json::Value>,
+    ) -> shroom_js::HostFuture<'a> {
+        Box::pin(async move {
+            let args = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
+            let ctx = plugin_ctx(&self.session, serde_json::Map::new());
+            let reply = self.ext.lock().call_function(name, &args, &ctx)?;
+            plugin_reply(name, &reply)
+        })
+    }
+}
+
+/// A plugin function's reply, `{"ok": value, "text": "log line"}` or
+/// `{"error": "..."}`, as the `js` tool's result.
+fn plugin_reply(name: &str, reply: &[u8]) -> shroom_js::HostResult {
+    let value: serde_json::Value = serde_json::from_slice(reply)
+        .map_err(|_| format!("{name}: the plugin's answer is not JSON"))?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok((value.get("ok").cloned().unwrap_or_default(), text))
+}
+
+/// What a plugin hook is told about where it runs: the session (stable
+/// across restarts, distinct across projects), the time, and `extra`.
+fn plugin_ctx(session: &str, mut extra: serde_json::Map<String, serde_json::Value>) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    extra.insert("session".into(), session.into());
+    extra.insert("now".into(), now.into());
+    serde_json::Value::Object(extra).to_string()
+}
+
+/// Runs a plugin may start in a row on its own before the app stops
+/// listening: whatever the plugin's own limits, a loop always ends.
+const MAX_AUTO_RUNS: usize = 100;
+
 impl Worker {
     /// The agent runs on its own thread with its own tokio runtime, so neither
     /// client's event loop ever blocks on the network or a tool.
@@ -387,6 +512,7 @@ impl Worker {
                     inbox: steer,
                     catalog,
                     checkpoint: (marks, mark),
+                    plugins,
                 } = job;
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 // ponytail: the first snapshot of a session hashes the checkout
@@ -410,6 +536,13 @@ impl Worker {
                     images: images.clone(),
                 };
                 let host = agents.host(doc.to_string(), spec);
+                let (host, docs) = match plugins {
+                    Some((tools, docs)) => (
+                        Arc::new(Hosts::new(vec![host, tools])) as Arc<dyn shroom_js::Host>,
+                        format!("{AGENT_DOCS}\n\n{docs}"),
+                    ),
+                    None => (host, AGENT_DOCS.to_string()),
+                };
                 // A subscription model (agy) calls the js tool over MCP. Its
                 // handler waits for this turn's agent, which is built from the
                 // model, so the handler is created first and bound after.
@@ -429,7 +562,7 @@ impl Worker {
                         .effort(effort)
                         .context(key, window, summarizers, compactor.clone())
                         .inbox(steer)
-                        .host(host, AGENT_DOCS)
+                        .host(host, &docs)
                         .jobs(jobs_of(&shared, doc, &outbox))
                         .cache_key(format!("shroom-{doc}"))
                         .images(images.clone()),
@@ -562,7 +695,7 @@ impl Settings {
 }
 
 /// The model and thinking level a session last used, so opening it again
-/// (switching to it, \`--resume\`, a restart) brings them back.
+/// (switching to it, `--resume`, a restart) brings them back.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SessionModel {
     model: String,
@@ -1528,6 +1661,16 @@ pub struct Chat {
     commands: Vec<Command>,
     /// What the plugins add to the menu, as last asked.
     plugin_commands: Vec<shroom_core::PluginCommand>,
+    /// The plugins, shared with the client's hooks and the agent thread.
+    ext: shroom_ext::Shared,
+    /// The run being started (or running) was started by a plugin.
+    auto_run: bool,
+    /// Runs plugins started in a row, per session (a run the user starts
+    /// resets it).
+    auto_runs: HashMap<DocId, usize>,
+    /// The plugins' panel as last asked: for which session, when, what.
+    /// Frames redraw often; plugins are asked a few times a second.
+    panel: std::sync::Mutex<Option<(DocId, std::time::Instant, Vec<String>)>>,
     /// A card a plugin's command put on screen, closed with esc.
     dialog: Option<shroom_core::Dialog>,
     dialog_scroll: usize,
@@ -1663,11 +1806,11 @@ impl Chat {
     }
 
     fn open_at(dir: PathBuf, project: PathBuf) -> Self {
-        let ext = shroom_ext::Ext::load_dir(dir.join("extensions"));
+        let ext = shroom_ext::Shared::new(shroom_ext::Ext::load_dir(dir.join("extensions")));
         let hooks: Box<dyn shroom_core::Hooks> =
             match shroom_session::Session::create(dir.join("sessions")) {
-                Ok(session) => Box::new((session, ext)),
-                Err(_) => Box::new(ext),
+                Ok(session) => Box::new((session, ext.clone())),
+                Err(_) => Box::new(ext.clone()),
             };
         let mut client = Client::with_hooks(Files::new(&project), hooks);
         client.start();
@@ -1718,6 +1861,10 @@ impl Chat {
             model_keys: Vec::new(),
             commands: Vec::new(),
             plugin_commands: Vec::new(),
+            ext,
+            auto_run: false,
+            auto_runs: HashMap::new(),
+            panel: std::sync::Mutex::new(None),
             dialog: None,
             dialog_scroll: 0,
             slash: false,
@@ -2906,8 +3053,14 @@ impl Chat {
     }
 
     fn dock(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
-        // Background jobs first: what the session is running, then the agents.
-        let mut rows = self.job_rows(doc, width);
+        // The plugins' panel, then background jobs (what the session is
+        // running), then the agents.
+        let mut rows: Vec<(Row, Option<String>)> = self
+            .panel_rows(doc, width)
+            .into_iter()
+            .map(|row| (row, None))
+            .collect();
+        rows.extend(self.job_rows(doc, width));
         let mut agents = Vec::new();
         for segment in self.agent_rows(doc) {
             let Segment::Agent {
@@ -3083,11 +3236,47 @@ impl Chat {
             self.send();
             self.editor.insert(&draft);
         }
+        self.tell_plugins(doc, &result, cancelled);
         // A stop leaves the notes for the next run, which reads them first.
         if !cancelled {
             self.wake_jobs();
             // Heavy and now quiet: write the next compaction ahead of time.
             self.precompute_idle(doc);
+        }
+    }
+
+    /// Tell the plugins how a run of `doc` ended; one may start the next.
+    /// Only a run that finished well, with nothing else waiting, continues.
+    fn tell_plugins(&mut self, doc: DocId, result: &Result<Run, AiError>, cancelled: bool) {
+        let auto = std::mem::take(&mut self.auto_run);
+        let count = self.auto_runs.entry(doc).or_default();
+        *count = if auto { *count + 1 } else { 0 };
+        let count = *count;
+        let outcome = match result {
+            Ok(_) => "done",
+            Err(_) if cancelled => "stopped",
+            Err(_) => "error",
+        };
+        let (turns, tokens) = match result {
+            Ok(run) => (run.turns, run.usage.input + run.usage.output),
+            Err(_) => (0, 0),
+        };
+        let can = outcome == "done" && !self.clock.generating() && count < MAX_AUTO_RUNS;
+        let mut extra = serde_json::Map::new();
+        extra.insert("outcome".into(), outcome.into());
+        extra.insert("turns".into(), turns.into());
+        extra.insert("tokens".into(), tokens.into());
+        extra.insert("auto".into(), auto.into());
+        extra.insert("can_continue".into(), can.into());
+        let ctx = plugin_ctx(&self.session_key(doc), extra);
+        let next = self.ext.lock().settled(&ctx);
+        self.stale_panel();
+        if let Some(next) = next.filter(|_| can) {
+            self.plugin_run(doc, next, true);
+        } else if count >= MAX_AUTO_RUNS {
+            self.notice = Some(format!(
+                "plugins ran {MAX_AUTO_RUNS} times in a row · stopped"
+            ));
         }
     }
 
@@ -3339,7 +3528,7 @@ impl Chat {
         }
     }
 
-    /// Switch to the model and thinking session \`doc\` last used, if it saved
+    /// Switch to the model and thinking session `doc` last used, if it saved
     /// any (a new session keeps the current ones).
     fn restore_model(&mut self, doc: DocId) {
         let saved = std::fs::read_to_string(self.model_path(doc))
@@ -3727,15 +3916,125 @@ impl Chat {
         let Some(command) = self.plugin_commands.get(index).cloned() else {
             return;
         };
-        match self.client.command(&command.name, args) {
-            Some(dialog) => {
-                self.dialog = Some(dialog);
-                self.dialog_scroll = 0;
-            }
-            None => {
-                self.notice = Some(format!("/{}: nothing to show", command.name));
-            }
+        let doc = self.client.app().selected().map(|doc| doc.id);
+        let ctx = doc.map_or_else(String::new, |doc| {
+            plugin_ctx(&self.session_key(doc), serde_json::Map::new())
+        });
+        let reply = self.ext.lock().command_in(&command.name, args, &ctx);
+        self.stale_panel();
+        let Some(mut dialog) = reply else {
+            self.notice = Some(format!("/{}: nothing to show", command.name));
+            return;
+        };
+        if let (Some(next), Some(doc)) = (dialog.send.take(), doc) {
+            self.plugin_run(doc, next, false);
         }
+        if !dialog.lines.is_empty() {
+            self.dialog = Some(dialog);
+            self.dialog_scroll = 0;
+        }
+    }
+
+    /// The session as plugins know it: its project and id, so two projects'
+    /// sessions never share a plugin's notes.
+    fn session_key(&self, doc: DocId) -> String {
+        let project = self
+            .project
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("{project}#{doc}")
+    }
+
+    /// Start a run of `doc` a plugin asked for (`auto`: on its own, after a
+    /// run settled; else for a command the user ran). The transcript shows
+    /// its note, not the prompt. A session that is answering reads the
+    /// prompt after its current step instead.
+    fn plugin_run(&mut self, doc: DocId, next: shroom_core::Continue, auto: bool) {
+        if self.clock.generating() {
+            match &self.steer {
+                Some(inbox) if self.live_doc == Some(doc) => {
+                    if let Ok(mut queue) = inbox.lock() {
+                        queue.push(next.prompt);
+                    }
+                }
+                _ => self.notice = Some("still answering · try again when it is done".into()),
+            }
+            return;
+        }
+        let mut messages = match self.conversations.get(&doc) {
+            Some(messages) => messages.clone(),
+            None => self
+                .load_conversation(doc)
+                .unwrap_or_else(|| history(&self.client.view().transcript)),
+        };
+        self.take_precompacted(doc, &mut messages);
+        match messages.last_mut() {
+            Some(last) if last.role == shroom_ai::Role::User => {
+                last.content.push(shroom_ai::Content::Text {
+                    text: format!("\n\n{}", next.prompt),
+                });
+            }
+            _ => messages.push(Message::user(next.prompt)),
+        }
+        let note = Segment::Note {
+            title: if next.note.trim().is_empty() {
+                "a plugin continues".into()
+            } else {
+                next.note
+            },
+            summary: String::new(),
+        };
+        let mark = git::Mark::new("", self.body_len(doc), messages.len());
+        self.failed = None;
+        self.auto_run = auto;
+        if self.launch(doc, messages, mark) {
+            self.live = vec![note];
+        }
+    }
+
+    /// Ask the plugins for their panel on the next frame (their state moved).
+    fn stale_panel(&self) {
+        *self.panel.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    /// The panel plugins keep above the message box for `doc`: one row a
+    /// line, its leading mark in the accent, what follows a " · " dimmed.
+    fn panel_rows(&self, doc: DocId, width: usize) -> Vec<Row> {
+        let mut cache = self.panel.lock().unwrap_or_else(|err| err.into_inner());
+        let fresh = cache.as_ref().is_some_and(|(at_doc, at, _)| {
+            *at_doc == doc && at.elapsed() < std::time::Duration::from_millis(250)
+        });
+        if !fresh && let Some(mut ext) = self.ext.try_lock() {
+            let ctx = plugin_ctx(&self.session_key(doc), serde_json::Map::new());
+            *cache = Some((doc, std::time::Instant::now(), ext.panel(&ctx)));
+        }
+        let lines = match cache.as_ref() {
+            Some((at_doc, _, lines)) if *at_doc == doc => lines.clone(),
+            _ => Vec::new(),
+        };
+        lines
+            .iter()
+            .map(|line| {
+                let line = layout::clip(line, width);
+                let (head, tail) = match line.find(" · ") {
+                    Some(at) => (&line[..at], &line[at..]),
+                    None => (line.as_str(), ""),
+                };
+                let mut row = Row::new();
+                match head.split_once(' ') {
+                    Some((mark, rest)) if !mark.chars().any(char::is_alphanumeric) => {
+                        row.push(run(format!("{mark} "), ACCENT));
+                        row.push(run(rest.to_string(), TEXT));
+                    }
+                    _ => row.push(run(head.to_string(), TEXT)),
+                }
+                if !tail.is_empty() {
+                    row.push(run(tail.to_string(), DIM));
+                }
+                row
+            })
+            .collect()
     }
 
     /// The one menu: ctrl+p anywhere, `/` at the start of an empty box.
@@ -5050,12 +5349,48 @@ impl Chat {
     }
 
     /// Hand `messages` to the worker as a run of `doc`; false if it is gone.
-    fn launch(&mut self, doc: DocId, messages: Vec<Message>, mark: git::Mark) -> bool {
+    fn launch(&mut self, doc: DocId, mut messages: Vec<Message>, mark: git::Mark) -> bool {
         let model = match self.entry().and_then(Entry::model) {
             Some(model) => model,
             None => fallback_model(&self.settings.model),
         };
         self.save_session_model(doc);
+        let session = self.session_key(doc);
+        // What the plugins want the model to keep in mind, with this turn's
+        // message (never the system prompt: its cache stays warm).
+        let reminders = self
+            .ext
+            .lock()
+            .remind(&plugin_ctx(&session, serde_json::Map::new()));
+        if !reminders.is_empty() {
+            let text = reminders.join("\n\n");
+            match messages.last_mut() {
+                Some(last) if last.role == shroom_ai::Role::User => {
+                    last.content.push(shroom_ai::Content::Text {
+                        text: format!("\n\n{text}"),
+                    });
+                }
+                _ => messages.push(Message::user(text)),
+            }
+        }
+        let functions = self.ext.lock().functions();
+        let plugins = (!functions.is_empty()).then(|| {
+            let names = functions
+                .iter()
+                .flat_map(|functions| functions.names.iter().map(|name| intern(name)))
+                .collect();
+            let docs = functions
+                .iter()
+                .map(|functions| functions.docs.trim())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let tools = PluginTools {
+                ext: self.ext.clone(),
+                names,
+                session,
+            };
+            (Arc::new(tools) as Arc<dyn shroom_js::Host>, docs)
+        });
         let cancel = CancellationToken::new();
         let inbox = Inbox::default();
         let job = Job {
@@ -5070,6 +5405,7 @@ impl Chat {
             inbox: inbox.clone(),
             catalog: self.catalog.clone(),
             checkpoint: (self.checkpoints(doc), mark),
+            plugins,
         };
         if self.worker.jobs.send(job).is_err() {
             self.notice = Some("agent thread stopped · restart the app".into());
@@ -7150,7 +7486,9 @@ mod tests {
 mod motion_tests {
     use std::time::{Duration, Instant};
 
-    use super::{Chat, Frame, Key, Mods};
+    use std::sync::Arc;
+
+    use super::{Chat, Frame, Hosts, Key, Mods, intern, plugin_ctx, plugin_reply};
     use crate::NIGHT;
     use shroom_core::Action;
 
@@ -7633,6 +7971,57 @@ mod motion_tests {
             "folded once done: {all}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_functions_answer_through_one_host() {
+        struct One(&'static str);
+        impl shroom_js::Host for One {
+            fn names(&self) -> &[&'static str] {
+                std::slice::from_ref(&self.0)
+            }
+            fn call<'a>(
+                &'a self,
+                name: &'a str,
+                _args: Vec<serde_json::Value>,
+            ) -> shroom_js::HostFuture<'a> {
+                Box::pin(async move { Ok((serde_json::json!(self.0), name.to_string())) })
+            }
+        }
+        let hosts = Hosts::new(vec![
+            Arc::new(One("agents.run")),
+            Arc::new(One("tasks.list")),
+            Arc::new(One("agents.run")),
+        ]);
+        assert_eq!(shroom_js::Host::names(&hosts), ["agents.run", "tasks.list"]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reply = runtime.block_on(shroom_js::Host::call(&hosts, "tasks.list", vec![]));
+        assert_eq!(
+            reply,
+            Ok((serde_json::json!("tasks.list"), "tasks.list".into()))
+        );
+        assert!(
+            runtime
+                .block_on(shroom_js::Host::call(&hosts, "nope", vec![]))
+                .is_err()
+        );
+        assert!(std::ptr::eq(intern("tasks.x"), intern("tasks.x")));
+
+        assert_eq!(
+            plugin_reply("t", br#"{"ok":[1,2],"text":"2 tasks"}"#),
+            Ok((serde_json::json!([1, 2]), "2 tasks".into()))
+        );
+        assert_eq!(
+            plugin_reply("t", br#"{"error":"no task #9"}"#),
+            Err("no task #9".into())
+        );
+        assert!(plugin_reply("t", b"garbage").is_err());
+        let ctx: serde_json::Value =
+            serde_json::from_str(&plugin_ctx("p#1", Default::default())).unwrap();
+        assert_eq!(ctx["session"], "p#1");
+        assert!(ctx["now"].as_u64().unwrap() > 0);
     }
 
     #[test]

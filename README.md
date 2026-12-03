@@ -41,9 +41,25 @@ A plugin can also add commands to the one menu (the `/` and ctrl+p list):
 
 - shroom_commands() -> [{"name": "demo", "about": "Open a card"}]: asked once,
   when the plugin starts. `/demo` then runs it, from the box or from the menu.
-- shroom_command({"name": "demo", "args": "..."}) -> {"title": "demo", "lines":
-  ["..."]}: the card to put on screen, over everything, closed with esc. An
-  empty reply shows nothing.
+- shroom_command({"name": "demo", "args": "...", "ctx": {...}}) -> {"title":
+  "demo", "lines": ["..."], "send"?: {"prompt", "note"}}: the card to put on
+  screen, over everything, closed with esc (none without lines). `send` starts
+  a run with that prompt; the transcript shows the note. An empty reply shows
+  nothing.
+
+And it can work with the model. Every hook below gets a ctx: {"session":
+"<project>#<id>", "now": unix ms}, so a plugin keeps each session apart:
+
+- shroom_functions() -> {"docs", "names": ["tasks.create", ...]}: functions
+  the model may call from its js tool (`await tasks.create(...)`), taught by
+  docs. Asked once, when the plugin starts.
+- shroom_call({"name", "args": [...], "ctx"}) -> {"ok": value, "text": "log
+  line"} or {"error": "..."}: one call (2 s at most).
+- shroom_remind(ctx) -> {"text"}: added to the message that starts a run.
+- shroom_settled(ctx + {"outcome": "done" | "stopped" | "error", "turns",
+  "tokens", "auto", "can_continue"}) -> {"prompt", "note"}: a run ended; a
+  prompt starts the next one (only after "done", never more than 100 in a row).
+- shroom_panel(ctx) -> {"lines": [...]}: rows above the message box.
 
 State carries over rebuilds and restarts through two more optional exports:
 
@@ -57,6 +73,13 @@ State carries over rebuilds and restarts through two more optional exports:
 
 It lives in extensions/state/<name>.json (written atomically), so a plugin can
 also be removed and put back without losing it.
+
+shroom's own extensions, **tasks** (a task list the model keeps, `/tasks`)
+and **goal** (`/goal <objective>`: the model works run after run until it
+proves the goal done), are in [extensions](extensions), with a small SDK:
+`cd extensions && ./build.sh` builds and installs them (bun). To drive a
+plugin through these hooks from a script, see
+`cargo run -p shroom-ext --example probe`.
 
 A worked example is in [crates/ext/samples/assemblyscript](crates/ext/samples/assemblyscript):
 it appends a line to the transcript every frame, counts actions, and migrates
