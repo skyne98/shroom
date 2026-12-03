@@ -318,7 +318,10 @@ impl State {
     }
 
     /// Emit the buffered table: padded columns, bold header, one rule under it.
-    /// Too wide for the pane: the widest column shrinks and cells end in `…`.
+    /// Too wide for the pane: the widest column narrows (to its longest word
+    /// first, past it only when nothing else gives) and cells wrap inside
+    /// their column, so nothing is cut. Once a row wraps, faint rules part
+    /// the rows so each one still reads as one.
     fn table_blocks(&mut self, width: usize) {
         let mut rows = std::mem::take(&mut self.rows);
         // A header with no text (`| | |`): drop it and its rule.
@@ -339,55 +342,95 @@ impl State {
             }
         }
         let room = width.saturating_sub(self.indent + 2 * self.quote + 3 * (columns - 1));
-        // ponytail: shrinks one column at a time, fine for any table a chat holds.
-        while widths.iter().sum::<usize>() > room {
-            let widest = (0..columns)
-                .max_by_key(|&column| widths[column])
-                .unwrap_or(0);
-            if widths[widest] <= 3 {
-                break;
+        // A column's longest word: narrower than that, words break mid-way.
+        let mut words = vec![1; columns];
+        for row in &rows {
+            for (column, cell) in row.iter().enumerate() {
+                let longest = cell.split_whitespace().map(str::width).max().unwrap_or(0);
+                words[column] = words[column].max(longest);
             }
-            widths[widest] -= 1;
+        }
+        // ponytail: shrinks one column at a time, fine for any table a chat holds.
+        for floor in [Some(&words), None] {
+            while widths.iter().sum::<usize>() > room {
+                let widest = (0..columns)
+                    .filter(|&column| {
+                        let least = floor.map_or(3, |words| words[column].max(3));
+                        widths[column] > least
+                    })
+                    .max_by_key(|&column| widths[column]);
+                let Some(widest) = widest else { break };
+                widths[widest] -= 1;
+            }
         }
         let dim = |text: &str| Span {
             ink: Ink::Dim,
             text: text.into(),
         };
-        for (index, row) in rows.iter().enumerate() {
-            let mut spans = Vec::with_capacity(columns * 2);
-            for (column, &cell_width) in widths.iter().enumerate() {
-                if column > 0 {
-                    spans.push(dim(" │ "));
-                }
-                let cell = fit(row.get(column).map_or("", String::as_str), cell_width);
-                let gap = " ".repeat(cell_width.saturating_sub(cell.width()));
-                let right = self.aligns.get(column) == Some(&Alignment::Right);
-                let text = if right {
-                    format!("{gap}{cell}")
-                } else {
-                    format!("{cell}{gap}")
-                };
-                let ink = if index == 0 && !headless {
-                    Ink::Bold
-                } else {
-                    Ink::Plain
-                };
-                spans.push(Span { ink, text });
-            }
-            let spans = self.quoted(spans);
-            self.blocks.push(Block {
-                indent: self.indent,
-                spans,
-                code: false,
-                mono: true,
-            });
-            if index == 0 && !headless {
-                let rule = widths
+        // Each row's cells, wrapped to their column.
+        let wrapped: Vec<Vec<Vec<String>>> = rows
+            .iter()
+            .map(|row| {
+                widths
                     .iter()
-                    .map(|&w| "─".repeat(w))
-                    .collect::<Vec<_>>()
-                    .join("─┼─");
-                let spans = self.quoted(vec![dim(&rule)]);
+                    .enumerate()
+                    .map(|(column, &cell_width)| {
+                        wrap(row.get(column).map_or("", String::as_str), cell_width)
+                    })
+                    .collect()
+            })
+            .collect();
+        let body = usize::from(!headless);
+        let parted = wrapped
+            .iter()
+            .skip(body)
+            .any(|cells| cells.iter().any(|lines| lines.len() > 1));
+        let rule = |cross: &str| {
+            widths
+                .iter()
+                .map(|&w| "─".repeat(w))
+                .collect::<Vec<_>>()
+                .join(cross)
+        };
+        for (index, cells) in wrapped.iter().enumerate() {
+            let header = index == 0 && !headless;
+            if parted && index > body {
+                let spans = self.quoted(vec![dim(&rule("─┼─"))]);
+                self.blocks.push(Block {
+                    indent: self.indent,
+                    spans,
+                    code: false,
+                    mono: true,
+                });
+            }
+            let height = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            for line in 0..height {
+                let mut spans = Vec::with_capacity(columns * 2);
+                for (column, &cell_width) in widths.iter().enumerate() {
+                    if column > 0 {
+                        spans.push(dim(" │ "));
+                    }
+                    let cell = cells[column].get(line).map_or("", String::as_str);
+                    let gap = " ".repeat(cell_width.saturating_sub(cell.width()));
+                    let right = self.aligns.get(column) == Some(&Alignment::Right);
+                    let text = if right {
+                        format!("{gap}{cell}")
+                    } else {
+                        format!("{cell}{gap}")
+                    };
+                    let ink = if header { Ink::Bold } else { Ink::Plain };
+                    spans.push(Span { ink, text });
+                }
+                let spans = self.quoted(spans);
+                self.blocks.push(Block {
+                    indent: self.indent,
+                    spans,
+                    code: false,
+                    mono: true,
+                });
+            }
+            if header {
+                let spans = self.quoted(vec![dim(&rule("─┼─"))]);
                 self.blocks.push(Block {
                     indent: self.indent,
                     spans,
@@ -479,23 +522,36 @@ pub fn last_code_block(markdown: &str) -> Option<String> {
     last.map(|code| code.trim_end_matches('\n').to_string())
 }
 
-/// Cut `text` to `width` columns, ending in `…` when it had to cut.
-fn fit(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
+/// `text` as lines at most `width` cells wide: broken between words, and
+/// inside a word only when it alone is wider.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let gap = usize::from(!line.is_empty());
+        if line.width() + gap + word.width() <= width {
+            if gap > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
         }
-        used += w;
-        out.push(ch);
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        // Too long for a line of its own: in pieces.
+        for ch in word.chars() {
+            if line.width() + ch.width().unwrap_or(0) > width && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.push(ch);
+        }
     }
-    out.push('…');
-    out
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -550,6 +606,39 @@ mod tests {
             super::last_code_block("x\n```\none\n```\n```py\ntwo\n```").as_deref(),
             Some("two")
         );
+    }
+
+    #[test]
+    fn a_narrow_table_wraps_its_cells_and_keeps_every_word() {
+        let source = "| Key | What it does |\n|---|---|\n| ctrl+o | shows or folds the reasoning and every tool call |\n| f1 | help |\n";
+        let lines: Vec<String> = super::render(source, 30)
+            .into_iter()
+            .filter(|block| !block.spans.is_empty())
+            .map(|block| block.spans.into_iter().map(|span| span.text).collect())
+            .collect();
+        for line in &lines {
+            assert!(line.width() <= 30, "{line:?} in {lines:#?}");
+            assert!(!line.contains('…'), "nothing cut: {lines:#?}");
+        }
+        let all = lines.join(" ");
+        for word in ["reasoning", "every", "tool", "call", "help", "ctrl+o"] {
+            assert!(all.contains(word), "{word} kept: {lines:#?}");
+        }
+        // Rows wrap, so a faint rule parts them: header rule plus one.
+        let rules = lines.iter().filter(|line| line.contains('┼')).count();
+        assert_eq!(rules, 2, "{lines:#?}");
+        // Words stay whole: the key column never breaks "ctrl+o".
+        assert!(
+            lines.iter().any(|line| line.starts_with("ctrl+o")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn wrap_breaks_between_words_then_inside_long_ones() {
+        assert_eq!(super::wrap("a bc def", 4), ["a bc", "def"]);
+        assert_eq!(super::wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(super::wrap("", 3), [""]);
     }
 
     #[test]
