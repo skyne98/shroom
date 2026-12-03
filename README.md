@@ -146,6 +146,10 @@ targets:
   a click opens that step alone (another click on its `▾` header folds it
   back), and the pointer anywhere in the opened step lifts its header.
   ctrl+o opens every step;
+- in an opened step each tool call shows what it returned, compactly: the
+  first line of its output and how many more lines there are (`⎿ test a ... ok
+  +40 lines`). A click on the call or that line shows all of it, up to 40
+  lines with the middle cut out of longer ones; another click folds it back;
 - a code panel lights its `copy` button from anywhere over the block; clicking
   the head copies the code (the terminal sends it as OSC 52, so it works over
   ssh), clicking the code itself selects a line;

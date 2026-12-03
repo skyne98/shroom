@@ -176,6 +176,41 @@ pub const AGENT: &str = "◆ ";
 pub const IMAGE: &str = "▣ ";
 pub const CHANGES: &str = "✎ ";
 
+/// A call's output as the fifth field of its `⎿ ` line: one line, its
+/// line breaks, tabs and backslashes escaped.
+pub fn escape_output(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The output [`escape_output`] stored.
+pub fn unescape_output(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn classify(line: &str) -> Line {
     for (prefix, role) in [
         (THINK, Role::Thinking),

@@ -1221,7 +1221,7 @@ fn job_segment(note: &str) -> Segment {
 }
 
 /// One call line of the stored body.
-fn call_line(call: &shroom_js::Call, started: std::time::Instant) -> String {
+fn call_line(call: &shroom_js::Call, started: std::time::Instant, output: bool) -> String {
     let (mark, info) = match (call.running, call.ok) {
         (true, _) => (
             "…",
@@ -1230,8 +1230,14 @@ fn call_line(call: &shroom_js::Call, started: std::time::Instant) -> String {
         (false, true) => ("✓", call.info.clone()),
         (false, false) => ("✗", call.info.clone()),
     };
+    // Its output last: older bodies have no fifth field, and show none.
+    let output = if !output || call.running || call.output.is_empty() {
+        String::new()
+    } else {
+        format!("\t{}", crate::escape_output(&call.output))
+    };
     format!(
-        "{}{mark}\t{}\t{}\t{}\n",
+        "{}{mark}\t{}\t{}\t{}{output}\n",
         crate::CALL,
         field(&call.verb),
         field(&call.target),
@@ -1260,8 +1266,9 @@ fn serialize(segments: &[Segment]) -> String {
                     field(status),
                     field(activity)
                 ));
+                // A subagent's calls are its own; their output stays there.
                 for (call, started) in calls {
-                    out.push_str(&call_line(call, *started));
+                    out.push_str(&call_line(call, *started, false));
                 }
             }
             Segment::Thinking(text) => {
@@ -1304,7 +1311,7 @@ fn serialize(segments: &[Segment]) -> String {
                     field(summary)
                 ));
                 for (call, started) in calls {
-                    out.push_str(&call_line(call, *started));
+                    out.push_str(&call_line(call, *started, true));
                 }
             }
         }
@@ -1527,6 +1534,9 @@ enum Hit {
     Open(PathBuf),
     /// A folded run of finished work: a click opens or closes it.
     Unfold(usize),
+    /// A tool call's row or its output's gist: a click opens or folds its
+    /// whole output.
+    Output(usize),
     /// A queued steering message: a click drops it from the queue.
     Unqueue(String),
     /// A running job's dock row: a click opens its log, or on the × at its
@@ -1770,6 +1780,8 @@ pub struct Chat {
     /// Steps folded or opened by a click (true = open), per doc; what is not
     /// there follows ctrl+o.
     unfolded: HashMap<DocId, std::collections::HashMap<usize, bool>>,
+    /// Tool calls whose whole output is open, per doc (by line index).
+    outputs: HashMap<DocId, std::collections::HashSet<usize>>,
     /// The session being renamed, and whether to go back to the session
     /// list afterwards.
     renaming: Option<(DocId, bool)>,
@@ -1958,6 +1970,7 @@ impl Chat {
             column: COLUMN,
             window_cols: 0,
             unfolded: HashMap::new(),
+            outputs: HashMap::new(),
             renaming: None,
             wheel_rest: 0.0,
             wheel_mode: Mode::Chat,
@@ -2409,7 +2422,12 @@ impl Chat {
             return None;
         }
         if let Some(
-            Hit::Copy(_) | Hit::Unfold(_) | Hit::Unqueue(_) | Hit::Job(_) | Hit::Starter(_),
+            Hit::Copy(_)
+            | Hit::Unfold(_)
+            | Hit::Output(_)
+            | Hit::Unqueue(_)
+            | Hit::Job(_)
+            | Hit::Starter(_),
         ) = self.hits.get(row).and_then(Option::as_ref)
         {
             return Some(row);
@@ -2847,6 +2865,10 @@ impl Chat {
                 self.cache = None;
                 // Rows below the fold move: the selection would land on others.
                 self.picked = None;
+                return Outcome::Redraw;
+            }
+            Some(Hit::Output(key)) => {
+                self.toggle_output(key, row);
                 return Outcome::Redraw;
             }
             None if self.mode == Mode::Chat && row < self.viewport => {
@@ -3631,6 +3653,31 @@ impl Chat {
 
     /// Start a step folding or opening by a click on its header at screen
     /// `row`: the header stays there, the body unrolls or rolls up under it.
+    /// Opens a call's whole output under its row, or folds it back to one
+    /// line; the call's row stays where it is on screen.
+    fn toggle_output(&mut self, key: usize, row: usize) {
+        let doc = self.viewed_doc();
+        let open = self.outputs.entry(doc).or_default();
+        if !open.remove(&key) {
+            open.insert(key);
+        }
+        // The row clicked may be the gist under the call: pin the call's row.
+        let head = self
+            .hits
+            .get(row.saturating_sub(1))
+            .and_then(Option::as_ref)
+            .is_some_and(|hit| matches!(hit, Hit::Output(k) if *k == key));
+        self.folding = None;
+        self.pin = Some(Pin {
+            doc: self.client.app().selected().map(|doc| doc.id),
+            key,
+            row: if head { row - 1 } else { row },
+            scroll: None,
+        });
+        self.cache = None;
+        self.picked = None;
+    }
+
     fn fold_step(&mut self, key: usize, open: bool, row: usize) {
         let doc = self.client.app().selected().map(|doc| doc.id);
         self.pin = Some(Pin {
@@ -6015,6 +6062,7 @@ impl Chat {
                     layout::Fold {
                         all: self.settings.details,
                         open: self.unfolded.get(&viewed_doc),
+                        outputs: self.outputs.get(&viewed_doc),
                         base: 0,
                     },
                 ),
@@ -6110,6 +6158,7 @@ impl Chat {
             let fold = layout::Fold {
                 all: self.settings.details,
                 open: self.unfolded.get(&viewed.unwrap_or(0)),
+                outputs: self.outputs.get(&viewed.unwrap_or(0)),
                 // A turn in flight takes its keys after the stored lines, so a
                 // click on one of its steps cannot open a stored step.
                 base: view.transcript.len(),
@@ -6416,6 +6465,17 @@ impl Chat {
                     hits[pad + row - start] = Some(Hit::Unfold(key));
                 }
             }
+            // A call's row and its output's first row open its whole output.
+            let calls = cache.laid.outputs.iter().copied().chain(
+                tail.outputs
+                    .iter()
+                    .map(|&(row, key)| (stored + gap + row, key)),
+            );
+            for (row, key) in calls {
+                if (start..end).contains(&row) {
+                    hits[pad + row - start] = Some(Hit::Output(key));
+                }
+            }
             // The pointer's target: a folded run lifts its mark into the
             // accent, a code panel lights its copy button. A row that no
             // longer does anything (it moved under the pointer) lets go.
@@ -6423,6 +6483,20 @@ impl Chat {
                 Some(Hit::Unfold(_)) => {
                     if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
                         layout::hover_row(row);
+                    }
+                }
+                // The call and its output light together: they are one target.
+                Some(Hit::Output(key)) => {
+                    for at in [self.hovered, self.hovered.map(|row| row + 1)]
+                        .into_iter()
+                        .flatten()
+                        .chain(self.hovered.and_then(|row| row.checked_sub(1)))
+                    {
+                        if matches!(hits.get(at), Some(Some(Hit::Output(k))) if *k == key)
+                            && let Some(row) = screen.get_mut(at)
+                        {
+                            layout::hover_call(row);
+                        }
                     }
                 }
                 Some(Hit::Copy(copy)) => {
@@ -6548,6 +6622,7 @@ impl Chat {
                     Hit::Copy(_)
                     | Hit::Open(_)
                     | Hit::Unfold(_)
+                    | Hit::Output(_)
                     | Hit::Unqueue(_)
                     | Hit::Job(_)
                     | Hit::Starter(_),
@@ -7230,6 +7305,17 @@ impl Chat {
                         "click opens the step · ctrl+o all"
                     });
                 }
+                Some(Hit::Output(key)) if self.pointer == self.hovered => {
+                    let open = self
+                        .outputs
+                        .get(&self.viewed_doc())
+                        .is_some_and(|open| open.contains(&key));
+                    items.push(if open {
+                        "click folds the output"
+                    } else {
+                        "click shows the whole output"
+                    });
+                }
                 // The button lights from the whole block; only its head copies.
                 Some(Hit::Copy(_)) if self.pointer == self.hovered => {
                     items.push("click copies the code");
@@ -7321,6 +7407,7 @@ mod tests {
                             target: "Cargo.toml".into(),
                             info: "36 lines".into(),
                             ok: true,
+                            output: "[package]\nname = \"shroom\"".into(),
                         },
                         std::time::Instant::now(),
                     ),
@@ -7332,6 +7419,7 @@ mod tests {
                             target: "cargo test\t-q".into(),
                             info: "exit 1".into(),
                             ok: false,
+                            output: String::new(),
                         },
                         std::time::Instant::now(),
                     ),
@@ -7879,6 +7967,55 @@ mod tests {
             rows[top..top + 3],
             "folded again in place"
         );
+    }
+
+    #[test]
+    fn a_click_on_a_call_opens_its_whole_output() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&sample())
+        );
+        let (chat, _dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let text = |chat: &mut super::Chat| -> Vec<String> {
+            let frame = chat.frame(80, 24);
+            frame
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+                .collect()
+        };
+        let rows = text(&mut chat);
+        let at = rows
+            .iter()
+            .position(|r| r.starts_with("  ▸ read config"))
+            .expect("folded");
+        chat.click(at, 4, 1, super::Mods::default());
+        let rows = text(&mut chat);
+        let call = rows
+            .iter()
+            .position(|r| r.contains("read  Cargo.toml"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[call + 1].contains("⎿ [package]") && rows[call + 1].contains("+1 line"),
+            "one line of what it read: {rows:#?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("name = ")));
+        // A click on the gist opens it all.
+        chat.click(call + 1, 8, 1, super::Mods::default());
+        let rows = text(&mut chat);
+        let call = rows
+            .iter()
+            .position(|r| r.contains("read  Cargo.toml"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rows[call + 2].contains("name = \"shroom\""), "{rows:#?}");
+        // And one on the call folds it again.
+        chat.click(call, 8, 1, super::Mods::default());
+        let rows = text(&mut chat);
+        assert!(!rows.iter().any(|r| r.contains("name = ")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("+1 line")), "{rows:#?}");
     }
 
     #[test]
@@ -8692,6 +8829,7 @@ mod motion_tests {
             target: "ls".into(),
             info: String::new(),
             ok: true,
+            output: String::new(),
         }));
         let super::Segment::Program { calls, .. } = &chat.live[0] else {
             panic!("program first");
@@ -8735,6 +8873,7 @@ mod motion_tests {
             target: format!("step {id}"),
             info: if running { String::new() } else { "ok".into() },
             ok: true,
+            output: String::new(),
         })
     }
 

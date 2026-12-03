@@ -77,6 +77,9 @@ pub struct Call {
     /// Short result: "412 lines", "+3 −1", "✓ 1.2s", or the error.
     pub info: String,
     pub ok: bool,
+    /// What it returned, for the user to open under its row: a few dozen
+    /// lines at most (head and tail), empty when it returned nothing.
+    pub output: String,
 }
 
 /// What the model gets back, plus totals for the log.
@@ -580,6 +583,7 @@ async fn dispatch(
         target: target.clone(),
         info: String::new(),
         ok: true,
+        output: String::new(),
     });
     let (result, short) = if host.is_none() && name.starts_with("jobs.") {
         (env.jobs.call(name, &args).await, None)
@@ -594,9 +598,15 @@ async fn dispatch(
     {
         env.show(id, &file);
     }
-    let (answer, info, ok) = match result {
-        Ok((value, info)) => (json!({ "value": value }), info, true),
-        Err(err) => (json!({ "error": err }), short.unwrap_or(err), false),
+    let (answer, info, ok, output) = match result {
+        Ok((value, info)) => {
+            let output = preview(&value);
+            (json!({ "value": value }), info, true, output)
+        }
+        Err(err) => {
+            let output = preview_text(&err);
+            (json!({ "error": err }), short.unwrap_or(err), false, output)
+        }
     };
     let call = Call {
         id,
@@ -605,6 +615,7 @@ async fn dispatch(
         target,
         info: one_line(&info),
         ok,
+        output,
     };
     if let Ok(mut done) = env.done.lock() {
         done.push(call.clone());
@@ -2361,6 +2372,113 @@ fn not_found(text: &str, old: &str, file: &str) -> String {
     }
 }
 
+/// `text` without what would act on a terminal instead of showing:
+/// colour codes and other escapes, control characters. Tabs become spaces.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek() {
+                // CSI: parameters, then one final byte in @..~.
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ESC \.
+                Some(']') => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '\u{7}' {
+                            break;
+                        }
+                        if ch == '\u{1b}' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            },
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Lines of a call's output the user can open under its row.
+pub const PREVIEW_LINES: usize = 40;
+/// Characters kept of each of those lines.
+const PREVIEW_WIDTH: usize = 200;
+/// Characters kept of the whole output.
+const PREVIEW_CHARS: usize = 4_000;
+
+/// A call's result as the user reads it: an sh's output and errors, a
+/// read's text, a list one per line, anything else as JSON.
+fn preview(value: &Value) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Object(map) if map.contains_key("out") && map.contains_key("err") => {
+            let part = |key: &str| map.get(key).and_then(Value::as_str).unwrap_or_default();
+            [part("out"), part("err")]
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("image") => {
+            String::new()
+        }
+        Value::Array(items) if items.iter().all(Value::is_string) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    preview_text(&text)
+}
+
+/// `text` cut for the log: its first and last lines when there are many
+/// (errors and summaries sit at the end), each line clipped.
+fn preview_text(text: &str) -> String {
+    let text = printable(text);
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let line = |text: &&str| {
+        let text = text.trim_end();
+        if text.chars().count() > PREVIEW_WIDTH {
+            let cut: String = text.chars().take(PREVIEW_WIDTH).collect();
+            format!("{cut}…")
+        } else {
+            text.to_string()
+        }
+    };
+    let out = if lines.len() <= PREVIEW_LINES {
+        lines.iter().map(line).collect::<Vec<_>>().join("\n")
+    } else {
+        let half = PREVIEW_LINES / 2;
+        let mut out: Vec<String> = lines[..half].iter().map(line).collect();
+        out.push(format!("⋯ {} more lines ⋯", lines.len() - PREVIEW_LINES));
+        out.extend(lines[lines.len() - half..].iter().map(line));
+        out.join("\n")
+    };
+    // Kept in the transcript with every call: a bound on what each costs.
+    if out.chars().count() > PREVIEW_CHARS {
+        let cut: String = out.chars().take(PREVIEW_CHARS).collect();
+        return format!("{cut}…");
+    }
+    out
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2388,6 +2506,21 @@ pub fn clip(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_keeps_a_readable_preview_of_its_output() {
+        let sh = json!({"code": 1, "out": "\u{1b}[31mred\u{1b}[0m\tdone", "err": "boom"});
+        assert_eq!(preview(&sh), "red    done\nboom");
+        assert_eq!(preview(&Value::Null), "");
+        assert_eq!(preview(&json!(["a", "b/"])), "a\nb/");
+        assert_eq!(preview(&json!({"type": "image", "width": 1})), "");
+        let long: String = (0..100).map(|n| format!("line {n}\n")).collect();
+        let cut = preview(&json!(long));
+        assert_eq!(cut.lines().count(), PREVIEW_LINES + 1);
+        assert!(cut.starts_with("line 0\n"));
+        assert!(cut.contains("⋯ 60 more lines ⋯"));
+        assert!(cut.ends_with("line 99"));
+    }
 
     async fn script(code: &str, dir: &Path) -> (Outcome, Vec<Call>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

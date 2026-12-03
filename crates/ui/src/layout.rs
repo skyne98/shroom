@@ -213,6 +213,15 @@ pub fn hover_row(row: &mut Row) {
     }
 }
 
+/// The pointer is over a tool call (or its output's first row): the row on
+/// the hover surface, its text as it was.
+pub fn hover_call(row: &mut Row) {
+    for run in row.iter_mut() {
+        run.paint.bg = Some(NIGHT.surface);
+        run.paint.hover = true;
+    }
+}
+
 /// The pointer is over a code panel's head: its copy button lit, like a
 /// pressed chip.
 pub fn hover_copy(row: &mut Row, cols: Range<usize>) {
@@ -541,6 +550,9 @@ pub struct Laid {
     /// (rows of an opened step's body, row of its ▾ header): the pointer
     /// lights the header from anywhere in the step.
     pub spans: Vec<(Range<usize>, usize)>,
+    /// (row, key) of every call row and its output's first row: a click
+    /// opens or folds that call's whole output.
+    pub outputs: Vec<(usize, usize)>,
     /// Blocks drawn on a card: (rows, columns, kind).
     pub panels: Vec<(Range<usize>, Range<usize>, Panel)>,
     /// (row of each message's first row, its clock as the body stores it).
@@ -563,6 +575,9 @@ pub struct Fold<'a> {
     pub open: Option<&'a std::collections::HashMap<usize, bool>>,
     /// Index of the first line given, in the whole transcript (for keys).
     pub base: usize,
+    /// Calls whose whole output is open (a click), by their line's index;
+    /// every other call shows one line of it.
+    pub outputs: Option<&'a std::collections::HashSet<usize>>,
 }
 
 impl Fold<'_> {
@@ -571,6 +586,10 @@ impl Fold<'_> {
             all: true,
             ..Self::default()
         }
+    }
+
+    fn output_open(&self, key: usize) -> bool {
+        self.outputs.is_some_and(|open| open.contains(&key))
     }
 
     fn opened(&self, key: usize) -> bool {
@@ -608,6 +627,12 @@ impl Laid {
         self.folds.extend(
             other
                 .folds
+                .into_iter()
+                .map(|(row, key)| (row + offset, key)),
+        );
+        self.outputs.extend(
+            other
+                .outputs
                 .into_iter()
                 .map(|(row, key)| (row + offset, key)),
         );
@@ -669,6 +694,8 @@ impl Laid {
             clear && row(picture.row).map(|r| picture.row = r).is_some()
         });
         self.folds
+            .retain_mut(|(at, _)| row(*at).map(|r| *at = r).is_some());
+        self.outputs
             .retain_mut(|(at, _)| row(*at).map(|r| *at = r).is_some());
         self.spans
             .retain_mut(|(rows, head)| match (span(rows), row(*head)) {
@@ -836,6 +863,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 copy,
                 true,
                 false,
+                None,
             );
             anchor(&mut laid, fold.base + blocks[at].0, top);
             at += 1;
@@ -876,7 +904,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 laid.folds.push((laid.rows.len(), key));
                 laid.rows.push(summary_row(lines, &[step], width, "▾ "));
                 let head = laid.rows.len() - 1;
-                laid.rows.extend(step_body(lines, step, width));
+                laid.extend(step_body(lines, step, width, fold));
                 laid.spans.push((head + 1..laid.rows.len(), head));
                 previous = Some(step.2);
                 summary = true;
@@ -892,6 +920,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                     copy,
                     true,
                     false,
+                    Some(fold),
                 );
                 anchor(&mut laid, key, body);
                 summary = false;
@@ -916,6 +945,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 copy,
                 true,
                 false,
+                None,
             );
         }
         if let Some(block) = current {
@@ -928,6 +958,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 copy,
                 false,
                 true,
+                Some(fold),
             );
         }
         at = end;
@@ -938,7 +969,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
 /// An opened step's body, under its ▾ header: each row on a faint │
 /// gutter. The header already says what the step was and what it cost,
 /// so a program's or subagent's own title row is left out.
-fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Row> {
+fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize, fold: Fold) -> Laid {
     let (start, end, role) = step;
     let group = &lines[start..end];
     if pixels() {
@@ -953,8 +984,9 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
             None,
             true,
             false,
+            Some(fold),
         );
-        return laid.rows;
+        return laid;
     }
     let gutter = || run("│ ", Paint::fg(NIGHT.faint));
     let indent = || run(STEP_INDENT, TEXT);
@@ -971,15 +1003,36 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
                     None,
                 ));
             }
-            return rows;
+            return Laid {
+                rows,
+                ..Laid::default()
+            };
         }
-        Role::Program | Role::Call => program_rows(group, inner, false),
-        Role::Agent => agent_rows(group, inner),
-        _ => return Vec::new(),
+        Role::Program | Role::Call => {
+            program_laid(group, inner, false, Some((fold.base + start, fold)))
+        }
+        Role::Agent => Laid {
+            rows: agent_rows(group, inner),
+            ..Laid::default()
+        },
+        _ => return Laid::default(),
     };
     let titled = matches!(role, Role::Program | Role::Agent) && group[0].role == role;
-    rows.into_iter()
-        .skip(usize::from(titled))
+    let skip = usize::from(titled);
+    let outputs = rows
+        .outputs
+        .iter()
+        .filter_map(|&(row, key)| Some((row.checked_sub(skip)?, key)))
+        .collect();
+    let anchors = rows
+        .anchors
+        .iter()
+        .filter_map(|&(key, row)| Some((key, row.checked_sub(skip)?)))
+        .collect();
+    let rows = rows
+        .rows
+        .into_iter()
+        .skip(skip)
         .map(|mut row| {
             // The rows' own two-column indent (or a subagent's rail) becomes
             // the gutter, so nothing shifts right.
@@ -998,7 +1051,13 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Ro
             row.insert(0, indent());
             row
         })
-        .collect()
+        .collect();
+    Laid {
+        rows,
+        outputs,
+        anchors,
+        ..Laid::default()
+    }
 }
 
 /// Reasoning, programs and subagents: the work behind an answer.
@@ -1041,6 +1100,7 @@ fn block_rows(
     copy: Option<&str>,
     show: bool,
     now: bool,
+    outputs: Option<Fold>,
 ) {
     let group = &lines[start..end];
     // Programs stack tight, and so do agents; an agent after a program
@@ -1060,7 +1120,12 @@ fn block_rows(
     }
     match role {
         Role::Thinking => laid.rows.extend(thinking_rows(group, width, show, now)),
-        Role::Program | Role::Call => laid.rows.extend(program_rows(group, width, now)),
+        Role::Program | Role::Call => laid.extend(program_laid(
+            group,
+            width,
+            now,
+            outputs.map(|fold| (fold.base + start, fold)),
+        )),
         Role::Agent => laid.rows.extend(agent_rows(group, width)),
         Role::Image => {
             for line in group {
@@ -1353,8 +1418,16 @@ const CALLS_SHOWN: usize = 8;
 
 /// A tool program as a dense log: header row, one row per call.
 fn program_rows(lines: &[Line], width: usize, live: bool) -> Vec<Row> {
+    program_laid(lines, width, live, None).rows
+}
+
+/// A program's rows, and with `outputs` (the key of its first line, and
+/// which outputs are open) each finished call's output under it: one line
+/// of it, or all of it once opened.
+fn program_laid(lines: &[Line], width: usize, live: bool, outputs: Option<(usize, Fold)>) -> Laid {
     let error = Paint::fg(NIGHT.error);
     let mut rows = Vec::new();
+    let (mut marks, mut anchors) = (Vec::new(), Vec::new());
     let (head, calls) = match lines.first() {
         Some(line) if line.role == Role::Program => (Some(line), &lines[1..]),
         _ => (None, lines),
@@ -1417,17 +1490,18 @@ fn program_rows(lines: &[Line], width: usize, live: bool) -> Vec<Row> {
             ]);
         }
     }
-    let shown: Vec<Option<&Line>> = if calls.len() > CALLS_SHOWN {
+    let shown: Vec<Option<usize>> = if calls.len() > CALLS_SHOWN {
         let tail = CALLS_SHOWN / 2 - 1;
-        let mut shown: Vec<Option<&Line>> = calls[..CALLS_SHOWN / 2].iter().map(Some).collect();
+        let mut shown: Vec<Option<usize>> = (0..CALLS_SHOWN / 2).map(Some).collect();
         shown.push(None);
-        shown.extend(calls[calls.len() - tail..].iter().map(Some));
+        shown.extend((calls.len() - tail..calls.len()).map(Some));
         shown
     } else {
-        calls.iter().map(Some).collect()
+        (0..calls.len()).map(Some).collect()
     };
-    for call in shown {
-        let Some(call) = call else {
+    let first_call = usize::from(head.is_some());
+    for at in shown {
+        let Some(call) = at.map(|at| &calls[at]) else {
             let hidden = &calls[CALLS_SHOWN / 2..calls.len() - (CALLS_SHOWN / 2 - 1)];
             let failed = hidden
                 .iter()
@@ -1444,12 +1518,19 @@ fn program_rows(lines: &[Line], width: usize, live: bool) -> Vec<Row> {
             )]);
             continue;
         };
-        let mut fields = call.text.splitn(4, '\t');
+        let mut fields = call.text.splitn(5, '\t');
         let mark = fields.next().unwrap_or_default();
         let (ok, running) = (mark != "✗", mark == "…");
         let verb = fields.next().unwrap_or_default();
         let target = fields.next().unwrap_or_default();
         let info = fields.next().unwrap_or_default();
+        let output = crate::unescape_output(fields.next().unwrap_or_default());
+        let key = match (outputs, at) {
+            (Some((first, _)), Some(at)) if !running && !output.is_empty() => {
+                Some(first + first_call + at)
+            }
+            _ => None,
+        };
         // One fixed verb column. Subagent calls drop their `agents.` and
         // take the agent colour: violet always means delegated work.
         let (verb, verb_paint) = match verb.strip_prefix("agents.") {
@@ -1499,19 +1580,93 @@ fn program_rows(lines: &[Line], width: usize, live: bool) -> Vec<Row> {
                 row.push(run(format!("  {info}"), paint.sans()));
             }
             rows.push(row);
-            continue;
+        } else {
+            rows.push(spread(
+                left,
+                vec![run(
+                    info,
+                    match (running, ok) {
+                        (true, _) => RUNNING,
+                        (false, true) => DIM,
+                        (false, false) => error,
+                    },
+                )],
+                width,
+            ));
         }
-        rows.push(spread(
-            left,
-            vec![run(
-                info,
-                match (running, ok) {
-                    (true, _) => RUNNING,
-                    (false, true) => DIM,
-                    (false, false) => error,
-                },
-            )],
+        if let (Some(key), Some((_, fold))) = (key, outputs) {
+            let row = rows.len() - 1;
+            let open = fold.output_open(key);
+            let more = output_rows(&output, ok, open, width);
+            // The call row and its output's first row open and fold it; the
+            // rest of an opened output is text to select.
+            marks.push((row, key));
+            marks.push((row + 1, key));
+            anchors.push((key, row));
+            rows.extend(more);
+        }
+    }
+    Laid {
+        rows,
+        outputs: marks,
+        anchors,
+        ..Laid::default()
+    }
+}
+
+/// A call's output under its row: `⎿ ` and its first line, with how many
+/// more there are; opened, every line it kept. Errors in red.
+fn output_rows(output: &str, ok: bool, open: bool, width: usize) -> Vec<Row> {
+    let paint = if ok {
+        Paint::fg(NIGHT.muted)
+    } else {
+        Paint::fg(NIGHT.error)
+    };
+    let lead = || run("    ⎿ ", Paint::fg(NIGHT.faint));
+    let hang = || run("      ", TEXT);
+    let lines: Vec<&str> = output.lines().collect();
+    let room = width.saturating_sub(6);
+    if !open {
+        let first = lines
+            .iter()
+            .position(|line| !line.trim().is_empty())
+            .unwrap_or(0);
+        let rest = lines.len().saturating_sub(first + 1);
+        let gist = lines.get(first).copied().unwrap_or_default().trim_end();
+        let left = vec![lead()];
+        if rest == 0 && gist.width() <= room {
+            let mut row = left;
+            row.push(run(gist, paint));
+            return vec![row];
+        }
+        let note = if rest == 0 {
+            "…".to_string()
+        } else {
+            format!("+{rest} line{}", if rest == 1 { "" } else { "s" })
+        };
+        let gist = clip(gist, room.saturating_sub(note.width() + 2));
+        let mut row = left;
+        row.push(run(gist, paint));
+        return vec![spread(row, vec![run(note, DIM)], width)];
+    }
+    let mut rows = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let first = if index == 0 {
+            vec![lead()]
+        } else {
+            vec![hang()]
+        };
+        let paint = if line.starts_with("⋯ ") && line.ends_with(" ⋯") {
+            DIM
+        } else {
+            paint
+        };
+        rows.extend(wrap(
+            first,
+            vec![hang()],
+            vec![run(*line, paint)],
             width,
+            None,
         ));
     }
     rows
@@ -2271,6 +2426,69 @@ mod tests {
         rows.iter()
             .map(|row| row.iter().map(|run| run.text.as_str()).collect())
             .collect()
+    }
+
+    /// A call shows its output's first line under it; a click opens all of
+    /// it, and both rows of a call are its target.
+    #[test]
+    fn a_call_shows_a_line_of_its_output_and_opens_to_all_of_it() {
+        let output = crate::escape_output("test a ... ok\ntest b ... FAILED\n\tat src/b.rs:3");
+        let body: Vec<String> = [
+            format!("{}run it", crate::USER),
+            format!("{}Run the tests\t2 calls · 3.0s", crate::PROGRAM),
+            format!("{}✓\tsh\tcargo test\texit 101\t{output}", crate::CALL),
+            format!("{}✓\tls\tsrc\t2 entries", crate::CALL),
+            "Done.".to_string(),
+        ]
+        .to_vec();
+        let lines = crate::transcript(&body);
+        let program = lines
+            .iter()
+            .position(|line| line.role == Role::Program)
+            .unwrap();
+        let call = program + 1;
+        let open = std::collections::HashMap::from([(program, true)]);
+        let fold = Fold {
+            open: Some(&open),
+            ..Fold::default()
+        };
+        let laid = transcript_rows(&body, 60, None, fold);
+        let rows = texts(&laid.rows);
+        let at = rows
+            .iter()
+            .position(|row| row.contains("cargo test"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[at + 1].starts_with("  │   ⎿ test a ... ok") && rows[at + 1].contains("+2 lines"),
+            "one line of output, and how much more: {rows:#?}"
+        );
+        assert!(rows[at + 2].contains("ls "), "no output, no row: {rows:#?}");
+        assert_eq!(laid.outputs, vec![(at, call), (at + 1, call)]);
+        // Opened: every line, hanging under the first.
+        let outputs = std::collections::HashSet::from([call]);
+        let fold = Fold {
+            outputs: Some(&outputs),
+            ..fold
+        };
+        let rows = texts(&transcript_rows(&body, 60, None, fold).rows);
+        assert!(
+            rows[at + 1].starts_with("  │   ⎿ test a ... ok"),
+            "{rows:#?}"
+        );
+        assert!(!rows[at + 1].contains("+2 lines"), "{rows:#?}");
+        assert!(
+            rows[at + 2].starts_with("  │     test b ... FAILED"),
+            "{rows:#?}"
+        );
+        assert!(rows[at + 3].contains("at src/b.rs:3"), "{rows:#?}");
+        assert!(rows[at + 4].contains("ls "), "{rows:#?}");
+        // A body from before outputs were kept: the call alone.
+        let old: Vec<String> = body
+            .iter()
+            .map(|line| line.replace(&format!("\t{output}"), ""))
+            .collect();
+        let rows = texts(&transcript_rows(&old, 60, None, fold).rows);
+        assert!(rows[at + 1].contains("ls "), "{rows:#?}");
     }
 
     /// Steps of work with the reasoning between them opened by a click.
