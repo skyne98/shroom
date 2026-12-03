@@ -62,7 +62,11 @@ Make every call count. One program should do all work whose inputs you already k
 - return or console.log only what you need to see next, not whole files you won't use
 - keep commands fast: never scan whole disks or home directories (du/find over ~ or /);
   bound them (du -sh -d1 dir, find dir -maxdepth 2) and pass {timeout} for anything slow
-Give every program a title: 2 to 6 words saying what it does, like a commit subject ('Find the auth middleware', 'Run the failing tests'). The user sees the title, not the code.";
+Give every program a title: 2 to 6 words saying what it does, like a commit subject ('Find the auth middleware', 'Run the failing tests'). The user sees the title, not the code.
+
+Big tasks: research only until you can name the files and functions to change, then write. Read with a question in mind, and don't read the same thing twice.
+Once you have a plan for work spanning several files, put it where it survives: a short design note in the project or the task list. Long sessions get compacted and your reasoning doesn't carry over; what is on disk does.
+Build a small working slice first and extend it, rather than designing everything up front. If you notice yourself re-reading or re-planning, start writing code.";
 
 /// Everything the UI shows while a run is in flight.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +111,9 @@ pub enum Update {
     Job(String),
     /// Images the programs read: the model sees them next, the user now.
     Shown(Vec<shroom_ai::Image>),
+    /// The model ran this many programs in a row without changing a file,
+    /// and was reminded to write.
+    Nudge(usize),
     /// Old tool results were dropped to save context: `calls` of them, about
     /// `freed` tokens.
     Shed {
@@ -373,6 +380,8 @@ impl Agent {
         // Messages queued before the run started go first.
         self.steer(messages, updates);
         let mut turns = 0;
+        // Programs in a row that changed no file.
+        let mut idle = 0;
         loop {
             turns += 1;
             let reply = self.call(messages, updates, cancel).await?;
@@ -412,7 +421,12 @@ impl Agent {
                 } else {
                     let ran = self.program(&name, &arguments, updates, cancel).await;
                     let first = shroom_ai::image::numbered(messages).count() + shown.len() + 1;
-                    let text = ran.text_with_labels(first);
+                    let mut text = ran.text_with_labels(first);
+                    idle = if ran.wrote { 0 } else { idle + 1 };
+                    if idle == IDLE_PROGRAMS && !self.read_only {
+                        text.push_str(&format!("\n\n{}", nudge(IDLE_PROGRAMS)));
+                        send(updates, Update::Nudge(IDLE_PROGRAMS));
+                    }
                     shown.extend(ran.images);
                     text
                 };
@@ -744,8 +758,15 @@ impl Agent {
         let (log, mut calls) = tokio::sync::mpsc::unbounded_channel();
         // Until the program ends, not until the log closes: a call that
         // became a job keeps a sender alive for as long as the job runs.
+        let wrote = std::sync::atomic::AtomicBool::new(false);
+        let changed = |call: &shroom_js::Call| {
+            if !call.running && call.ok && matches!(call.verb.as_str(), "write" | "edit") {
+                wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
         let forward = async {
             while let Some(call) = calls.recv().await {
+                changed(&call);
                 send(updates, Update::Call(call));
             }
             std::future::pending::<()>().await;
@@ -783,6 +804,7 @@ impl Agent {
         // What it logged last, then no more: a job's later calls belong to
         // no program.
         while let Ok(call) = calls.try_recv() {
+            changed(&call);
             send(updates, Update::Call(call));
         }
         drop(calls);
@@ -800,6 +822,7 @@ impl Agent {
             None => text,
         });
         ran.error = outcome.error.is_some();
+        ran.wrote = wrote.load(std::sync::atomic::Ordering::Relaxed);
         // Prepared off the async thread: decoding and resizing are CPU work.
         let store = self.images.clone();
         let files = outcome.images;
@@ -864,6 +887,17 @@ impl Agent {
 /// Starts the message that carries images programs showed.
 const SHOWN: &str = "Images read by the programs above:";
 
+/// Programs in a row that change no file before the model is reminded to
+/// write: past this a run is usually circling (reading, re-planning).
+pub const IDLE_PROGRAMS: usize = 15;
+
+/// The reminder, added to the result of the program that hit the streak.
+fn nudge(programs: usize) -> String {
+    format!(
+        "(shroom: {programs} programs in a row have changed no file. If this is a task that needs changes, stop researching: write the plan down (a design note or the task list) or start on the code now. If you are only answering a question or watching a run, ignore this.)"
+    )
+}
+
 /// What one program left for the conversation: its result text and the
 /// images it showed.
 struct Ran {
@@ -871,6 +905,8 @@ struct Ran {
     images: Vec<shroom_ai::Image>,
     /// The program failed, was stopped, or never ran.
     error: bool,
+    /// It wrote or edited a file.
+    wrote: bool,
 }
 
 impl Ran {
@@ -879,6 +915,7 @@ impl Ran {
             text: text.into(),
             images: Vec::new(),
             error: false,
+            wrote: false,
         }
     }
 
@@ -1339,6 +1376,7 @@ mod tests {
             assert!(!Error::new(kind, "x").retryable(), "{kind:?}");
         }
         assert!(empty(&Message::assistant(vec![Content::Thinking {
+            signature: None,
             text: "hm".into()
         }])));
     }

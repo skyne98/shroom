@@ -260,6 +260,11 @@ pub enum Content {
     },
     Thinking {
         text: String,
+        /// Anthropic's signature over the block: with it the block can be
+        /// sent back, unchanged, so the model keeps its reasoning across
+        /// tool calls. None for other providers and older sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     ToolCall {
         id: String,
@@ -527,6 +532,10 @@ pub struct Model {
     /// once tools are in the request and ignores it otherwise; Anthropic and
     /// OpenAI must not get unsigned reasoning, so it is off for them.
     pub(crate) reasoning_passback: bool,
+    /// Send signed thinking blocks back (Anthropic). Within a tool-use turn
+    /// the API needs them, and without them the model loses its reasoning
+    /// after every tool call and plans again from scratch.
+    pub(crate) signed_thinking: bool,
     /// Takes image input. When it doesn't, images go as their metadata
     /// (size, format, file), decided per request: the conversation keeps
     /// the images for a model that can see them.
@@ -563,6 +572,7 @@ impl Model {
             price: None,
             cache_key: matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp),
             reasoning_passback: false,
+            signed_thinking: adapter == AdapterKind::Anthropic,
             vision: true,
             claude: false,
             agy: false,
@@ -648,10 +658,12 @@ impl Model {
 
     /// A fully specified endpoint, auth and adapter.
     pub fn from_target(target: ServiceTarget) -> Self {
+        let signed_thinking = target.model.adapter_kind == AdapterKind::Anthropic;
         Self {
             spec: target.into(),
             price: None,
             reasoning_passback: false,
+            signed_thinking,
             vision: true,
             cache_key: false,
             claude: false,
@@ -678,6 +690,7 @@ impl Model {
             spec: target.into(),
             price: None,
             reasoning_passback: false,
+            signed_thinking: false,
             vision: true,
             cache_key: false,
             claude: false,
@@ -766,6 +779,7 @@ impl Client {
             _ => None,
         };
         let price = model.price;
+        let signs = model.signed_thinking;
         let request = request(ctx, model);
         let mut options = ChatOptions::default()
             .with_capture_usage(true)
@@ -805,7 +819,10 @@ impl Client {
             };
             let mut stream = Box::pin(response.stream);
 
-            let mut accum = Accum::default();
+            let mut accum = Accum {
+                signs,
+                ..Accum::default()
+            };
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(event) => for event in accum.on(event) { yield Ok(event) },
@@ -880,7 +897,6 @@ impl genai::chat::ChatFrameSink for Trace {
 }
 
 fn request(ctx: &Context, model: &Model) -> ChatRequest {
-    let reasoning_passback = model.reasoning_passback;
     let mut messages = Vec::new();
     // Images seen so far, for their [Image #N] labels.
     let mut images = 0;
@@ -927,7 +943,7 @@ fn request(ctx: &Context, model: &Model) -> ChatRequest {
                 message
                     .content
                     .iter()
-                    .filter_map(|content| content_part(content, reasoning_passback))
+                    .flat_map(|content| content_parts(content, model))
                     .collect::<Vec<_>>(),
             )),
         };
@@ -994,26 +1010,37 @@ fn user_parts(message: &Message, count: &mut usize, vision: bool) -> Vec<Content
     parts
 }
 
-fn content_part(content: &Content, reasoning_passback: bool) -> Option<ContentPart> {
+fn content_parts(content: &Content, model: &Model) -> Vec<ContentPart> {
     match content {
         // Images only ride in user messages (see user_parts).
-        Content::Image(image) => Some(ContentPart::Text(image.label(0))),
-        Content::Text { text } => Some(ContentPart::Text(text.clone())),
+        Content::Image(image) => vec![ContentPart::Text(image.label(0))],
+        Content::Text { text } => vec![ContentPart::Text(text.clone())],
+        // genai pairs reasoning and signature by position into one
+        // `thinking` block, ahead of the text and tool calls.
+        Content::Thinking {
+            text,
+            signature: Some(signature),
+        } if model.signed_thinking => vec![
+            ContentPart::ReasoningContent(text.clone()),
+            ContentPart::ThoughtSignature(signature.clone()),
+        ],
+        // Unsigned reasoning is never sent to Anthropic: it would be refused.
+        Content::Thinking { .. } if model.signed_thinking => Vec::new(),
         // genai hoists this into the assistant's `reasoning_content` field.
-        Content::Thinking { text } if reasoning_passback => {
-            Some(ContentPart::ReasoningContent(text.clone()))
+        Content::Thinking { text, .. } if model.reasoning_passback => {
+            vec![ContentPart::ReasoningContent(text.clone())]
         }
-        Content::Thinking { .. } => None,
+        Content::Thinking { .. } => Vec::new(),
         Content::ToolCall {
             id,
             name,
             arguments,
-        } => Some(ContentPart::ToolCall(ToolCall {
+        } => vec![ContentPart::ToolCall(ToolCall {
             call_id: id.clone(),
             fn_name: name.clone(),
             fn_arguments: arguments.clone(),
             thought_signatures: None,
-        })),
+        })],
     }
 }
 
@@ -1032,6 +1059,11 @@ struct Accum {
     text_open: bool,
     thinking: String,
     thinking_open: bool,
+    /// The model's thinking blocks are signed (Anthropic): keep each one
+    /// with its signature, as the stream's end reports them.
+    signs: bool,
+    /// Signed blocks in order: (reasoning, signature).
+    signed: Vec<(String, String)>,
     calls: Vec<Call>,
     usage: Usage,
     stop: StopReason,
@@ -1118,6 +1150,24 @@ impl Accum {
                 events
             }
             ChatStreamEvent::End(end) => {
+                if self.signs
+                    && let Some(content) = &end.captured_content
+                {
+                    // Each block: its signature, then its reasoning if any.
+                    for part in content.parts() {
+                        match part {
+                            ContentPart::ThoughtSignature(signature) => {
+                                self.signed.push((String::new(), signature.clone()));
+                            }
+                            ContentPart::ReasoningContent(text) => {
+                                if let Some(last) = self.signed.last_mut() {
+                                    last.0.push_str(text);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.usage = usage(end.captured_usage);
                 if let Some(reason) = end.captured_stop_reason {
                     self.stop = stop(reason);
@@ -1149,9 +1199,19 @@ impl Accum {
                 text: self.thinking.clone(),
             });
         }
-        if !self.thinking.is_empty() {
+        if !self.signed.is_empty() {
+            // The blocks exactly as the provider signed them, in order: it
+            // refuses any that were merged, reordered or edited.
+            for (text, signature) in std::mem::take(&mut self.signed) {
+                content.push(Content::Thinking {
+                    text,
+                    signature: Some(signature),
+                });
+            }
+        } else if !self.thinking.is_empty() {
             content.push(Content::Thinking {
                 text: std::mem::take(&mut self.thinking),
+                signature: None,
             });
         }
         for (position, call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
@@ -1171,6 +1231,7 @@ impl Accum {
             spec: ModelSpec::from_name(""),
             price,
             reasoning_passback: false,
+            signed_thinking: false,
             vision: true,
             cache_key: false,
             claude: false,
@@ -1435,6 +1496,7 @@ mod tests {
             messages: vec![Message::assistant(vec![
                 Content::Thinking {
                     text: "plan".into(),
+                    signature: None,
                 },
                 Content::Text {
                     text: "answer".into(),
@@ -1505,6 +1567,165 @@ mod tests {
             })
             .collect();
         assert_eq!(deltas, "{\"path\": \".\"}", "deltas are only new tails");
+    }
+
+    /// An Anthropic reply: two signed thinking blocks, then a tool call.
+    fn signed_reply(signs: bool) -> Message {
+        let mut accum = Accum {
+            signs,
+            ..Accum::default()
+        };
+        let mut events = Vec::new();
+        for text in ["first ", "block", "second"] {
+            events.extend(accum.on(ChatStreamEvent::ReasoningChunk(StreamChunk {
+                content: text.into(),
+            })));
+        }
+        let call = ToolCall {
+            call_id: "toolu_1".into(),
+            fn_name: "js".into(),
+            fn_arguments: serde_json::json!({ "code": "return 1" }),
+            thought_signatures: None,
+        };
+        events.extend(accum.on(ChatStreamEvent::ToolCallChunk(ToolChunk {
+            tool_call: call.clone(),
+        })));
+        events.extend(accum.on(ChatStreamEvent::End(StreamEnd {
+            captured_content: Some(MessageContent::from_parts(vec![
+                ContentPart::ThoughtSignature("sig-1".into()),
+                ContentPart::ReasoningContent("first block".into()),
+                ContentPart::ThoughtSignature("sig-2".into()),
+                ContentPart::ReasoningContent("second".into()),
+                ContentPart::ToolCall(call),
+            ])),
+            ..Default::default()
+        })));
+        events.extend(accum.finish(None));
+        events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Done { message, .. } => Some(message),
+                _ => None,
+            })
+            .expect("done event")
+    }
+
+    #[test]
+    fn signed_thinking_blocks_are_kept_one_by_one_with_their_signatures() {
+        let message = signed_reply(true);
+        let blocks: Vec<_> = message
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::Thinking { text, signature } => Some((text.as_str(), signature.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                ("first block", Some("sig-1".to_string())),
+                ("second", Some("sig-2".to_string()))
+            ]
+        );
+        assert_eq!(message.tool_calls().count(), 1);
+        // Other providers: the streamed reasoning, unsigned, as before.
+        let plain = signed_reply(false);
+        assert!(matches!(
+            &plain.content[0],
+            Content::Thinking { text, signature: None } if text == "first blocksecond"
+        ));
+    }
+
+    #[test]
+    fn hidden_thinking_keeps_its_signature() {
+        // Claude 5 hides thinking unless asked: an empty block, still signed.
+        let mut accum = Accum {
+            signs: true,
+            ..Accum::default()
+        };
+        let _ = accum.on(ChatStreamEvent::End(StreamEnd {
+            captured_content: Some(MessageContent::from_parts(vec![
+                ContentPart::ThoughtSignature("sig".into()),
+                ContentPart::Text("hi".into()),
+            ])),
+            ..Default::default()
+        }));
+        accum.text = "hi".into();
+        let message = accum
+            .finish(None)
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Done { message, .. } => Some(message),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &message.content[1],
+            Content::Thinking { text, signature: Some(s) } if text.is_empty() && s == "sig"
+        ));
+    }
+
+    #[test]
+    fn anthropic_gets_its_signed_thinking_back_and_nothing_unsigned() {
+        let ctx = Context {
+            messages: vec![
+                Message::user("go"),
+                signed_reply(true),
+                Message::tool("toolu_1", "1"),
+                Message::assistant(vec![
+                    Content::Thinking {
+                        text: "from another provider".into(),
+                        signature: None,
+                    },
+                    Content::Text {
+                        text: "done".into(),
+                    },
+                ]),
+            ],
+            ..Context::default()
+        };
+        let built = request(
+            &ctx,
+            &Model::any(AdapterKind::Anthropic, "claude-haiku-5-5"),
+        );
+        let parts = |i: usize| built.messages[i].content.parts().clone();
+        let first = parts(1);
+        assert!(matches!(&first[0], ContentPart::ReasoningContent(t) if t == "first block"));
+        assert!(matches!(&first[1], ContentPart::ThoughtSignature(s) if s == "sig-1"));
+        assert!(matches!(&first[2], ContentPart::ReasoningContent(t) if t == "second"));
+        assert!(matches!(&first[3], ContentPart::ThoughtSignature(s) if s == "sig-2"));
+        assert!(matches!(&first[4], ContentPart::ToolCall(_)));
+        assert!(
+            !parts(3)
+                .iter()
+                .any(|p| matches!(p, ContentPart::ReasoningContent(_))),
+            "unsigned reasoning would be refused"
+        );
+        // Other providers never get signatures.
+        let openai = request(&ctx, &Model::openai("m"));
+        assert!(!openai.messages[1].content.parts().iter().any(|p| matches!(
+            p,
+            ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_)
+        )));
+    }
+
+    #[test]
+    fn sessions_saved_before_signatures_still_load() {
+        let old = r#"{"type":"thinking","text":"plan"}"#;
+        let content: Content = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            content,
+            Content::Thinking {
+                text: "plan".into(),
+                signature: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&content).unwrap(),
+            old,
+            "no null written"
+        );
     }
 
     #[test]

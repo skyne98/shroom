@@ -161,6 +161,7 @@ pub fn assistant(text: &str, thinking: &str, calls: Vec<Content>) -> Message {
     if !thinking.is_empty() {
         content.push(Content::Thinking {
             text: thinking.to_string(),
+            signature: None,
         });
     }
     if !text.is_empty() {
@@ -723,6 +724,7 @@ mod lane_tests {
                 Message::user("hi"),
                 Message::assistant(vec![
                     Content::Thinking {
+                        signature: None,
                         text: "secret".into(),
                     },
                     Content::Text {

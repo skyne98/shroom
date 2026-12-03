@@ -1397,6 +1397,7 @@ fn history(body: &[String]) -> Vec<Message> {
         let mut content = Vec::new();
         if !thinking.trim().is_empty() {
             content.push(Content::Thinking {
+                signature: None,
                 text: thinking.trim().to_string(),
             });
         }
@@ -3213,6 +3214,10 @@ impl Chat {
             AgentUpdate::Compacting => self.live.push(Segment::Note {
                 title: COMPACTING.into(),
                 summary: "summarizing".into(),
+            }),
+            AgentUpdate::Nudge(programs) => self.live.push(Segment::Note {
+                title: format!("{programs} programs without a change · reminded to write"),
+                summary: "the model was told to write its plan down or start on the code".into(),
             }),
             AgentUpdate::Shed { calls, freed } => self.live.push(Segment::Note {
                 title: format!(
@@ -8479,7 +8484,7 @@ mod tests {
             "tool logs are not replayed as text"
         );
         assert!(
-            matches!(&messages[1].content[0], shroom_ai::Content::Thinking { text } if text.contains("then answer"))
+            matches!(&messages[1].content[0], shroom_ai::Content::Thinking { text, .. } if text.contains("then answer"))
         );
         assert_eq!(messages[2].text(), "next");
     }

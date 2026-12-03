@@ -17,6 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|text| Effort::parse(&text));
     // Any model the app lists (models.dev cache plus providers.json).
     let dir = shroom_backend::Files::default_dir();
+    // The Claude subscription login, as the app uses it.
+    shroom_ai::claude::set_store(dir.join("claude.json"));
     let catalog = shroom_ai::catalog::Catalog::load(&dir.join("models.json"))
         .unwrap_or_default()
         .with_local(&dir.join("providers.json"));
@@ -24,7 +26,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|key| catalog.find(&key)?.model())
         .unwrap_or_else(|| Model::deepseek("deepseek-flash"));
-    let agent = Agent::new(model).effort(effort);
+    // SHROOM_LIVE_WINDOW=40000: a small window, to exercise dropping old
+    // results and compaction in the middle of a turn.
+    let window: u64 = std::env::var("SHROOM_LIVE_WINDOW")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(0);
+    let key = std::env::var("SHROOM_LIVE_MODEL").unwrap_or_default();
+    let summarizer = shroom_backend::Summarizer {
+        name: key.clone(),
+        model: model.clone(),
+        window: 200_000,
+    };
+    let agent = Agent::new(model).effort(effort).context(
+        key,
+        window,
+        vec![summarizer],
+        std::sync::Arc::default(),
+    );
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
@@ -67,6 +86,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     reason,
                 } => {
                     println!("\n↻ {reason} · retry {attempt}/{max} in {secs:.0}s")
+                }
+                Update::Nudge(programs) => {
+                    println!("\n☞ {programs} programs without a change: reminded to write")
                 }
                 Update::Shed { calls, freed } => {
                     println!("\n⌫ dropped {calls} old tool results · {freed} tokens freed")

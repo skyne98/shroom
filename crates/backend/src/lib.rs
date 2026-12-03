@@ -8,7 +8,7 @@ pub mod agents;
 pub mod compact;
 pub mod git;
 
-pub use agent::{Agent, Inbox, JsTool, Run, Update, drain, js_mcp_tools};
+pub use agent::{Agent, IDLE_PROGRAMS, Inbox, JsTool, Run, Update, drain, js_mcp_tools};
 pub use agents::Agents;
 pub use compact::{Compactor, Summarizer};
 pub use tokio_util::sync::CancellationToken;

@@ -107,7 +107,7 @@ async fn overflow_is_absorbed_once_and_never_repeats() {
     );
     assert!(messages[0].text().starts_with(PREFIX));
     assert!(
-        messages[0].text().contains("what failed?"),
+        messages.iter().any(|m| m.text().contains("what failed?")),
         "user's words kept"
     );
     assert_eq!(messages.last().unwrap().role, Role::Assistant);

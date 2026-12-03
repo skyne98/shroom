@@ -40,6 +40,10 @@ const KEEP_USER_CHARS: usize = 60_000;
 /// Per-message caps when the history is written out for the summarizer.
 const CODE_CHARS: usize = 2_000;
 const RESULT_CHARS: usize = 3_000;
+const THINKING_CHARS: usize = 4_000;
+/// Share of the target a full compaction keeps as the newest messages,
+/// verbatim: the model picks up mid-stride instead of from a cold summary.
+const KEEP_RECENT_SHARE: u64 = 4;
 /// Conservative: code runs about 3 characters per token, prose about 4.
 const CHARS_PER_TOKEN: u64 = 3;
 /// No byte from a summarizer for this long: try the next one.
@@ -56,10 +60,12 @@ Sections, each as short as it can be:
 - Goal: what the user wants, in their words where wording matters
 - Constraints and preferences the user stated
 - Progress: done, in progress, blocked
+- Plan: the design or approach being carried out, concrete enough to act on (files, functions, data structures, order of work), as the assistant's reasoning and messages settled it
 - Decisions, and approaches tried and rejected with why, so they are not retried
+- Already investigated: what was read or checked and what it showed, so it is not read again
 - Files read or changed, and what matters about each
 - Exact details still needed: error messages, commands, paths, numbers, snippets
-- Next steps
+- Next action: the single concrete step to take first (e.g. write a named file, run a named test), then the steps after it
 
 Keep only what the transcript says; never invent.";
 
@@ -81,7 +87,7 @@ pub struct Prefix {
 }
 
 /// Appended to the cached conversation when the chat model summarizes it.
-const INLINE: &str = "Stop here: do not call any tool. The conversation above is being compacted. Write the handoff summary for the model that continues it, as your whole reply.";
+const INLINE: &str = "Stop here: do not call any tool. The conversation above is being compacted. Write the handoff summary for the model that continues it, as your whole reply: the goal and the user's constraints; the plan you were carrying out, concretely (files, functions, order of work), since your reasoning will not survive; what is done and what was already investigated, so it is not read again; exact details still needed; and the next action to take first.";
 
 /// A model that writes summaries.
 #[derive(Clone, Debug)]
@@ -242,11 +248,14 @@ impl Compactor {
                     }
                 }
                 1 => {
-                    let summary = match summarize_any(client, summarizers, messages, prefix).await {
+                    let upto =
+                        recent_start(messages, target.saturating_sub(fixed) / KEEP_RECENT_SHARE);
+                    let older = &messages[..upto];
+                    let summary = match summarize_any(client, summarizers, older, prefix).await {
                         Some(summary) => summary,
-                        None => digest(messages),
+                        None => digest(older),
                     };
-                    *messages = replace(messages, messages.len(), &summary.text, keep);
+                    *messages = replace(messages, upto, &summary.text, keep);
                     by = summary.by;
                 }
                 _ => {
@@ -289,7 +298,12 @@ pub fn estimate(messages: &[Message]) -> u64 {
         .iter()
         .flat_map(|message| &message.content)
         .map(|content| match content {
-            Content::Text { text } | Content::Thinking { text } => text.len(),
+            Content::Text { text } => text.len(),
+            // A signature carries the full reasoning, encrypted, and is
+            // billed as that: count whichever is bigger.
+            Content::Thinking { text, signature } => text
+                .len()
+                .max(signature.as_ref().map_or(0, |s| s.len() * 3 / 4)),
             Content::ToolCall { arguments, .. } => arguments.to_string().len(),
             // In characters, so the division below gives its token estimate.
             Content::Image(image) => (image.tokens() * CHARS_PER_TOKEN) as usize,
@@ -298,8 +312,12 @@ pub fn estimate(messages: &[Message]) -> u64 {
     chars as u64 / CHARS_PER_TOKEN + 4 * messages.len() as u64
 }
 
-/// Tool results smaller than this are not worth a cache break.
-const SHED_MIN_CHARS: usize = 500;
+/// Tool results smaller than this are not worth a cache break: small ones
+/// are cheap, and they are the file sections a model goes back to.
+const SHED_MIN_CHARS: usize = 2_000;
+/// The newest tool results are never dropped: the work in progress rests
+/// on them, and dropping them only makes the model run them again.
+const SHED_KEEP_RECENT: usize = 12;
 
 /// The largest power of two at most `n`.
 fn doubling(n: usize) -> usize {
@@ -321,13 +339,35 @@ fn doubling(n: usize) -> usize {
 ///
 /// Returns how many results were dropped, and the tokens that freed.
 pub fn shed(messages: &mut [Message]) -> (usize, u64) {
-    let cut = doubling(messages.len() / 2);
+    let recent = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Tool)
+        .rev()
+        .nth(SHED_KEEP_RECENT - 1)
+        .map_or(0, |(at, _)| at);
+    let cut = doubling(messages.len() / 2).min(recent);
+    // What each call was, so a dropped result says what it was.
+    let titles: HashMap<String, String> = messages[..cut]
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|(id, name, arguments)| {
+            let title = crate::agent::program_title(name, arguments, &code_of(arguments));
+            (id.to_string(), title)
+        })
+        .collect();
     let mut dropped = 0;
     let mut freed = 0;
     for message in &mut messages[..cut] {
         if message.role != Role::Tool {
             continue;
         }
+        let title = message
+            .tool_call_id
+            .as_ref()
+            .and_then(|id| titles.get(id))
+            .map(|title| format!(" of \"{}\"", title.replace('"', "'")))
+            .unwrap_or_default();
         for content in &mut message.content {
             let Content::Text { text } = content else {
                 continue;
@@ -337,7 +377,7 @@ pub fn shed(messages: &mut [Message]) -> (usize, u64) {
             }
             freed += estimate_text(text);
             *text = format!(
-                "[tool result dropped to save context · {:.1}k chars; run it again if you need it]",
+                "[tool result{title} dropped to save context · {:.1}k chars; run it again if you need it]",
                 text.len() as f64 / 1000.0
             );
             dropped += 1;
@@ -391,6 +431,9 @@ pub fn replace(messages: &[Message], upto: usize, summary: &str, keep: usize) ->
     }
     head.push_str("\nSummary:\n");
     head.push_str(summary.trim());
+    if upto < messages.len() {
+        head.push_str("\n\nThe newest messages follow unchanged: they are more recent than this summary, and what they did is done.");
+    }
     let mut out = vec![Message::user(head)];
     // A result whose call was summarized away would be orphaned.
     let mut tail = tail.iter().skip_while(|m| m.role == Role::Tool).cloned();
@@ -407,6 +450,24 @@ pub fn replace(messages: &[Message], upto: usize, summary: &str, keep: usize) ->
     }
     out.extend(tail);
     out
+}
+
+/// Where the newest messages worth `budget` tokens begin: at an assistant
+/// message, so no tool result loses its call. All of them when nothing
+/// that recent fits (or the conversation is one turn).
+fn recent_start(messages: &[Message], budget: u64) -> usize {
+    let mut used = 0;
+    let mut start = messages.len();
+    for at in (1..messages.len()).rev() {
+        used += estimate(&messages[at..=at]);
+        if used > budget {
+            break;
+        }
+        if messages[at].role == Role::Assistant {
+            start = at;
+        }
+    }
+    start
 }
 
 /// The history written out for a summarizer, one block per message.
@@ -433,6 +494,14 @@ fn blocks(messages: &[Message]) -> Vec<String> {
                         Content::Text { text } => {
                             out.push_str(text);
                             out.push('\n');
+                        }
+                        // The plan often lives only here; it must reach the
+                        // summary or the next context plans from scratch.
+                        Content::Thinking { text, .. } if !text.trim().is_empty() => {
+                            out.push_str(&format!(
+                                "(reasoning) {}\n",
+                                clip(text.trim(), THINKING_CHARS)
+                            ));
                         }
                         Content::Thinking { .. } | Content::Image(_) => {}
                         Content::ToolCall {
@@ -508,8 +577,14 @@ fn trim(messages: &mut Vec<Message>, target: u64) {
     let each = (budget / messages.len().max(1)).max(200);
     for content in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
         match content {
-            Content::Text { text } | Content::Thinking { text } if text.chars().count() > each => {
+            Content::Text { text } if text.chars().count() > each => {
                 *text = clip(text, each);
+            }
+            // A cut block no longer matches its signature: it goes back as
+            // plain reasoning, or not at all where only signed ones may.
+            Content::Thinking { text, signature } if text.chars().count() > each => {
+                *text = clip(text, each);
+                *signature = None;
             }
             Content::ToolCall { arguments, .. } if arguments.to_string().len() > each => {
                 *arguments = serde_json::json!({ "code": clip(&code_of(arguments), each) });
@@ -704,6 +779,81 @@ mod tests {
         }
         let (doubled, _) = shed(&mut messages);
         assert_eq!(doubled, 16, "the next block, and not the 16 already gone");
+    }
+
+    #[test]
+    fn a_dropped_result_names_its_program_and_the_newest_stay() {
+        // One long turn: a call and its big result, over and over.
+        let mut messages = vec![Message::user("build it")];
+        for i in 0..30 {
+            messages.push(Message::assistant(vec![Content::ToolCall {
+                id: format!("c{i}"),
+                name: "js".into(),
+                arguments: serde_json::json!({
+                    "title": format!("Read part {i}"),
+                    "code": "return await read('a')",
+                }),
+            }]));
+            messages.push(Message::tool(format!("c{i}"), "x".repeat(3_000)));
+        }
+        let (dropped, _) = shed(&mut messages);
+        assert!(dropped > 0);
+        assert!(
+            messages[2].text().contains("of \"Read part 0\""),
+            "{}",
+            messages[2].text()
+        );
+        // The newest dozen are whole.
+        assert!(
+            messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == Role::Tool)
+                .take(SHED_KEEP_RECENT)
+                .all(|m| m.text().len() == 3_000)
+        );
+    }
+
+    #[test]
+    fn a_full_compaction_keeps_the_newest_work_verbatim() {
+        let mut messages = vec![Message::user("build it")];
+        for i in 0..40 {
+            messages.push(Message::assistant(vec![
+                Content::Thinking {
+                    text: format!("plan step {i}"),
+                    signature: Some(format!("sig{i}")),
+                },
+                Content::ToolCall {
+                    id: format!("c{i}"),
+                    name: "js".into(),
+                    arguments: serde_json::json!({ "code": "return 1" }),
+                },
+            ]));
+            messages.push(Message::tool(format!("c{i}"), "y".repeat(4_000)));
+        }
+        let at = recent_start(&messages, 10_000);
+        assert!(at > 1 && at < messages.len(), "{at}");
+        assert_eq!(messages[at].role, Role::Assistant, "starts at a call");
+        let tail = estimate(&messages[at..]);
+        assert!(tail <= 10_000, "{tail}");
+        let out = replace(&messages, at, "the summary", 1_000);
+        assert!(out[0].text().contains("the summary"));
+        assert_eq!(out[1], messages[at], "kept with its signed thinking");
+        assert_eq!(out.len(), 1 + messages.len() - at);
+        // Nothing fits: everything is summarized.
+        assert_eq!(recent_start(&messages, 10), messages.len());
+    }
+
+    #[test]
+    fn the_summarizer_sees_the_reasoning() {
+        let messages = vec![Message::assistant(vec![
+            Content::Thinking {
+                text: "Design: a Debugger struct in debug.rs".into(),
+                signature: Some("sig".into()),
+            },
+            Content::Text { text: "ok".into() },
+        ])];
+        assert!(blocks(&messages)[0].contains("(reasoning) Design: a Debugger struct"));
     }
 
     #[test]
