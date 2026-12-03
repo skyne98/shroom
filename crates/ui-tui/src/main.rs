@@ -245,6 +245,7 @@ fn main() -> std::io::Result<()> {
         // The new binary takes the terminal over, on the same session.
         Exit::Restart(binary) => {
             let session = chat.session_id();
+            chat.flush();
             restart(&binary, session);
             Ok(())
         }

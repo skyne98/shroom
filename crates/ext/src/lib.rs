@@ -1,23 +1,31 @@
 //! Wasm extension host.
 //!
-//! Two hooks, both optional, both JSON in / JSON out — a plugin is any wasm
-//! module (extism PDK, any language) that exports either:
+//! A plugin is any wasm module (extism PDK, any language) exporting any of
+//! these, all JSON in / JSON out:
 //!
-//! * `shroom_action` — receives an [`Action`], returns an [`Action`]. Empty reply
+//! * `shroom_action`: receives an [`Action`], returns an [`Action`]. Empty reply
 //!   keeps the previous value; `null` drops the action.
-//! * `shroom_view` — receives the [`View`], returns a [`View`]. Add rows, change
+//! * `shroom_view`: receives the [`View`], returns a [`View`]. Add rows, change
 //!   the status line, replace the title.
+//! * `shroom_init`: called once when the plugin starts, with its old state:
+//!   whatever its previous instance last returned from `shroom_state`, or
+//!   `null` on the very first start. It migrates that into its own shape; an
+//!   error reply means it cannot start, and it is skipped (the old state is
+//!   kept for the next build).
+//! * `shroom_state`: no input, returns the state to hand on, as JSON.
 //!
 //! That is the whole "extend anything" surface: every action and every frame
 //! passes through here, and neither client knows plugins exist.
 //!
 //! The directory is watched: a rebuilt, added or removed plugin takes effect
-//! on the next action or frame, with no restart and no session lost. A plugin's
-//! state is its instance's memory and globals: it is kept across frames and
-//! across other plugins' rebuilds, and only that plugin's own file changing
-//! starts it again from scratch. Nothing is persisted to disk (plugins have no
-//! filesystem access), so a restart begins everything empty.
+//! on the next action or frame, with no restart and no session lost. Before an
+//! instance is replaced its `shroom_state` is asked for, and the new build gets
+//! it in `shroom_init`: that is where a plugin migrates its old state. The
+//! state is also kept in `extensions/state/<name>.json` (written when it
+//! changes, at most every two seconds, and whenever an instance goes), so it
+//! survives a restart too. Rebuilding one plugin never touches another.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,10 +34,16 @@ use shroom_core::{Action, Hooks, View};
 
 pub const ACTION_HOOK: &str = "shroom_action";
 pub const VIEW_HOOK: &str = "shroom_view";
+pub const INIT_HOOK: &str = "shroom_init";
+pub const STATE_HOOK: &str = "shroom_state";
 
 /// How often the directory is looked at, at most: a rebuilt plugin should
 /// take effect on the next frame, not once per frame's worth of stats.
 const RELOAD_EVERY: Duration = Duration::from_millis(250);
+
+/// How often running plugins' state is written to disk, at most (only when
+/// it changed): a crash or a kill loses this much, never more.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// A plugin file and what it looked like when it was loaded: any difference
 /// means a reload.
@@ -42,28 +56,53 @@ pub struct Ext {
     /// (None: never).
     dir: PathBuf,
     checked: Option<Instant>,
+    /// When the running plugins' state was last written.
+    saved: Option<Instant>,
+    /// The state of plugins that are not running (a build that did not load,
+    /// or whose init failed), by file: the next build of it starts from it.
+    stash: HashMap<PathBuf, Vec<u8>>,
 }
 
-/// A loaded plugin with the file it came from: a plugin's state is its wasm
-/// memory and globals, so one is only ever thrown away when *its* file
-/// changes, never because a neighbour was rebuilt.
+/// A loaded plugin with the file it came from: its state is its wasm memory
+/// and globals, so one is only ever thrown away when *its* file changes,
+/// never because a neighbour was rebuilt.
 struct Loaded {
     stamp: Stamp,
     plugin: Plugin,
+    /// The state last written to disk for it (so an unchanged one is not
+    /// written again).
+    saved: Option<Vec<u8>>,
 }
 
 impl Loaded {
-    /// Instantiates `path`'s module, remembering what the file looked like.
-    fn build(path: PathBuf) -> Option<Self> {
+    /// Instantiates `path`'s module and starts it from `old` (None: from
+    /// nothing). None when it does not load, or its init refuses.
+    fn build(path: PathBuf, old: Option<&[u8]>) -> Option<Self> {
         let (_, changed, len) = file_stamp(&path);
         let manifest = Manifest::new([Wasm::file(&path)]);
-        let plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
+        let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
+        if plugin.function_exists(INIT_HOOK) {
+            let old: &[u8] = old.unwrap_or(b"null");
+            plugin.call::<&[u8], &[u8]>(INIT_HOOK, old).ok()?;
+        }
         #[cfg(test)]
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
             stamp: (path, changed, len),
             plugin,
+            saved: None,
         })
+    }
+
+    /// What it would hand its next instance: its `shroom_state` reply, when
+    /// it has one and it is JSON (anything else is not passed on).
+    fn state(&mut self) -> Option<Vec<u8>> {
+        if !self.plugin.function_exists(STATE_HOOK) {
+            return None;
+        }
+        let state = self.plugin.call::<&[u8], Vec<u8>>(STATE_HOOK, b"").ok()?;
+        sonic_rs::from_slice::<sonic_rs::Value>(&state).ok()?;
+        Some(state)
     }
 }
 
@@ -77,57 +116,153 @@ impl Ext {
         Self::default()
     }
 
-    /// Loads every `*.wasm` in `dir`, in name order, and keeps watching it:
-    /// a rebuilt or added plugin takes effect on the next action or frame,
-    /// with no restart and no session lost. One that fails to load is skipped.
+    /// Loads every `*.wasm` in `dir`, in name order, each from its saved state,
+    /// and keeps watching it: a rebuilt or added plugin takes effect on the
+    /// next action or frame, with no restart and no session lost. One that
+    /// fails to load is skipped.
     pub fn load_dir(dir: impl AsRef<Path>) -> Self {
-        let mut ext = Self {
-            dir: dir.as_ref().to_path_buf(),
-            ..Self::default()
-        };
+        let mut ext = Self::default();
+        ext.dir = dir.as_ref().to_path_buf();
         ext.reload();
+        ext.saved = Some(Instant::now());
         ext
     }
 
+    /// Loads one plugin from outside the watched directory: it starts from
+    /// nothing, and its state is not kept.
     pub fn load(&mut self, wasm: impl AsRef<Path>) -> Result<(), extism::Error> {
         let path = wasm.as_ref().to_path_buf();
         let manifest = Manifest::new([Wasm::file(&path)]);
-        let plugin = Plugin::new(manifest, Vec::<Function>::new(), true)?;
+        let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true)?;
+        if plugin.function_exists(INIT_HOOK) {
+            plugin.call::<&[u8], &[u8]>(INIT_HOOK, b"null")?;
+        }
         self.plugins.push(Loaded {
             stamp: file_stamp(&path),
             plugin,
+            saved: None,
         });
         Ok(())
     }
 
-    /// Loads the directory's plugins again, in name order, keeping the
-    /// instances whose file did not change (their memory and globals are
-    /// their state).
+    /// Loads the directory's plugins again, in name order: an unchanged one
+    /// keeps running, a changed one hands its state to its new build, a new
+    /// one starts from what was saved of it, a removed one has its state
+    /// saved.
     fn reload(&mut self) {
         self.checked = Some(Instant::now());
-        let mut old: std::collections::HashMap<PathBuf, Loaded> = std::mem::take(&mut self.plugins)
+        let mut old: HashMap<PathBuf, Loaded> = std::mem::take(&mut self.plugins)
             .into_iter()
             .map(|loaded| (loaded.stamp.0.clone(), loaded))
             .collect();
         let mut plugins = Vec::new();
         for stamp in stamp(&self.dir) {
-            match old.remove(&stamp.0) {
+            let path = stamp.0.clone();
+            let state = match old.remove(&path) {
                 // Untouched: keep the plugin that is already running.
-                Some(loaded) if loaded.stamp == stamp => plugins.push(loaded),
-                _ => plugins.extend(Loaded::build(stamp.0)),
+                Some(loaded) if loaded.stamp == stamp => {
+                    plugins.push(loaded);
+                    continue;
+                }
+                Some(loaded) => self.retire(loaded),
+                None => self.old_state(&path),
+            };
+            match Loaded::build(path.clone(), state.as_deref()) {
+                Some(mut loaded) => {
+                    loaded.saved = state;
+                    plugins.push(loaded);
+                }
+                // It cannot start: its state waits for a build that can.
+                None => {
+                    if let Some(state) = state {
+                        self.stash.insert(path, state);
+                    }
+                }
             }
         }
         // Whatever is left was removed from the directory.
+        for (_, loaded) in old {
+            self.retire(loaded);
+        }
         self.plugins = plugins;
     }
 
-    /// Reloads what changed, at most every 250 ms: editing a plugin is like
-    /// the binary swapping itself in, it should not need a restart.
+    /// Takes an instance out of service: its state now (else the last one
+    /// known), written to disk so nothing is lost.
+    fn retire(&mut self, mut loaded: Loaded) -> Option<Vec<u8>> {
+        let path = loaded.stamp.0.clone();
+        let state = loaded.state().or_else(|| self.old_state(&path));
+        if let Some(state) = &state
+            && loaded.saved.as_ref() != Some(state)
+        {
+            self.write_state(&path, state);
+        }
+        state
+    }
+
+    /// The state a plugin left behind: kept from a build that could not
+    /// start, else saved on disk.
+    fn old_state(&mut self, path: &Path) -> Option<Vec<u8>> {
+        if let Some(state) = self.stash.remove(path) {
+            return Some(state);
+        }
+        let state = std::fs::read(self.state_path(path)?).ok()?;
+        sonic_rs::from_slice::<sonic_rs::Value>(&state).ok()?;
+        Some(state)
+    }
+
+    /// Where `path`'s state is kept: `state/<name>.json` beside the plugins.
+    fn state_path(&self, path: &Path) -> Option<PathBuf> {
+        if self.dir.as_os_str().is_empty() {
+            return None;
+        }
+        let name = path.file_stem()?;
+        Some(self.dir.join("state").join(name).with_extension("json"))
+    }
+
+    /// Writes a plugin's state, whole or not at all (through a temp file).
+    fn write_state(&self, path: &Path, state: &[u8]) {
+        let Some(to) = self.state_path(path) else {
+            return;
+        };
+        let Some(parent) = to.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let tmp = to.with_extension("json.tmp");
+        if std::fs::write(&tmp, state).is_ok() {
+            let _ = std::fs::rename(&tmp, &to);
+        }
+    }
+
+    /// Writes every running plugin's state that changed since it was last
+    /// written.
+    pub fn save(&mut self) {
+        self.saved = Some(Instant::now());
+        for index in 0..self.plugins.len() {
+            let Some(state) = self.plugins[index].state() else {
+                continue;
+            };
+            if self.plugins[index].saved.as_ref() == Some(&state) {
+                continue;
+            }
+            let path = self.plugins[index].stamp.0.clone();
+            self.write_state(&path, &state);
+            self.plugins[index].saved = Some(state);
+        }
+    }
+
+    /// Reloads what changed, at most every 250 ms (editing a plugin is like
+    /// the binary swapping itself in: it should not need a restart), and
+    /// saves state that moved, at most every two seconds.
     fn refresh(&mut self) {
-        if self.checked.is_some_and(|at| at.elapsed() < RELOAD_EVERY) {
+        if self.dir.as_os_str().is_empty() {
             return;
         }
-        if self.dir.as_os_str().is_empty() {
+        if self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+            self.save();
+        }
+        if self.checked.is_some_and(|at| at.elapsed() < RELOAD_EVERY) {
             return;
         }
         let now = stamp(&self.dir);
@@ -158,6 +293,15 @@ impl Ext {
             }
         }
         payload
+    }
+}
+
+/// Quitting keeps every plugin's last state for the next start.
+impl Drop for Ext {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            self.save();
+        }
     }
 }
 
@@ -216,6 +360,12 @@ impl Hooks for Ext {
 
     fn event(&mut self, _event: &shroom_core::Event) {
         self.refresh();
+    }
+
+    fn flush(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            self.save();
+        }
     }
 }
 
@@ -325,6 +475,152 @@ mod tests {
         ext.view(&mut View::default());
         assert_eq!(ext.len(), 1);
         assert_eq!(built() - before, 3, "a kept running");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A plugin that remembers the last view it saw as its state, and on init
+    /// takes its old state wrapped in `prefix` … `suffix` (a migration), returning
+    /// `init` (non-zero: it refuses to start).
+    fn keeper(prefix: &str, suffix: &str, init: i32) -> Vec<u8> {
+        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        let wat = format!(
+            r#"(module
+  (import "extism:host/env" "input_length" (func $input_length (result i64)))
+  (import "extism:host/env" "input_load_u8" (func $input_load_u8 (param i64) (result i32)))
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (memory 2)
+  (global $len (mut i32) (i32.const 0))
+  (data (i32.const 100000) "{prefix}")
+  (data (i32.const 110000) "{suffix}")
+  (func $take (param $at i32) (result i32)
+    (local $i i64) (local $n i64)
+    (local.set $n (call $input_length))
+    (block $done (loop $next
+      (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+      (i32.store8 (i32.add (local.get $at) (i32.wrap_i64 (local.get $i)))
+                  (call $input_load_u8 (local.get $i)))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br $next)))
+    (i32.add (local.get $at) (i32.wrap_i64 (local.get $n))))
+  (func (export "shroom_init") (result i32)
+    (local $end i32)
+    (memory.copy (i32.const 0) (i32.const 100000) (i32.const {plen}))
+    (local.set $end (call $take (i32.const {plen})))
+    (memory.copy (local.get $end) (i32.const 110000) (i32.const {slen}))
+    (global.set $len (i32.add (local.get $end) (i32.const {slen})))
+    (i32.const {init}))
+  (func (export "shroom_view") (result i32)
+    (global.set $len (call $take (i32.const 0)))
+    (i32.const 0))
+  (func (export "shroom_state") (result i32)
+    (local $out i64) (local $i i32)
+    (local.set $out (call $alloc (i64.extend_i32_u (global.get $len))))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (global.get $len)))
+      (call $store_u8 (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
+                      (i32.load8_u (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (call $output_set (local.get $out) (i64.extend_i32_u (global.get $len)))
+    (i32.const 0)))"#,
+            prefix = quote(prefix),
+            suffix = quote(suffix),
+            plen = prefix.len(),
+            slen = suffix.len(),
+        );
+        wat::parse_str(wat).expect("the test plugin assembles")
+    }
+
+    /// What the running plugin would hand on, as text.
+    fn state(ext: &mut Ext) -> String {
+        let state = ext.plugins[0].state().expect("a state");
+        String::from_utf8(state).unwrap()
+    }
+
+    fn titled(title: &str) -> View {
+        View {
+            title: title.into(),
+            ..View::default()
+        }
+    }
+
+    #[test]
+    fn a_rebuild_migrates_the_old_state_and_a_restart_keeps_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        let plugin = dir.join("keeper.wasm");
+        let saved = dir.join("state").join("keeper.json");
+        std::fs::write(&plugin, keeper("", "", 0)).unwrap();
+
+        // The very first start has nothing to migrate: init gets null.
+        let mut ext = Ext::load_dir(&dir);
+        assert_eq!(ext.len(), 1);
+        assert_eq!(state(&mut ext), "null");
+        ext.view(&mut titled("first"));
+        assert!(state(&mut ext).contains(r#""title":"first""#));
+
+        // A rebuild: the new build's init gets what the old one held, and
+        // migrates it into its own shape.
+        std::fs::write(&plugin, keeper(r#"{"v2":"#, "}", 0)).unwrap();
+        ext.checked = None;
+        ext.refresh();
+        let migrated = state(&mut ext);
+        assert!(
+            migrated.starts_with(r#"{"v2":{"title":"first""#),
+            "{migrated}"
+        );
+        assert!(
+            std::fs::read_to_string(&saved).unwrap().contains("first"),
+            "the state handed on is on disk too"
+        );
+
+        // Quitting writes it down; the next start begins from it.
+        ext.view(&mut titled("second"));
+        drop(ext);
+        let mut ext = Ext::load_dir(&dir);
+        let restarted = state(&mut ext);
+        assert!(
+            restarted.starts_with(r#"{"v2":{"title":"second""#),
+            "{restarted}"
+        );
+
+        // A build whose init refuses does not run, and does not lose the
+        // state: the next good build gets it.
+        std::fs::write(&plugin, keeper("", "", 1)).unwrap();
+        ext.checked = None;
+        ext.refresh();
+        assert!(ext.is_empty(), "a refused init is not run");
+        std::fs::write(&plugin, keeper(r#"{"v3":"#, "}", 0)).unwrap();
+        ext.checked = None;
+        ext.refresh();
+        let kept = state(&mut ext);
+        assert!(
+            kept.starts_with(r#"{"v3":{"v2":{"title":"second""#),
+            "{kept}"
+        );
+
+        // Removed, its state is kept on disk for when it comes back.
+        std::fs::remove_file(&plugin).unwrap();
+        ext.checked = None;
+        ext.refresh();
+        assert!(ext.is_empty());
+        let on_disk = std::fs::read_to_string(&saved).unwrap();
+        assert!(on_disk.starts_with(r#"{"v3":"#), "{on_disk}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_state_that_is_not_json_is_not_handed_on() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        // A state file cut short (a crash mid-write before the temp file).
+        std::fs::write(dir.join("keeper.wasm"), keeper("", "", 0)).unwrap();
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::write(dir.join("state").join("keeper.json"), "{broken").unwrap();
+        let mut ext = Ext::load_dir(&dir);
+        assert_eq!(state(&mut ext), "null", "a broken file reads as no state");
         let _ = std::fs::remove_dir_all(dir);
     }
 

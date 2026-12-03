@@ -1824,6 +1824,12 @@ impl Chat {
         self.client.app().selected().map(|doc| doc.id)
     }
 
+    /// The process is about to be replaced (an exec runs no destructors):
+    /// plugins write their state down so the new binary starts from it.
+    pub fn flush(&mut self) {
+        self.client.flush();
+    }
+
     /// Nothing is running and nothing is half-typed: the moment a client may
     /// restart into a new binary without losing anything.
     pub fn settled(&self) -> bool {

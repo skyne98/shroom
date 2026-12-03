@@ -53,6 +53,12 @@ impl Client {
         &self.app
     }
 
+    /// Lets the hooks write down what must outlive the process (see
+    /// [`Hooks::flush`]).
+    pub fn flush(&mut self) {
+        self.hooks.flush();
+    }
+
     fn run(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             for event in self.backend.exec(effect) {

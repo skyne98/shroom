@@ -6674,6 +6674,7 @@ dependencies = [
  "shroom-core",
  "simd-json",
  "sonic-rs",
+ "wat",
 ]
 
 [[package]]

@@ -35,9 +35,20 @@ Both hooks are optional, JSON in / JSON out, chained in load order:
 
 The directory is watched: rebuild a plugin and it is live on the next frame, no
 restart, no session lost (a plugin that fails to load is skipped, never run stale).
-Only the plugin whose file changed starts again, so a neighbour keeps its state;
-the rest of a plugin's state is its wasm memory, which goes when its own file
-changes or the app restarts (plugins get no filesystem access to persist more).
+Only the plugin whose file changed starts again, so a neighbour keeps its state.
+
+State carries over rebuilds and restarts through two more optional exports:
+
+- shroom_state() -> JSON: the state to hand on. Asked before an instance is
+  replaced or removed, at quit, before the app execs into a new build, and every
+  two seconds (written only when it changed).
+- shroom_init(old: JSON | null): called once at start with what the previous
+  instance last handed on (null the very first time): migrate it into the new
+  shape here. A non-zero return refuses to start; the plugin is skipped and its
+  old state is kept for the next build.
+
+It lives in extensions/state/<name>.json (written atomically), so a plugin can
+also be removed and put back without losing it.
 
 ## Install (Nix)
 

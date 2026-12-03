@@ -84,6 +84,9 @@ pub trait Hooks {
     fn view(&mut self, _view: &mut View) {}
     /// Every event the runtime applies, in order.
     fn event(&mut self, _event: &Event) {}
+    /// The process is about to go (a quit, or an exec into a new binary,
+    /// which runs no destructors): write down whatever must outlive it.
+    fn flush(&mut self) {}
 }
 
 impl Hooks for () {}
@@ -103,6 +106,11 @@ impl<A: Hooks, B: Hooks> Hooks for (A, B) {
     fn event(&mut self, event: &Event) {
         self.0.event(event);
         self.1.event(event);
+    }
+
+    fn flush(&mut self) {
+        self.0.flush();
+        self.1.flush();
     }
 }
 

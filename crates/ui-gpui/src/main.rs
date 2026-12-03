@@ -341,6 +341,8 @@ impl Root {
         };
         if self.chat.settled() {
             *self.restart.lock().unwrap() = Some((binary, self.chat.session_id()));
+            // The exec that follows runs no destructors.
+            self.chat.flush();
             cx.quit();
         } else if !self.told {
             self.told = true;

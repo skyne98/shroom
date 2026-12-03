@@ -11,5 +11,6 @@ extism = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+wat = "1"
 simd-json = { version = "0.18", features = ["serde_impl"] }
 serde = { workspace = true }
