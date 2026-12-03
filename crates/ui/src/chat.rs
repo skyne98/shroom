@@ -118,6 +118,9 @@ pub struct Frame {
     pub bars: Vec<layout::Bar>,
     /// Overlay (session picker), drawn centered over the rows.
     pub popup: Option<Popup>,
+    /// The screen row of the "working" line while an answer is coming, for
+    /// clients that add a shimmer to it.
+    pub busy: Option<usize>,
     /// A small card pinned to the top-right corner (the usage meter), drawn
     /// over the rows by clients that have a canvas.
     pub widget: Option<Widget>,
@@ -260,6 +263,27 @@ struct Seen {
     doc: Option<DocId>,
     width: usize,
     total: usize,
+}
+
+/// A part of the transcript held on its screen row while steps above and
+/// below it fold or open, so the view does not jump.
+struct Pin {
+    doc: Option<DocId>,
+    /// The part's key in [`Laid::anchors`].
+    key: usize,
+    /// Its screen row.
+    row: usize,
+    /// The scroll it last put the view at: one the reader changes lets go.
+    scroll: Option<usize>,
+}
+
+/// A clicked step opening or closing: its body grows or shrinks a row at a
+/// time under its header.
+struct Folding {
+    key: usize,
+    open: bool,
+    /// A closing step's rows, which the new layout no longer has.
+    body: Vec<Row>,
 }
 
 /// Matches shown at once in the session picker.
@@ -1736,6 +1760,11 @@ pub struct Chat {
     scroll: usize,
     /// Scrolling is a step, not a glide (a terminal has no pixels to spare).
     snap_scroll: bool,
+    /// The client animates popups itself (the terminal's tachyonfx): hand
+    /// them over whole and open, and gone the moment they close.
+    popup_fx: bool,
+    pin: Option<Pin>,
+    folding: Option<Folding>,
     max_scroll: usize,
     viewport: usize,
     /// First visible prompt row when the prompt is taller than the box.
@@ -1833,6 +1862,9 @@ impl Chat {
             steer: None,
             motions: Motions::default(),
             snap_scroll: false,
+            popup_fx: false,
+            pin: None,
+            folding: None,
             seen: None,
             seen_notice: None,
             seen_pick: None,
@@ -2316,6 +2348,13 @@ impl Chat {
         self
     }
 
+    /// The client opens and closes popups with its own effects: frames carry
+    /// a popup exactly while it is open, fully drawn (`open` is 1).
+    pub fn with_popup_fx(mut self) -> Self {
+        self.popup_fx = true;
+        self
+    }
+
     /// Snap instead of animating (tests, or a user who asked for it).
     pub fn with_reduced_motion(mut self, reduced: bool) -> Self {
         self.motions.reduced = reduced;
@@ -2587,6 +2626,7 @@ impl Chat {
                 let doc = self.client.app().selected().map_or(0, |doc| doc.id);
                 // One click flips that step alone, whatever ctrl+o does.
                 let open = !self.step_open(doc, key);
+                self.fold_step(key, open, row);
                 self.unfolded.entry(doc).or_default().insert(key, open);
                 self.cache = None;
                 // Rows below the fold move: the selection would land on others.
@@ -3373,7 +3413,113 @@ impl Chat {
         }
     }
 
+    /// Start a step folding or opening by a click on its header at screen
+    /// `row`: the header stays there, the body unrolls or rolls up under it.
+    fn fold_step(&mut self, key: usize, open: bool, row: usize) {
+        let doc = self.client.app().selected().map(|doc| doc.id);
+        self.pin = Some(Pin {
+            doc,
+            key,
+            row,
+            scroll: None,
+        });
+        // Steps of the stored turns move; the turn in flight is redrawn as
+        // it streams, so its steps just change.
+        let laid = self.cache.as_ref().map(|cache| &cache.laid);
+        let head = laid.and_then(|laid| laid.folds.iter().find(|(_, of)| *of == key));
+        self.folding = match (laid, head) {
+            (Some(laid), Some(&(head, _))) => {
+                let body = laid
+                    .spans
+                    .iter()
+                    .find(|(_, of)| *of == head)
+                    .map(|(rows, _)| laid.rows[rows.clone()].to_vec())
+                    .unwrap_or_default();
+                Some(Folding { key, open, body })
+            }
+            _ => None,
+        };
+        if self.folding.is_some() {
+            self.motions.enter(Anim::Fold, 0.0, 1.0, Ease::RESIZE);
+        }
+    }
+
+    /// The stored layout as this frame of a fold shows it: an opening
+    /// step's body cut to the rows unrolled so far, a closing one's rows
+    /// still there under its header. Swaps it into `laid` and returns the
+    /// whole one, to be put back after the frame.
+    fn folding_view(&mut self, laid: &mut Laid) -> Option<Laid> {
+        let folding = self.folding.as_ref()?;
+        let t = self.motions.value(&Anim::Fold).unwrap_or(1.0);
+        if self.motions.settled(&Anim::Fold) || t >= 1.0 {
+            self.folding = None;
+            return None;
+        }
+        let head = laid.folds.iter().find(|(_, key)| *key == folding.key)?.0;
+        let pixels = self.pixels;
+        let fade = |row: &mut Row, t: f64| {
+            if pixels {
+                // As `faded` in the frame: fill fading in would show as bands.
+                for run in row.iter_mut() {
+                    if run.paint.bg == Some(NIGHT.surface) {
+                        run.paint.bg = None;
+                    }
+                }
+            }
+            motion::fade(row, NIGHT.bg, t);
+        };
+        let mut shown = laid.clone();
+        if folding.open {
+            let body = laid.spans.iter().find(|(_, of)| *of == head)?.0.clone();
+            let n = body.len();
+            let k = ((t * n as f64).round() as usize).min(n);
+            for row in &mut shown.rows[body.start..body.start + k] {
+                fade(row, t);
+            }
+            shown.splice(body.start + k, n - k, Vec::new());
+        } else {
+            let n = folding.body.len();
+            let k = (((1.0 - t) * n as f64).round() as usize).min(n);
+            let rows = folding.body[..k]
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    fade(&mut row, 1.0 - t);
+                    row
+                })
+                .collect();
+            shown.splice(head + 1, 0, rows);
+        }
+        Some(std::mem::replace(laid, shown))
+    }
+
     fn toggle_thinking(&mut self) {
+        // Scrolled up, the part at the top of the view stays there while
+        // everything folds or opens around it. At the bottom the view stays
+        // at the bottom.
+        self.folding = None;
+        self.pin = None;
+        if self.scroll > 0
+            && let Some(cache) = &self.cache
+        {
+            let (start, pad) = self.shown_from;
+            let top = cache
+                .laid
+                .anchors
+                .iter()
+                .filter(|(_, row)| *row >= start)
+                .min_by_key(|(_, row)| *row);
+            if let Some(&(key, index)) = top
+                && pad + index - start < self.viewport
+            {
+                self.pin = Some(Pin {
+                    doc: self.client.app().selected().map(|doc| doc.id),
+                    key,
+                    row: pad + index - start,
+                    scroll: None,
+                });
+            }
+        }
         self.settings.details = !self.settings.details;
         // The switch wins: steps opened or closed by hand follow it again.
         self.unfolded.clear();
@@ -5503,6 +5649,14 @@ impl Chat {
     /// [`Chat::frame`] at a given time (tests drive the clock).
     pub fn frame_at(&mut self, window: usize, rows: usize, now: std::time::Instant) -> Frame {
         self.motions.tick(now);
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.scroll.is_some_and(|at| at != self.scroll))
+        {
+            // The reader scrolled: the view is theirs again.
+            self.pin = None;
+        }
         for (id, on) in &self.hover_targets {
             self.motions
                 .ease(Anim::Hover(*id), f64::from(u8::from(*on)), Ease::HOVER_FADE);
@@ -5550,6 +5704,7 @@ impl Chat {
         let Some(mut cache) = self.cache.take() else {
             unreachable!("cache was just filled");
         };
+        let full = self.folding_view(&mut cache.laid);
         // The welcome rows are this frame's only; the stored layout stays.
         let stored_rows = cache.laid.rows.len();
 
@@ -5631,6 +5786,7 @@ impl Chat {
                 tail.rows.push(Row::new());
             }
         }
+        let mut spinning = false;
         if let Some(elapsed) = self.clock.running_secs()
             && viewed == self.live_doc
         {
@@ -5658,13 +5814,17 @@ impl Chat {
                     run(waiting, Paint::fg(NIGHT.code)),
                     run(format!("({elapsed:.0}s · esc to stop)"), DIM),
                 ]),
-                None => tail.rows.push(vec![
-                    run(format!("✻ {word}… "), ACCENT),
-                    run(format!("({elapsed:.0}s{tokens} · esc to stop)"), DIM),
-                ]),
+                None => {
+                    tail.rows.push(vec![
+                        run(format!("✻ {word}… "), ACCENT),
+                        run(format!("({elapsed:.0}s{tokens} · esc to stop)"), DIM),
+                    ]);
+                    spinning = true;
+                }
             }
         }
         let gap = usize::from(stored > 0 && !tail.rows.is_empty());
+        let spinner = spinning.then(|| stored + gap + tail.rows.len() - 1);
         // The window (as zeron): the newest prompt sits at the top of the
         // view with room below for its answer, which fills that room as it
         // streams. Blank rows after the content make the room; they shrink
@@ -5688,6 +5848,41 @@ impl Chat {
         self.tail_rows = tail.rows.clone();
         self.viewport = viewport;
         self.max_scroll = total.saturating_sub(viewport);
+        // Folding: the pinned part stays on its row, so nothing jumps.
+        if let Some(pin) = self.pin.as_mut() {
+            let at = cache
+                .laid
+                .anchors
+                .iter()
+                .find(|(key, _)| *key == pin.key)
+                .map(|(_, row)| *row)
+                .or_else(|| {
+                    tail.anchors
+                        .iter()
+                        .find(|(key, _)| *key == pin.key)
+                        .map(|(_, row)| stored + gap + row)
+                });
+            match at {
+                Some(index) if pin.doc == viewed => {
+                    let end = (index + viewport).saturating_sub(pin.row).min(total);
+                    self.scroll = (total - end).min(self.max_scroll);
+                    pin.scroll = Some(self.scroll);
+                    self.motions.snap(Anim::Scroll, self.scroll as f64);
+                    // Rows came or went, but nothing arrived: no fade, no
+                    // keeping the place some other way.
+                    if let Some(seen) = self.seen.as_mut()
+                        && seen.doc == viewed
+                        && seen.width == width
+                    {
+                        seen.total = total;
+                    }
+                }
+                _ => self.pin = None,
+            }
+            if self.folding.is_none() {
+                self.pin = None;
+            }
+        }
         self.scroll = self.scroll.min(self.max_scroll);
         // Shown scroll glides to `self.scroll`; grid clients round it to rows.
         let offset = self.animate_transcript(viewed, width, total);
@@ -5743,6 +5938,9 @@ impl Chat {
         };
         let mut screen: Vec<Row> = vec![Row::new(); pad];
         screen.extend((start..end).map(|index| mark(index, faded(index))));
+        let busy = spinner
+            .filter(|index| (start..end).contains(index))
+            .map(|index| pad + index - start);
         let above = (shift > 0.0 && start > 0).then(|| faded(start - 1));
         // Cards of stored rows (prompts, code), in transcript screen rows.
         let tail_panels = tail.panels.iter().map(|(rows, cols, kind)| {
@@ -5974,6 +6172,9 @@ impl Chat {
                     .and_then(|(_, at)| crate::clock_text(at))
             })
             .flatten();
+        if let Some(full) = full {
+            cache.laid = full;
+        }
         self.cache = Some(cache);
         hits.push(self.mouse.then_some(Hit::Zones(zones)));
         let status_at = screen.len();
@@ -6023,6 +6224,7 @@ impl Chat {
             cursors,
             bars,
             popup,
+            busy,
             widget,
             pictures,
         };
@@ -6461,6 +6663,21 @@ impl Chat {
             .clamp(0.0, self.max_scroll as f64)
     }
 
+    /// The highlight follows the selection: a fresh one fades in.
+    fn light_pick(&mut self, popup: &mut Popup) {
+        let pick = (self.picker.index(), self.picker.query.clone());
+        if self.mode == Mode::Picker && self.seen_pick.as_ref() != Some(&pick) {
+            self.seen_pick = Some(pick);
+            self.motions.enter(Anim::Pick, 0.0, 1.0, Ease::HOVER_FADE);
+        }
+        let lit = self.motions.value(&Anim::Pick).unwrap_or(1.0);
+        for row in popup.rows.iter_mut() {
+            if row.iter().any(|run| run.paint.bg == Some(NIGHT.select)) {
+                motion::tint(row, NIGHT.surface, lit);
+            }
+        }
+    }
+
     /// The popup with its opening (or closing) animation applied: rows
     /// unfold top-down, the highlight fades onto the selected item.
     fn animate_popup(&mut self, cols: usize) -> Option<Popup> {
@@ -6484,6 +6701,15 @@ impl Chat {
             self.bars_hovered[layout::LIST_BAR] = false;
         }
         let current = self.picker_popup(cols, offset);
+        if self.popup_fx {
+            // The client fades it in and out; here it is just open or not.
+            self.last_popup = None;
+            let mut popup = current?;
+            self.light_pick(&mut popup);
+            popup.bar = popup.bar.take().map(|bar| self.open_bar(bar));
+            popup.open = 1.0;
+            return Some(popup);
+        }
         let open = f64::from(u8::from(current.is_some()));
         let t = self.motions.ease(Anim::Popup, open, Ease::DIALOG_IN);
         if let Some(popup) = &current {
@@ -6505,18 +6731,7 @@ impl Chat {
                 return None;
             }
         };
-        // The highlight follows the selection: a fresh one fades in.
-        let pick = (self.picker.index(), self.picker.query.clone());
-        if self.mode == Mode::Picker && self.seen_pick.as_ref() != Some(&pick) {
-            self.seen_pick = Some(pick);
-            self.motions.enter(Anim::Pick, 0.0, 1.0, Ease::HOVER_FADE);
-        }
-        let lit = self.motions.value(&Anim::Pick).unwrap_or(1.0);
-        for row in popup.rows.iter_mut() {
-            if row.iter().any(|run| run.paint.bg == Some(NIGHT.select)) {
-                motion::tint(row, NIGHT.surface, lit);
-            }
-        }
+        self.light_pick(&mut popup);
         let fade = t.clamp(0.0, 1.0);
         popup.bar = popup.bar.take().map(|bar| self.open_bar(bar));
         let keep = motion::reveal(popup.rows.len(), t);
@@ -7106,6 +7321,165 @@ mod tests {
             hint(&mut chat)
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A long chat of the sample turn, scrolled up into the middle.
+    fn long_chat(reduced: bool) -> super::Chat {
+        let turn = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&sample())
+        );
+        let (chat, _dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(reduced);
+        chat.dispatch(shroom_core::Action::Append(turn.repeat(8)));
+        chat.frame(80, 20);
+        chat.scroll_by(30);
+        chat
+    }
+
+    fn screen_text(frame: &super::Frame) -> Vec<String> {
+        frame
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_step_folds_and_opens_in_place_when_scrolled_up() {
+        let mut chat = long_chat(true);
+        let rows = screen_text(&chat.frame(80, 20));
+        let at = rows
+            .iter()
+            .position(|r| r.starts_with("▸ read config"))
+            .unwrap_or_else(|| panic!("a folded step on screen: {rows:#?}"));
+        let above: Vec<String> = rows[..at].to_vec();
+        chat.click(at, 4, 1, super::Mods::default());
+        let open = screen_text(&chat.frame(80, 20));
+        assert!(
+            open[at].starts_with("▾ read config"),
+            "the header stays put: {open:#?}"
+        );
+        // An open step takes a blank row above its header; the rest above
+        // it just makes room for that.
+        let solid = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter(|r| !r.trim().is_empty())
+                .cloned()
+                .collect()
+        };
+        let (was, now) = (solid(&above), solid(&open[..at]));
+        assert!(
+            was.ends_with(&now[now.len().saturating_sub(was.len() - 1)..]),
+            "{now:#?}"
+        );
+        chat.click(at, 4, 1, super::Mods::default());
+        let closed = screen_text(&chat.frame(80, 20));
+        assert_eq!(closed, rows, "closed again, exactly where it was");
+        // The reader's scrolling is theirs again afterwards.
+        chat.scroll_by(3);
+        let moved = screen_text(&chat.frame(80, 20));
+        assert_eq!(moved[at + 3], rows[at], "scrolls as ever");
+    }
+
+    #[test]
+    fn a_step_unrolls_a_row_at_a_time_under_its_header() {
+        let mut chat = long_chat(false);
+        let t0 = std::time::Instant::now();
+        let mut ms = 0;
+        let mut frame = |chat: &mut super::Chat| {
+            ms += 16;
+            screen_text(&chat.frame_at(80, 20, t0 + std::time::Duration::from_millis(ms)))
+        };
+        // Let the scroll settle.
+        for _ in 0..80 {
+            frame(&mut chat);
+        }
+        let rows = frame(&mut chat);
+        let at = rows
+            .iter()
+            .position(|r| r.starts_with("▸ read config"))
+            .expect("a folded step");
+        // The answer under the step.
+        let next = rows[at + 1..]
+            .iter()
+            .find(|r| r.starts_with("● "))
+            .expect("the answer under the step")
+            .clone();
+        let gap = rows[at + 1..].iter().position(|r| *r == next).unwrap();
+        chat.click(at, 4, 1, super::Mods::default());
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            let rows = frame(&mut chat);
+            assert!(rows[at].starts_with("▾ read config"), "{rows:#?}");
+            seen.push(
+                rows.iter()
+                    .skip(at + 1)
+                    .position(|r| *r == next)
+                    .unwrap_or(usize::MAX),
+            );
+        }
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "only grows: {seen:?}"
+        );
+        assert!(
+            seen[0] < *seen.last().unwrap(),
+            "over several frames: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|&n| n > 0 && n < *seen.last().unwrap()),
+            "{seen:?}"
+        );
+        // And rolls back up.
+        chat.click(at, 4, 1, super::Mods::default());
+        let mut back = Vec::new();
+        for _ in 0..40 {
+            let rows = frame(&mut chat);
+            back.push(
+                rows.iter()
+                    .skip(at + 1)
+                    .position(|r| *r == next)
+                    .unwrap_or(usize::MAX),
+            );
+        }
+        assert!(
+            back.windows(2).all(|w| w[0] >= w[1]),
+            "only shrinks: {back:?}"
+        );
+        assert_eq!(*back.last().unwrap(), gap, "folded: {back:?}");
+        assert_eq!(frame(&mut chat), rows, "exactly as before");
+    }
+
+    #[test]
+    fn ctrl_o_keeps_the_top_of_the_view_in_place() {
+        let mut chat = long_chat(true);
+        let rows = screen_text(&chat.frame(80, 20));
+        let top = rows
+            .iter()
+            .position(|r| !r.trim().is_empty())
+            .expect("something on screen");
+        let ctrl = super::Mods {
+            ctrl: true,
+            ..super::Mods::default()
+        };
+        chat.key(super::Key::Char('o'), ctrl);
+        let open = screen_text(&chat.frame(80, 20));
+        let first = rows[top..]
+            .iter()
+            .position(|r| r.starts_with("▸ ") || r.starts_with("> "))
+            .map(|i| i + top);
+        if let Some(first) = first.filter(|&i| rows[i].starts_with("> ")) {
+            assert_eq!(open[first], rows[first], "the prompt stays: {open:#?}");
+        }
+        chat.key(super::Key::Char('o'), ctrl);
+        let back = screen_text(&chat.frame(80, 20));
+        assert_eq!(
+            back[top..top + 3],
+            rows[top..top + 3],
+            "folded again in place"
+        );
     }
 
     #[test]

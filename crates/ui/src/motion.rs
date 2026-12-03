@@ -341,6 +341,8 @@ pub enum Key {
     Row(usize),
     /// Popup openness: 0 closed, 1 open.
     Popup,
+    /// A step of finished work opening or closing: 0 to 1 along the way.
+    Fold,
     /// Opacity of the highlighted popup item.
     Pick,
     /// Opacity of the status notice.

@@ -2,6 +2,7 @@
 //! prints the rows `Chat::frame` lays out. All behaviour lives in shroom-ui,
 //! shared with the gpui client.
 
+mod fx;
 mod kitty;
 
 use std::io::Write;
@@ -217,7 +218,11 @@ fn main() -> std::io::Result<()> {
         };
     }
     // A terminal redraws cells, not pixels: scrolling is a step, not a glide.
-    let mut chat = chat.with_mouse().with_snap_scroll().with_startup_prompt();
+    let mut chat = chat
+        .with_mouse()
+        .with_snap_scroll()
+        .with_popup_fx()
+        .with_startup_prompt();
     let mut terminal = ratatui::init();
     let mut out = std::io::stdout();
     // Mouse reporting: hover and clicks on rows that do something, the wheel
@@ -252,6 +257,9 @@ fn main() -> std::io::Result<()> {
     }
 }
 
+/// Set for a binary that replaces this one, so it fades its screen in.
+const ARRIVED: &str = "SHROOM_RESTARTED";
+
 /// Why the loop ended.
 enum Exit {
     /// The user quit.
@@ -270,7 +278,10 @@ fn restart(binary: &std::path::Path, session: Option<u64>) {
         None => ours,
     };
     let _ = std::io::stdout().flush();
-    let err = std::process::Command::new(binary).args(&args).exec();
+    let err = std::process::Command::new(binary)
+        .args(&args)
+        .env(ARRIVED, "1")
+        .exec();
     eprintln!("shroom: cannot start {}: {err}", binary.display());
 }
 
@@ -368,11 +379,31 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     let mut held: Vec<Event> = Vec::new();
     // Real pictures over the half-block previews, where the terminal can.
     let mut pictures = kitty::supported().then(kitty::Kitty::default);
+    let mut effects = fx::Effects::new(shroom_ui::motion::reduced_from_env());
+    // Started by a binary that replaced its predecessor: come in the way it
+    // went out.
+    if std::env::var_os(ARRIVED).is_some() {
+        // SAFETY: still single-threaded here; nothing else reads the
+        // environment yet.
+        unsafe { std::env::remove_var(ARRIVED) };
+        effects.arrive();
+    }
+    // Restarting: the screen dissolves out first.
+    let mut leaving: Option<(std::time::Instant, std::path::PathBuf)> = None;
     let result = (|| loop {
         // A new binary on disk: take it up as soon as nothing would be lost.
-        if let Some(binary) = update.as_mut().and_then(update::Watch::updated) {
+        if let Some((since, binary)) = &leaving
+            && (!effects.running() || since.elapsed() > Duration::from_millis(600))
+        {
+            return Ok(Exit::Restart(binary.clone()));
+        }
+        if leaving.is_none()
+            && let Some(binary) = update.as_mut().and_then(update::Watch::updated)
+        {
             if chat.settled() {
-                return Ok(Exit::Restart(binary));
+                effects.leave();
+                leaving = Some((std::time::Instant::now(), binary));
+                continue;
             }
             if !told {
                 told = true;
@@ -380,29 +411,30 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             }
         }
         // Idle: no layout, no draw. Generating: animate every tick.
-        if dirty || chat.animating() {
+        if dirty || chat.animating() || effects.running() {
             let mut shown = Vec::new();
-            let mut popup_open = false;
             terminal.draw(|frame| {
                 let area = frame.area();
                 let screen = chat.frame(area.width as usize, area.height as usize);
                 shown = screen.pictures.clone();
+                let busy = screen.busy.map(|row| row as u16);
                 let lines: Vec<Line> = screen.rows.into_iter().map(line).collect();
                 frame.render_widget(Paragraph::new(lines), area);
                 for bar in &screen.bars {
                     draw_bar(frame.buffer_mut(), area, bar);
                 }
-                if let Some(popup) = screen.popup {
-                    popup_open = true;
-                    draw_popup(frame, area, popup);
-                }
                 if let Some(widget) = screen.widget {
                     draw_widget(frame, area, widget);
                 }
+                let popup = screen.popup.map(|popup| draw_popup(frame, area, popup));
+                let now = std::time::Instant::now();
+                effects.after(frame.buffer_mut(), area, popup, busy, now);
             })?;
             if let Some(kitty) = pictures.as_mut() {
-                // A popup covers the transcript: pictures would draw over it.
-                let visible: &[shroom_ui::chat::Shown] = if popup_open { &[] } else { &shown };
+                // A popup covers the transcript: pictures would draw over it,
+                // and so would a restart's dissolve.
+                let hidden = effects.covering() || leaving.is_some();
+                let visible: &[shroom_ui::chat::Shown] = if hidden { &[] } else { &shown };
                 let cell = crossterm::terminal::window_size()
                     .ok()
                     .filter(|size| size.columns > 0 && size.rows > 0 && size.height > 0)
@@ -422,6 +454,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         let mut batch = std::mem::take(&mut held);
         let wait = if !batch.is_empty() {
             Duration::from_millis(20)
+        } else if leaving.is_some() || effects.running() {
+            shroom_ui::motion::FAST
         } else if dirty || chat.animating() {
             chat.frame_interval()
         } else {
@@ -549,7 +583,8 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
 }
 
 /// Any popup: centered bordered box, rows painted like the main grid.
-fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) {
+/// Returns the box it took.
+fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) -> Rect {
     let width = (popup.width as u16 + 2).min(area.width);
     let height = (popup.rows.len() as u16 + 2).min(area.height);
     let rect = Rect {
@@ -576,6 +611,7 @@ fn draw_popup(frame: &mut ratatui::Frame, area: Rect, popup: Popup) {
     if let Some((row, col)) = popup.caret {
         frame.set_cursor_position((inner.x + col as u16, inner.y + row as u16));
     }
+    rect
 }
 
 #[cfg(test)]
@@ -596,7 +632,9 @@ mod tests {
         let popup = shroom_ui::popup::field("rename session".into(), "", "a name", 20);
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         terminal
-            .draw(|frame| super::draw_popup(frame, frame.area(), popup))
+            .draw(|frame| {
+                super::draw_popup(frame, frame.area(), popup);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rows: Vec<String> = (0..12)
@@ -649,7 +687,9 @@ mod tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
         terminal
-            .draw(|frame| super::draw_popup(frame, frame.area(), popup))
+            .draw(|frame| {
+                super::draw_popup(frame, frame.area(), popup);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rows: Vec<String> = (0..14)

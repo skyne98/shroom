@@ -153,3 +153,9 @@ targets:
   scrolls what is under it. In a terminal, shift+drag still selects the
   terminal's own way, and scrolling is a step rather than a glide (a grid has
   no pixels to slide over; the window still glides).
+- folding or opening a step while scrolled up keeps it where it is on screen;
+  ctrl+o keeps the top of the view in place.
+- the terminal adds a few [tachyonfx](https://ratatui.rs/ecosystem/tachyonfx/)
+  flourishes: popups sweep open and dissolve away over a dimmed screen, the
+  working line shimmers, and an update restarts with a dissolve.
+  `SHROOM_REDUCED_MOTION=1` turns them off.

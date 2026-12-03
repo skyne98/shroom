@@ -25,6 +25,8 @@ extism = "1"
 # rebuilt the whole HTTP stack. shroom-ai picks rustls+ring instead.
 genai = { version = "0.7.0-rc.8", default-features = false, features = ["system-proxy"] }
 ratatui = "0.29"
+# Terminal-only effects over the drawn buffer (0.21: the last on ratatui 0.29).
+tachyonfx = { version = "0.21", default-features = false, features = ["std"] }
 crossterm = "0.28"
 # The command line: --help, --version and the flags, derived.
 clap = { version = "4.5", features = ["derive"] }

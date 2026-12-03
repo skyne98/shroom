@@ -47,7 +47,25 @@ ripples, shape morphs, elevation, focus ring, on the spec's springs and
 curves), the composer's text field (`Controls::field`: label floats, indicator
 thickens and colours, placeholder fades), ctx meter (counts), prompt box height (grows or shrinks a row
 at a time), scrollbar thumb (follows the shown scroll), image previews (fade
-in with their rows; real pictures follow the same fade and smooth scroll).
+in with their rows; real pictures follow the same fade and smooth scroll),
+folding a step of work (a click: its body unrolls or rolls up a row at a time
+under its header; the header, or with ctrl+o the part at the top of the view,
+stays on its screen row while scrolled up).
+
+### Terminal-only flourishes (tachyonfx)
+
+The one exception to "animate in `Chat::frame`": `crates/ui-tui/src/fx.rs`
+runs tachyonfx over the finished ratatui buffer. A popup sweeps open from a
+blank card and dissolves when it closes (the core hands it over whole through
+`Chat::with_popup_fx`), a scrim dims what is under it (the window's 32 %),
+the working word shimmers (`Frame::busy`), and a restart into a new build
+dissolves out and coalesces back in (`SHROOM_RESTARTED`). Rules:
+
+- Decorative only: never carry information, never change text, and end exactly
+  at the frame the core drew.
+- Off under reduced motion (the scrim stays, without fading).
+- Live only in ui-tui; the window does its own (Material) version in gpui.
+- Tested in `fx.rs` on plain `Buffer`s with a fake clock.
 
 ## Window: only to-spec Material 3 Expressive components
 

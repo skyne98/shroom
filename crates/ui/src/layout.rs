@@ -527,7 +527,7 @@ pub struct Copy {
 }
 
 /// Laid-out rows plus where the code blocks are, for click-to-copy.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Laid {
     pub rows: Vec<Row>,
     /// Every code panel's copy button, in screen rows.
@@ -545,6 +545,10 @@ pub struct Laid {
     pub panels: Vec<(Range<usize>, Range<usize>, Panel)>,
     /// (row of each message's first row, its clock as the body stores it).
     pub times: Vec<(usize, String)>,
+    /// (key, row): where each prompt, block of text and step of work starts,
+    /// by a key that survives folding (its first line's index). What stays
+    /// put on screen when steps fold and open.
+    pub anchors: Vec<(usize, usize)>,
 }
 
 /// How finished work (reasoning, programs, subagents) is drawn. By default
@@ -621,7 +625,67 @@ impl Laid {
         );
         self.times
             .extend(other.times.into_iter().map(|(row, at)| (row + offset, at)));
+        self.anchors.extend(
+            other
+                .anchors
+                .into_iter()
+                .map(|(key, row)| (key, row + offset)),
+        );
         self.rows.extend(other.rows);
+    }
+
+    /// Replace rows `at..at + remove` with `rows`: everything below moves
+    /// with them, and what was in the removed rows goes (a copy button, a
+    /// picture, a fold) or is cut short (a panel, a step's body).
+    pub fn splice(&mut self, at: usize, remove: usize, rows: Vec<Row>) {
+        let end = (at + remove).min(self.rows.len());
+        let at = at.min(end);
+        let add = rows.len();
+        let row = |r: usize| {
+            if r < at {
+                Some(r)
+            } else if r >= end {
+                Some(r - (end - at) + add)
+            } else {
+                None
+            }
+        };
+        let span = |rows: &Range<usize>| {
+            let start = row(rows.start).unwrap_or(at + add);
+            let stop = if rows.end <= at {
+                rows.end
+            } else if rows.end > end {
+                rows.end - (end - at) + add
+            } else {
+                at
+            };
+            (start < stop).then_some(start..stop)
+        };
+        self.copies
+            .retain_mut(|copy| row(copy.row).map(|r| copy.row = r).is_some());
+        // A picture partly gone would draw over the rows that took its place.
+        self.images.retain_mut(|picture| {
+            let clear = picture.row + picture.rows <= at || picture.row >= end;
+            clear && row(picture.row).map(|r| picture.row = r).is_some()
+        });
+        self.folds
+            .retain_mut(|(at, _)| row(*at).map(|r| *at = r).is_some());
+        self.spans
+            .retain_mut(|(rows, head)| match (span(rows), row(*head)) {
+                (Some(new), Some(h)) => {
+                    *rows = new;
+                    *head = h;
+                    true
+                }
+                _ => false,
+            });
+        self.panels
+            .retain_mut(|(rows, ..)| span(rows).map(|new| *rows = new).is_some());
+        self.times
+            .retain_mut(|(at, _)| row(*at).map(|r| *at = r).is_some());
+        self.anchors
+            .retain_mut(|(_, at)| row(*at).map(|r| *at = r).is_some());
+        self.rows.splice(at..end, rows);
     }
 }
 
@@ -664,6 +728,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), pad..pad + wide, Panel::Prompt));
+            laid.anchors.push((index, top));
             clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
@@ -683,6 +748,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), 0..width, Panel::Prompt));
+            laid.anchors.push((index, top));
             clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
@@ -717,6 +783,14 @@ fn clock(laid: &mut Laid, top: usize, at: Option<&str>) {
     }
 }
 
+/// Notes where the block that began at row `top` starts: its first row
+/// with something on it.
+fn anchor(laid: &mut Laid, key: usize, top: usize) {
+    if top < laid.rows.len() {
+        laid.anchors.push((key, first_row(laid, top)));
+    }
+}
+
 /// The first row from `top` on that has something on it.
 fn first_row(laid: &Laid, top: usize) -> usize {
     laid.rows[top..]
@@ -737,6 +811,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
     while at < blocks.len() {
         let (_, _, role) = blocks[at];
         if !is_work(role) {
+            let top = laid.rows.len();
             block_rows(
                 &mut laid,
                 &mut previous,
@@ -747,6 +822,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 true,
                 false,
             );
+            anchor(&mut laid, fold.base + blocks[at].0, top);
             at += 1;
             continue;
         }
@@ -781,6 +857,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                     if previous.is_some() {
                         laid.rows.push(Row::new());
                     }
+                    laid.anchors.push((key, laid.rows.len()));
                     laid.folds.push((laid.rows.len(), key));
                     laid.rows.push(summary_row(lines, &[step], width, "▾ "));
                     head = Some(laid.rows.len() - 1);
@@ -796,14 +873,16 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                     true,
                     false,
                 );
-                if let Some(head) = head {
-                    laid.spans.push((body..laid.rows.len(), head));
+                match head {
+                    Some(head) => laid.spans.push((body..laid.rows.len(), head)),
+                    None => anchor(&mut laid, key, body),
                 }
                 summary = false;
             } else {
                 if !summary && previous.is_some() {
                     laid.rows.push(Row::new());
                 }
+                laid.anchors.push((key, laid.rows.len()));
                 laid.folds.push((laid.rows.len(), key));
                 laid.rows.push(summary_row(lines, &[step], width, "▸ "));
                 previous = Some(step.2);
