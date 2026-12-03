@@ -849,19 +849,24 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
         let mut summary = false;
         for step in steps {
             let key = fold.base + step.0;
-            if fold.opened(key) {
-                // Opened by a click: a ▾ header above it folds it again.
-                // ctrl+o shows everything, with no header to fold step by step.
-                let mut head = None;
-                if !fold.all {
-                    if previous.is_some() {
-                        laid.rows.push(Row::new());
-                    }
-                    laid.anchors.push((key, laid.rows.len()));
-                    laid.folds.push((laid.rows.len(), key));
-                    laid.rows.push(summary_row(lines, &[step], width, "▾ "));
-                    head = Some(laid.rows.len() - 1);
+            if fold.opened(key) && !fold.all {
+                // Opened by a click: its ▾ header (which folds it again),
+                // then its body right under it on a │ gutter. No blank rows
+                // inside: the gutter is the step's edge, and the steps keep
+                // stacking tight around it.
+                if !summary && previous.is_some() {
+                    laid.rows.push(Row::new());
                 }
+                laid.anchors.push((key, laid.rows.len()));
+                laid.folds.push((laid.rows.len(), key));
+                laid.rows.push(summary_row(lines, &[step], width, "▾ "));
+                let head = laid.rows.len() - 1;
+                laid.rows.extend(step_body(lines, step, width));
+                laid.spans.push((head + 1..laid.rows.len(), head));
+                previous = Some(step.2);
+                summary = true;
+            } else if fold.opened(key) {
+                // ctrl+o shows everything, with no header to fold step by step.
                 let body = laid.rows.len();
                 block_rows(
                     &mut laid,
@@ -873,10 +878,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                     true,
                     false,
                 );
-                match head {
-                    Some(head) => laid.spans.push((body..laid.rows.len(), head)),
-                    None => anchor(&mut laid, key, body),
-                }
+                anchor(&mut laid, key, body);
                 summary = false;
             } else {
                 if !summary && previous.is_some() {
@@ -916,6 +918,69 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
         at = end;
     }
     laid
+}
+
+/// An opened step's body, under its ▾ header: each row on a faint │
+/// gutter. The header already says what the step was and what it cost,
+/// so a program's or subagent's own title row is left out.
+fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize) -> Vec<Row> {
+    let (start, end, role) = step;
+    let group = &lines[start..end];
+    if pixels() {
+        // The window draws reasoning on its own bar: only the air goes.
+        let (mut laid, mut previous) = (Laid::default(), None);
+        block_rows(
+            &mut laid,
+            &mut previous,
+            lines,
+            step,
+            width,
+            None,
+            true,
+            false,
+        );
+        return laid.rows;
+    }
+    let gutter = || run("│ ", Paint::fg(NIGHT.faint));
+    let rows = match role {
+        Role::Thinking => {
+            let mut rows = Vec::new();
+            for line in group {
+                rows.extend(wrap(
+                    vec![gutter()],
+                    vec![gutter()],
+                    vec![run(line.text.clone(), thought())],
+                    width,
+                    None,
+                ));
+            }
+            return rows;
+        }
+        Role::Program | Role::Call => program_rows(group, width, false),
+        Role::Agent => agent_rows(group, width),
+        _ => return Vec::new(),
+    };
+    let titled = matches!(role, Role::Program | Role::Agent) && group[0].role == role;
+    rows.into_iter()
+        .skip(usize::from(titled))
+        .map(|mut row| {
+            // The rows' own two-column indent (or a subagent's rail) becomes
+            // the gutter, so nothing shifts right.
+            match row.first_mut() {
+                // A subagent keeps its violet rail: violet means delegated.
+                Some(first) if first.text == "│ " => {}
+                Some(first) if first.text.starts_with("  ") => {
+                    first.text.drain(..2);
+                    if first.text.is_empty() {
+                        row.remove(0);
+                    }
+                    row.insert(0, gutter());
+                }
+                _ => row.insert(0, gutter()),
+            }
+            row
+        })
+        .collect()
 }
 
 /// Reasoning, programs and subagents: the work behind an answer.
@@ -2174,6 +2239,92 @@ pub fn slice(row: &[Run], cols: Range<usize>) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texts(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect()
+    }
+
+    /// Steps of work with the reasoning between them opened by a click.
+    #[test]
+    fn an_opened_step_sits_on_a_gutter_without_stray_blank_rows() {
+        let body: Vec<String> = [
+            format!("{}fix it", crate::USER),
+            format!("{}Reload kitty config\t1 call · 1.0s", crate::PROGRAM),
+            format!("{}✓\tsh\tpgrep kitty\t", crate::CALL),
+            format!("{}I wonder whether there is a process", crate::THINK),
+            format!("{}Find kitty processes\t1 call · 2.0s", crate::PROGRAM),
+            format!("{}✓\tsh\tpgrep -af kitty\t", crate::CALL),
+            format!(
+                "{}Kitty is running as pid 4677, and its config watcher may already reload it on its own.",
+                crate::THINK
+            ),
+            format!("{}I'll send it USR1 anyway.", crate::THINK),
+            format!("{}Reload the kitty server\t1 call", crate::PROGRAM),
+            format!("{}✓\tsh\tkill -USR1 4677\t", crate::CALL),
+            "Done.".to_string(),
+        ]
+        .to_vec();
+        let lines = crate::transcript(&body);
+        let thinking = lines
+            .iter()
+            .position(|line| line.text.starts_with("Kitty is running"))
+            .unwrap();
+        let open = std::collections::HashMap::from([(thinking, true)]);
+        let fold = Fold {
+            open: Some(&open),
+            ..Fold::default()
+        };
+        let rows = texts(&transcript_rows(&body, 60, None, fold).rows);
+        let head = rows
+            .iter()
+            .position(|row| row.starts_with("▾ Kitty is running"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[head - 1].starts_with("▸ Find kitty"),
+            "no blank row above the header: {rows:#?}"
+        );
+        assert!(
+            rows[head + 1].starts_with("│ Kitty is running"),
+            "the body on a gutter, right under: {rows:#?}"
+        );
+        let end = head
+            + 1
+            + rows[head + 1..]
+                .iter()
+                .position(|row| !row.starts_with("│ "))
+                .unwrap();
+        assert!(
+            rows[end].starts_with("▸ Reload the kitty server"),
+            "no blank row under the body: {rows:#?}"
+        );
+        assert!(rows[head + 1..end].iter().any(|row| row.contains("USR1")));
+        // Opening a program: its calls on the gutter, no second title.
+        let program = lines
+            .iter()
+            .position(|line| line.text.starts_with("Find kitty"))
+            .unwrap();
+        let open = std::collections::HashMap::from([(program, true)]);
+        let fold = Fold {
+            open: Some(&open),
+            ..Fold::default()
+        };
+        let rows = texts(&transcript_rows(&body, 60, None, fold).rows);
+        let head = rows
+            .iter()
+            .position(|row| row.starts_with("▾ Find kitty"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[head + 1].starts_with("│ ✓ sh    pgrep -af kitty"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[head + 2].starts_with("▸ Kitty is running"),
+            "{rows:#?}"
+        );
+        println!("{}", rows.join("\n"));
+    }
 
     #[test]
     fn a_message_is_laid_out_with_its_clock_row() {

@@ -925,7 +925,12 @@ fn first_prompt(body: &str) -> Option<String> {
         .map_while(|line| line.strip_prefix(crate::IMAGE))
         .next()
         .map(|line| short_name(line.split('\t').next().unwrap_or_default()));
-    title_from(&prompt.join("\n"), image.as_deref())
+    // Image tokens say nothing about what the session is for.
+    let mut text = prompt.join("\n");
+    for (range, _) in shroom_ai::image::tokens(&text).into_iter().rev() {
+        text.replace_range(range, "");
+    }
+    title_from(text.trim(), image.as_deref())
 }
 
 /// A session name from a prompt: its first line, spaces collapsed, at most
@@ -1397,13 +1402,13 @@ fn history(body: &[String]) -> Vec<Message> {
         }
         if !user.is_empty() {
             let images = std::mem::take(&mut shown);
-            messages.push(shroom_ai::image::user_message(user.trim(), images));
+            messages.push(shroom_ai::image::inline_message(user.trim(), images));
             user.clear();
         }
     }
     flush(&mut messages, &mut thinking, &mut text);
     if !user.trim().is_empty() || !shown.is_empty() {
-        messages.push(shroom_ai::image::user_message(user.trim(), shown));
+        messages.push(shroom_ai::image::inline_message(user.trim(), shown));
     }
     messages
 }
@@ -1767,11 +1772,15 @@ pub struct Chat {
     /// Wheel movement not yet a whole step, and the mode it belongs to.
     wheel_rest: f32,
     wheel_mode: Mode,
-    /// Images waiting to go with the next prompt (chips above the input).
-    attached: Vec<shroom_ai::Image>,
+    /// Images waiting to go with the next prompt, by the number of their
+    /// `[Image #N]` token in the box (chips above the input). One whose
+    /// token was deleted is not sent.
+    attached: Vec<(usize, shroom_ai::Image)>,
+    /// The number the next attached image's token takes.
+    next_image: usize,
     /// Images being prepared off the UI thread; they join `attached`.
-    preparing: Receiver<Result<shroom_ai::Image, String>>,
-    prepare_tx: Sender<Result<shroom_ai::Image, String>>,
+    preparing: Receiver<(usize, Result<shroom_ai::Image, String>)>,
+    prepare_tx: Sender<(usize, Result<shroom_ai::Image, String>)>,
     /// Attachments queued and not yet back from preparation.
     pending_images: usize,
     /// One-shot message on the status row (errors, "copied"); next input clears it.
@@ -1949,6 +1958,7 @@ impl Chat {
             wheel_rest: 0.0,
             wheel_mode: Mode::Chat,
             attached: Vec::new(),
+            next_image: 0,
             preparing,
             prepare_tx,
             pending_images: 0,
@@ -2065,7 +2075,7 @@ impl Chat {
         self.cancel.is_none()
             && !self.clock.generating()
             && self.pending_images == 0
-            && self.attached.is_empty()
+            && self.placed().is_empty()
             && self.mode == Mode::Chat
             && self.editor.text().trim().is_empty()
     }
@@ -2077,9 +2087,11 @@ impl Chat {
         self
     }
 
-    /// Attach image bytes (a clipboard image): prepared off the UI thread,
-    /// then shown as a chip above the prompt.
+    /// Attach image bytes (a clipboard image): its `[Image #N]` token goes
+    /// in at the caret, where the model will see the image; the image is
+    /// prepared off the UI thread and shown as a chip above the prompt.
     pub fn attach_image(&mut self, bytes: Vec<u8>, name: &str) {
+        let number = self.place_token();
         let (store, tx, name) = (
             self.image_store(),
             self.prepare_tx.clone(),
@@ -2087,12 +2099,17 @@ impl Chat {
         );
         self.pending_images += 1;
         thread::spawn(move || {
-            let _ = tx.send(shroom_ai::image::prepare_kept(&bytes, &name, &store));
+            let _ = tx.send((
+                number,
+                shroom_ai::image::prepare_kept(&bytes, &name, &store),
+            ));
         });
     }
 
-    /// Attach an image file (dropped, pasted as a path, or `@path`).
+    /// Attach an image file (dropped or pasted as a path): its token goes in
+    /// at the caret, as for a clipboard image.
     pub fn attach_file(&mut self, path: PathBuf) {
+        let number = self.place_token();
         let (store, tx) = (self.image_store(), self.prepare_tx.clone());
         self.pending_images += 1;
         thread::spawn(move || {
@@ -2103,13 +2120,109 @@ impl Chat {
                 );
                 format!("{name}: {why}")
             });
-            let _ = tx.send(prepared);
+            let _ = tx.send((number, prepared));
         });
     }
 
+    /// Type the next image's `[Image #N]` token at the caret, set off by
+    /// spaces, and return its number.
+    fn place_token(&mut self) -> usize {
+        if self.attached.is_empty() && self.pending_images == 0 {
+            self.next_image = 0;
+        }
+        self.next_image += 1;
+        let number = self.next_image;
+        let (text, at) = (self.editor.text(), self.editor.cursor());
+        let at = self.editor.selection().map_or(at, |range| range.start);
+        let before = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let after = self.editor.selection().map_or(at, |range| range.end);
+        let after = !text[after..].starts_with(char::is_whitespace);
+        let token = format!(
+            "{}[Image #{number}]{}",
+            if before { " " } else { "" },
+            if after { " " } else { "" }
+        );
+        self.editor.insert(&token);
+        number
+    }
+
+    /// A prepared image is back: it waits for the prompt, or, if it could
+    /// not be read, its token leaves the box.
+    fn prepared(&mut self, number: usize, prepared: Result<shroom_ai::Image, String>) {
+        match prepared {
+            Ok(image) => self.attached.push((number, image)),
+            Err(why) => {
+                let token = format!("[Image #{number}]");
+                if let Some(at) = self.editor.text().find(&token) {
+                    let cursor = self.editor.cursor();
+                    self.editor.move_to(at, false);
+                    self.editor.move_to(at + token.len(), true);
+                    self.editor.backspace(false);
+                    let back = if cursor >= at + token.len() {
+                        cursor - token.len()
+                    } else {
+                        cursor.min(at)
+                    };
+                    self.editor
+                        .move_to(back.min(self.editor.text().len()), false);
+                }
+                self.notice = Some(format!("can't attach: {why}"));
+            }
+        }
+    }
+
+    /// The attached images whose token is still in the box, by number.
+    fn placed(&self) -> Vec<&(usize, shroom_ai::Image)> {
+        let numbers: Vec<usize> = shroom_ai::image::tokens(self.editor.text())
+            .into_iter()
+            .map(|(_, number)| number)
+            .collect();
+        let mut placed: Vec<_> = self
+            .attached
+            .iter()
+            .filter(|(number, _)| numbers.contains(number))
+            .collect();
+        placed.sort_by_key(|(number, _)| *number);
+        placed
+    }
+
     /// Images waiting to go with the next prompt.
-    pub fn attachments(&self) -> &[shroom_ai::Image] {
-        &self.attached
+    pub fn attachments(&self) -> Vec<shroom_ai::Image> {
+        self.placed()
+            .into_iter()
+            .map(|(_, image)| image.clone())
+            .collect()
+    }
+
+    /// `prompt` with its image tokens renumbered 1, 2, … in reading order,
+    /// and the images in that order: what is sent, and what the transcript
+    /// keeps. A token with no image stays as typed.
+    fn placed_prompt(&self, prompt: &str) -> (String, Vec<shroom_ai::Image>) {
+        let mut images = Vec::new();
+        let mut order: Vec<usize> = Vec::new();
+        let mut text = String::with_capacity(prompt.len());
+        let mut from = 0;
+        for (range, number) in shroom_ai::image::tokens(prompt) {
+            let Some((_, image)) = self.attached.iter().find(|(n, _)| *n == number) else {
+                continue;
+            };
+            let new = match order.iter().position(|n| *n == number) {
+                Some(index) => index + 1,
+                None => {
+                    order.push(number);
+                    images.push(image.clone());
+                    order.len()
+                }
+            };
+            text.push_str(&prompt[from..range.start]);
+            text.push_str(&format!("[Image #{new}]"));
+            from = range.end;
+        }
+        text.push_str(&prompt[from..]);
+        (text, images)
     }
 
     /// Wait (up to `timeout`) until queued attachments are prepared; for
@@ -2121,12 +2234,9 @@ impl Chat {
                 .preparing
                 .recv_timeout(deadline - std::time::Instant::now())
             {
-                Ok(prepared) => {
+                Ok((number, prepared)) => {
                     self.pending_images -= 1;
-                    match prepared {
-                        Ok(image) => self.attached.push(image),
-                        Err(why) => self.notice = Some(format!("can't attach: {why}")),
-                    }
+                    self.prepared(number, prepared);
                 }
                 Err(_) => break,
             }
@@ -2139,12 +2249,13 @@ impl Chat {
 
     /// `▣ shot.png 1280×720   ▣ mock.jpg 900×600   ◌ preparing…` or None.
     fn chips(&self, width: usize) -> Option<Row> {
-        if self.attached.is_empty() && self.pending_images == 0 {
+        let placed = self.placed();
+        if placed.is_empty() && self.pending_images == 0 {
             return None;
         }
         let mut row = vec![run(" ", layout::TEXT)];
-        for image in &self.attached {
-            row.push(run("▣ ", layout::IMAGE_INK));
+        for (number, image) in &placed {
+            row.push(run(format!("▣ #{number} "), layout::IMAGE_INK));
             row.push(run(short_name(&image.name), layout::TEXT));
             row.push(run(format!(" {}×{}   ", image.width, image.height), DIM));
         }
@@ -2152,7 +2263,7 @@ impl Chat {
             row.push(run("◌ preparing…", DIM));
         }
         // A model that can't see gets each image's size, format and path.
-        if !self.attached.is_empty() && !self.sees_images() {
+        if !placed.is_empty() && !self.sees_images() {
             row.push(run(
                 "· this model can't see images: it gets size and path",
                 Paint::fg(NIGHT.code),
@@ -2894,13 +3005,10 @@ impl Chat {
             self.cache = None;
             changed = true;
         }
-        while let Ok(prepared) = self.preparing.try_recv() {
+        while let Ok((number, prepared)) = self.preparing.try_recv() {
             changed = true;
             self.pending_images = self.pending_images.saturating_sub(1);
-            match prepared {
-                Ok(image) => self.attached.push(image),
-                Err(why) => self.notice = Some(format!("can't attach: {why}")),
-            }
+            self.prepared(number, prepared);
         }
         while let Ok(catalog) = self.catalogs.try_recv() {
             self.catalog = catalog;
@@ -5475,10 +5583,24 @@ impl Chat {
             Key::Enter if shift || alt => editor.insert("\n"),
             Key::Enter => self.send(),
             Key::Tab => editor.insert("    "),
-            Key::Backspace if editor.is_empty() && !self.attached.is_empty() => {
-                let removed = self.attached.pop();
-                if let Some(image) = removed {
-                    self.notice = Some(format!("✓ removed {}", short_name(&image.name)));
+            // An image token goes whole: one key takes the image out.
+            Key::Backspace | Key::Delete if !ctrl && !alt && editor.selection().is_none() => {
+                let at = editor.cursor();
+                let token = shroom_ai::image::tokens(editor.text()).into_iter().find(
+                    |(range, _)| match key {
+                        Key::Backspace => range.start < at && at <= range.end,
+                        _ => range.start <= at && at < range.end,
+                    },
+                );
+                match token {
+                    Some((range, _)) => {
+                        editor.move_to(range.start, false);
+                        editor.move_to(range.end, true);
+                        editor.backspace(false);
+                        self.notice = Some("✓ image removed · ctrl+z brings it back".into());
+                    }
+                    None if key == Key::Backspace => editor.backspace(false),
+                    None => editor.delete(false),
                 }
             }
             Key::Backspace => editor.backspace(ctrl || alt),
@@ -5518,7 +5640,7 @@ impl Chat {
                 self.stop();
             }
             // Twice on an empty box: rewind (as in Claude Code).
-            Key::Esc if editor.is_empty() && self.attached.is_empty() => {
+            Key::Esc if editor.is_empty() => {
                 let now = std::time::Instant::now();
                 let twice = self.last_esc.is_some_and(|then| {
                     now.duration_since(then) < std::time::Duration::from_millis(600)
@@ -5592,13 +5714,13 @@ impl Chat {
             self.notice = Some("an image is still being prepared · a moment".into());
             return;
         }
-        // `@path` to an image attaches it; the words stay in the prompt.
-        let mut images = std::mem::take(&mut self.attached);
+        // Pasted images go where their tokens are; `@path` to an image
+        // attaches it after the text, and the words stay in the prompt.
+        let (prompt, mut images) = self.placed_prompt(&prompt);
         for path in mentioned_images(&prompt, &self.cwd()) {
             match shroom_ai::image::prepare_file(&path, &self.image_store()) {
                 Ok(image) => images.push(image),
                 Err(why) => {
-                    self.attached = images;
                     self.notice = Some(format!("can't attach {}: {why}", path.display()));
                     return;
                 }
@@ -5613,9 +5735,11 @@ impl Chat {
         // One run at a time. Typed into the session that is answering, the
         // message steers it: the agent reads it after its current step.
         if self.clock.generating() {
-            // ponytail: images can't steer a running answer; they wait.
-            self.attached = images;
+            // ponytail: images can't steer a running answer; they wait in the box.
             match &self.steer {
+                _ if !images.is_empty() => {
+                    self.notice = Some("images wait for this answer to end · esc stops it".into())
+                }
                 Some(inbox) if self.live_doc == viewed && !prompt.is_empty() => {
                     if let Ok(mut queue) = inbox.lock() {
                         queue.push(prompt);
@@ -5630,6 +5754,7 @@ impl Chat {
         let Some(doc) = self.client.app().selected().map(|doc| doc.id) else {
             return;
         };
+        self.attached.clear();
         self.start(doc, prompt, images, resume);
     }
 
@@ -5662,7 +5787,7 @@ impl Chat {
         }
         let body = self.body_len(doc);
         let mark = git::Mark::new(if resume { "" } else { &prompt }, body, messages.len());
-        messages.push(shroom_ai::image::user_message(&prompt, images));
+        messages.push(shroom_ai::image::inline_message(&prompt, images));
         self.append_to(doc, &turn);
         // An unnamed session takes its first prompt as its name.
         if let Some(doc) = self.client.app().selected()
@@ -6586,7 +6711,7 @@ impl Chat {
             hints: keys,
             notice,
             generating: self.clock.generating(),
-            can_send: !self.editor.is_empty() || !self.attached.is_empty(),
+            can_send: !self.editor.is_empty(),
             effort: self.effort_panel(),
         }
     }
@@ -7115,9 +7240,6 @@ impl Chat {
                 }
                 _ => {}
             }
-            if chat && !self.attached.is_empty() && !typing {
-                items.push("backspace removes image");
-            }
             if chat && self.scroll > 0 && !typing {
                 items.push("ctrl+end newest");
             }
@@ -7569,8 +7691,8 @@ mod tests {
             .expect("an open step");
         let body_row = open
             .iter()
-            .position(|r| r.starts_with("⏵ read config"))
-            .expect("what it did");
+            .position(|r| r.starts_with("│ ") && r.contains("cargo test"))
+            .expect("what it did, on the step's gutter");
         assert!(chat.hover_row(body_row, 4));
         assert_eq!(
             chat.hovered,
@@ -7787,11 +7909,19 @@ mod tests {
         // A click opens that step alone: the reasoning above stays folded.
         chat.click(at, 4, 1, super::Mods::default());
         let open = text(&mut chat);
+        let head = open
+            .iter()
+            .position(|r| r.starts_with("▾ read config"))
+            .unwrap_or_else(|| panic!("{open:#?}"));
         assert!(
-            open.iter().any(|r| r.starts_with("⏵ read config")),
-            "{open:#?}"
+            open[head + 1].starts_with("│ "),
+            "the body sits right under its header, on a gutter: {open:#?}"
         );
-        assert!(open.iter().any(|r| r.contains("✗ sh    cargo test -q")));
+        assert!(
+            !open.iter().any(|r| r.starts_with("⏵ read config")),
+            "the header is the title: {open:#?}"
+        );
+        assert!(open.iter().any(|r| r.contains("│ ✗ sh    cargo test -q")));
         assert!(
             open.iter().any(|r| r.starts_with("▸ look at the files")),
             "the other step is untouched: {open:#?}"
@@ -7815,7 +7945,7 @@ mod tests {
         chat.click(thinking, 4, 1, super::Mods::default());
         let one = text(&mut chat);
         assert!(
-            one.iter().any(|r| r.starts_with("✻ look at the files")),
+            one.iter().any(|r| r.starts_with("│ look at the files")),
             "{one:#?}"
         );
         assert!(
@@ -10846,13 +10976,66 @@ mod image_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    const CTRL_MODS: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+
+    #[test]
+    fn a_pasted_image_goes_in_where_the_caret_is() {
+        let (mut chat, dir, png) = setup();
+        chat.paste("compare this");
+        chat.attach_image(std::fs::read(&png).unwrap(), "clipboard");
+        chat.paste("with that");
+        chat.attach_file(png.clone());
+        chat.paste("please");
+        chat.settle_attachments(Duration::from_secs(5));
+        assert_eq!(
+            chat.editor.text(),
+            "compare this [Image #1] with that [Image #2] please"
+        );
+        // The first token goes and the second is renumbered in what is sent.
+        let at = chat.editor.text().find("[Image #1]").unwrap();
+        chat.editor.move_to(at, false);
+        chat.key(Key::Delete, Mods::default());
+        assert_eq!(
+            chat.editor.text(),
+            "compare this  with that [Image #2] please"
+        );
+        assert_eq!(chat.attachments().len(), 1, "the image went with its token");
+        chat.key(Key::Enter, Mods::default());
+        let body = chat.client.app().selected().unwrap().body.clone();
+        assert!(
+            body.contains("❯ compare this  with that [Image #1] please"),
+            "{body}"
+        );
+        let lines: Vec<String> = body.lines().map(String::from).collect();
+        let rebuilt = super::history(&lines);
+        let shape: Vec<&str> = rebuilt[0]
+            .content
+            .iter()
+            .map(|c| match c {
+                shroom_ai::Content::Text { .. } => "text",
+                shroom_ai::Content::Image(_) => "image",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["text", "image", "text"],
+            "the image sits in the text"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn attach_show_remove_and_send() {
         let (mut chat, dir, png) = setup();
         chat.paste(&png.display().to_string());
         chat.settle_attachments(Duration::from_secs(5));
         assert_eq!(chat.attachments().len(), 1, "{:?}", chat.notice);
-        assert!(chat.editor.is_empty(), "the path was not typed");
+        assert_eq!(chat.editor.text(), "[Image #1] ", "its token, not the path");
         let frame = chat.frame(80, 20);
         let text: Vec<String> = frame
             .rows
@@ -10860,15 +11043,19 @@ mod image_tests {
             .map(|r| r.iter().map(|run| run.text.as_str()).collect())
             .collect();
         assert!(
-            text.iter().any(|row| row.contains("▣ my shot.png 12×8")),
+            text.iter().any(|row| row.contains("▣ #1 my shot.png 12×8")),
             "chip shown: {text:?}"
         );
 
         chat.key(Key::Backspace, Mods::default());
+        chat.key(Key::Backspace, Mods::default());
         assert!(
-            chat.attachments().is_empty(),
-            "backspace on an empty prompt removes it"
+            chat.attachments().is_empty() && chat.editor.is_empty(),
+            "backspace takes the token, and the image, whole"
         );
+        chat.key(Key::Char('z'), CTRL_MODS);
+        assert_eq!(chat.attachments().len(), 1, "undo brings it back");
+        chat.editor = super::Editor::default();
 
         chat.attach_image(std::fs::read(&png).unwrap(), "clipboard");
         chat.settle_attachments(Duration::from_secs(5));
@@ -10895,7 +11082,7 @@ mod image_tests {
         chat.key(Key::Enter, Mods::default());
         assert!(chat.attachments().is_empty(), "sent with the prompt");
         let body = chat.client.app().selected().unwrap().body.clone();
-        assert!(body.contains("❯ what is this?"));
+        assert!(body.contains("❯ [Image #1] what is this?"), "{body}");
         assert!(body.contains("▣ clipboard\t12×8\timage/png\t"), "{body}");
         // The transcript rebuilds the image after a restart.
         let lines: Vec<String> = body.lines().map(String::from).collect();

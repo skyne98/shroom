@@ -333,6 +333,69 @@ pub fn fit(messages: &mut [Message]) -> usize {
     drop_oldest(messages, MAX_IMAGES, "too many images for one request")
 }
 
+/// Every `[Image #N]` token in `text`: (where it is, N), in order.
+pub fn tokens(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
+    const OPEN: &str = "[Image #";
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(OPEN) {
+        let start = from + found;
+        let digits = &text[start + OPEN.len()..];
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        from = start + OPEN.len();
+        if len == 0 || !digits[len..].starts_with(']') {
+            continue;
+        }
+        if let Ok(number) = digits[..len].parse() {
+            let end = start + OPEN.len() + len + 1;
+            out.push((start..end, number));
+            from = end;
+        }
+    }
+    out
+}
+
+/// A user message with its images where the prompt names them: an
+/// `[Image #N]` token gives way to the N-th image (sent under its own
+/// `[Image #N] …` label, numbered across the conversation). Images no
+/// token placed follow the text; a token with no image stays text.
+pub fn inline_message(text: &str, images: Vec<Image>) -> Message {
+    let mut images: Vec<Option<Image>> = images.into_iter().map(Some).collect();
+    let mut content = Vec::new();
+    let mut from = 0;
+    let push_text = |content: &mut Vec<Content>, piece: &str| {
+        if !piece.trim().is_empty() {
+            content.push(Content::Text {
+                text: piece.to_string(),
+            });
+        }
+    };
+    for (range, number) in tokens(text) {
+        let Some(image) = number
+            .checked_sub(1)
+            .and_then(|index| images.get_mut(index))
+            .and_then(Option::take)
+        else {
+            continue;
+        };
+        push_text(&mut content, &text[from..range.start]);
+        content.push(Content::Image(image));
+        from = range.end;
+    }
+    push_text(&mut content, &text[from..]);
+    if content.is_empty() {
+        content.push(Content::Text {
+            text: String::new(),
+        });
+    }
+    content.extend(images.into_iter().flatten().map(Content::Image));
+    Message {
+        role: Role::User,
+        content,
+        tool_call_id: None,
+    }
+}
+
 /// A user message with text and images.
 pub fn user_message(text: &str, images: Vec<Image>) -> Message {
     let mut content = vec![Content::Text {
@@ -540,6 +603,45 @@ mod tests {
         let image = prepare(&gif, "a.gif", &dir).unwrap();
         assert_eq!(image.mime, "image/png");
         assert_eq!(image.original, None, "same size, only re-encoded");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tokens_place_images_inside_the_text() {
+        assert_eq!(
+            tokens("a [Image #2] b [Image #] [Image #x] [Image #10]"),
+            [(2..12, 2), (36..47, 10)]
+        );
+        let dir = store();
+        let one = prepare(&png(4, 3), "one.png", &dir).unwrap();
+        let two = prepare(&png(5, 3), "two.png", &dir).unwrap();
+        let message = inline_message(
+            "compare [Image #2] with [Image #1] please",
+            vec![two.clone(), one.clone()],
+        );
+        let shape: Vec<String> = message
+            .content
+            .iter()
+            .map(|content| match content {
+                Content::Text { text } => text.clone(),
+                Content::Image(image) => format!("<{}>", image.name),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["compare ", "<one.png>", " with ", "<two.png>", " please"]
+        );
+        // No token: the image follows the text, as before.
+        let message = inline_message("look", vec![one]);
+        assert!(matches!(&message.content[1], Content::Image(i) if i.name == "one.png"));
+        // An image alone is still a valid message.
+        let message = inline_message("[Image #1]", vec![two.clone()]);
+        assert_eq!(message.content.len(), 1);
+        // A token with no image stays text; it does not take another's.
+        let message = inline_message("[Image #5] and", vec![two]);
+        assert!(matches!(&message.content[0], Content::Text { text } if text == "[Image #5] and"));
+        assert!(matches!(&message.content[1], Content::Image(_)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

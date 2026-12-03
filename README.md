@@ -185,6 +185,9 @@ targets:
 - **ctrl+c** copies the selection (else clears the box; twice quits);
   **ctrl+shift+c** and **ctrl+insert** only copy. **ctrl+v**,
   **ctrl+shift+v** and **shift+insert** paste.
+- A pasted or dropped image goes in at the caret as `[Image #1]`, and the
+  model sees it right there in the message; backspace or delete takes the
+  token and the image together (ctrl+z brings them back).
 - **f1** lists every key.
 
 Terminals keep some ctrl+shift keys for themselves (kitty: copy, tabs,
