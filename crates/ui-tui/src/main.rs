@@ -329,7 +329,7 @@ fn pointer(
 ) -> bool {
     let (row, col) = (event.row as usize, event.column as usize);
     match event.kind {
-        MouseEventKind::Moved => chat.hover_row(row),
+        MouseEventKind::Moved => chat.hover_row(row, col),
         MouseEventKind::Down(MouseButton::Left) => {
             let count = clicks.pressed(event.column, event.row);
             *exit = apply(chat.click(row, col, count, mods(event.modifiers)), chat);

@@ -1975,10 +1975,10 @@ impl Chat {
     /// The pointer at a screen row of the last frame. Rows that do something
     /// on a click lean toward the accent while it is over them; returns
     /// whether the highlight changed, so a client redraws only then.
-    pub fn hover_row(&mut self, row: usize) -> bool {
+    pub fn hover_row(&mut self, row: usize, col: usize) -> bool {
         let before = self.look();
         self.pointer = Some(row);
-        self.hovered = self.target_at(row);
+        self.hovered = self.target_at(row, col);
         before != self.look()
     }
 
@@ -2005,9 +2005,13 @@ impl Chat {
     }
 
     /// What a row of the last frame highlights: itself when a click there does
-    /// something, the head of its code panel when it is inside one.
-    fn target_at(&self, row: usize) -> Option<usize> {
+    /// something, the head of its code panel when it is inside one. A column
+    /// beside the content column points at nothing: the margin is no row's.
+    fn target_at(&self, row: usize, col: usize) -> Option<usize> {
         if self.mode != Mode::Chat {
+            return None;
+        }
+        if col < self.margin || col >= self.margin + self.cols {
             return None;
         }
         match self.hits.get(row).and_then(Option::as_ref) {
@@ -6263,7 +6267,7 @@ mod tests {
             .position(|row| line(row).contains("which resolver?"))
             .expect("prompt shown");
         // The pointer arrives: the row gets a band and its mark the accent.
-        assert!(chat.hover_row(at), "a click target lights up");
+        assert!(chat.hover_row(at, 4), "a click target lights up");
         let frame = chat.frame(80, 24);
         let row = &frame.rows[at];
         assert_eq!(row[0].text, "▸ ");
@@ -6274,11 +6278,11 @@ mod tests {
             "a band under it: {row:?}"
         );
         // The same row: nothing to redraw.
-        assert!(!chat.hover_row(at));
+        assert!(!chat.hover_row(at, 4));
         // A row that does nothing on a click lets go of the band.
-        assert!(chat.hover_row(prompt), "the highlight moves off");
+        assert!(chat.hover_row(prompt, 4), "the highlight moves off");
         assert_eq!(chat.hovered, None);
-        assert!(!chat.hover_row(prompt), "and settles");
+        assert!(!chat.hover_row(prompt, 4), "and settles");
         let frame = chat.frame(80, 24);
         assert!(
             frame.rows[at]
@@ -6316,7 +6320,7 @@ mod tests {
             .expect("a mouse client labels the button");
         assert_eq!(frame.rows[at][dim].paint.bg, Some(crate::NIGHT.surface));
         // Hover: the two spaces around the word become one chip.
-        assert!(chat.hover_row(at));
+        assert!(chat.hover_row(at, 4));
         let frame = chat.frame(80, 24);
         let chip = &frame.rows[at];
         assert_eq!(
@@ -6332,7 +6336,7 @@ mod tests {
         // The whole block lights the button, not only the head: the highlight
         // stays on the head, and only the hint under it changes.
         let code = at + 1;
-        assert!(chat.hover_row(code));
+        assert!(chat.hover_row(code, 4));
         assert_eq!(chat.pointer, Some(code));
         let frame = chat.frame(80, 24);
         let hint: String = frame.rows[frame.status]
@@ -6389,7 +6393,7 @@ mod tests {
             .iter()
             .position(|r| r.starts_with("▸ read config"))
             .expect("a folded step");
-        assert!(chat.hover_row(at));
+        assert!(chat.hover_row(at, 4));
         assert!(
             hint(&mut chat).contains("click opens the step"),
             "{}",
@@ -6407,7 +6411,7 @@ mod tests {
             .iter()
             .position(|r| r.starts_with("⏵ read config"))
             .expect("what it did");
-        assert!(chat.hover_row(body_row));
+        assert!(chat.hover_row(body_row, 4));
         assert_eq!(
             chat.hovered,
             Some(head),
@@ -6420,7 +6424,7 @@ mod tests {
             "the body copies and selects, it does not fold: {}",
             hint(&mut chat)
         );
-        assert!(chat.hover_row(head));
+        assert!(chat.hover_row(head, 4));
         assert!(
             hint(&mut chat).contains("click folds the step"),
             "{}",
@@ -6552,7 +6556,7 @@ mod tests {
             "no band until the pointer is on it"
         );
 
-        assert!(chat.hover_row(at), "the finished step takes the hover");
+        assert!(chat.hover_row(at, 4), "the finished step takes the hover");
         let frame = chat.frame(80, 30);
         assert_eq!(
             frame.rows[at][0].paint.bg,
@@ -7888,6 +7892,36 @@ mod motion_tests {
     }
 
     #[test]
+    fn the_margin_beside_the_column_points_at_nothing() {
+        let (mut chat, dir) = chat();
+        let mut t = Instant::now();
+        chat.frame_at(COLS, ROWS, t);
+        chat.steer = Some(std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "queued text".to_string(),
+        ])));
+        // A wide window: the reading column is centered, with margins beside it.
+        let frame = chat.frame_at(200, ROWS, t);
+        let rows = text(&frame);
+        let at = rows
+            .iter()
+            .position(|row| row.contains("queued text"))
+            .unwrap_or_else(|| panic!("the queue is listed: {rows:?}"));
+        let margin = frame.column.start;
+        assert!(margin > 0, "a wide window centers the column: {margin}");
+
+        assert!(
+            !chat.hover_row(at, margin - 1),
+            "beside the column the row does not lift"
+        );
+        assert!(
+            !chat.hover_row(at, margin + frame.column.len()),
+            "nor past its other edge"
+        );
+        assert!(chat.hover_row(at, margin + 2), "on it, it lifts");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_queued_message_lists_above_the_prompt_and_drops_on_click() {
         let (mut chat, dir) = chat();
         let mut t = Instant::now();
@@ -7914,7 +7948,7 @@ mod motion_tests {
         );
         assert!(at > before.viewport, "queued rows sit under the transcript");
 
-        assert!(chat.hover_row(at), "the row takes the hover");
+        assert!(chat.hover_row(at, 4), "the row takes the hover");
         let rows = text(&chat.frame_at(COLS, ROWS, t));
         assert!(
             rows[at].contains('×'),

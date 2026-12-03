@@ -529,7 +529,7 @@ impl Root {
             // Merely moving: the row under the pointer lifts, a code panel
             // lights its copy button.
             let changed = match self.cell_at(event.position.x, event.position.y) {
-                Some((row, _)) => self.chat.hover_row(row),
+                Some((row, col)) => self.chat.hover_row(row, col),
                 None => self.chat.unhover(),
             };
             if changed {
