@@ -347,8 +347,11 @@ pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
     for job in running.iter().take(DOCK_JOBS) {
         let mut row = Row::new();
         let mut used = 0;
+        // The call gets a third of the row: a long command must leave room for
+        // how long it has been going and what it last said.
+        let call = clip(&job.call, (width / 3).max(16));
         add(&mut row, &mut used, width, "⏵ ", Paint::fg(NIGHT.accent));
-        add(&mut row, &mut used, width, &job.call, TEXT);
+        add(&mut row, &mut used, width, &call, TEXT);
         add(
             &mut row,
             &mut used,
@@ -2277,6 +2280,19 @@ mod tests {
             text(&narrow[0]).starts_with("⏵ sh cargo build"),
             "{:?}",
             text(&narrow[0])
+        );
+
+        // A long command keeps its time and its line on the row.
+        let long = vec![shroom_js::Running {
+            id: "j9".into(),
+            call: "sh for i in $(seq 1 60); do echo tick; sleep 5; done".into(),
+            secs: 3.0,
+            line: Some("tick".into()),
+        }];
+        let row = text(&job_rows(&long, 60)[0]);
+        assert!(
+            row.contains(" · 3.0s · tick"),
+            "the time and the line survive a long call: {row:?}"
         );
 
         // More than the dock shows: the rest are counted.
