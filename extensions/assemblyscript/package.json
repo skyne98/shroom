@@ -2,10 +2,11 @@
   "name": "shroom-ext-assemblyscript",
   "private": true,
   "description": "A test extension for shroom, in AssemblyScript",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "build": "./build.sh"
   },
   "devDependencies": {
-    "assemblyscript": "^0.28.2"
+    "assemblyscript": "0.28.21"
   }
 }

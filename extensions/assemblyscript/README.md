@@ -12,15 +12,14 @@ state it starts from may be an older shape: v1 was a bare number of frames.
 
     ./build.sh
 
-That compiles `src/plugin.ts` with the AssemblyScript compiler (fetched by
-`npx`), and installs `build/asm-ext.wasm` into
+That installs the compiler with `bun` (pinned by `bun.lock`), compiles
+`src/plugin.ts`, and installs `build/asm-ext.wasm` into
 `${XDG_DATA_HOME:-~/.local/share}/shroom/extensions`, where shroom looks for
 extensions. It is live within a quarter second -- no restart, no rebuild of the
 app. Remove that file to stop it running; `state/asm-ext.json` next to it is
 kept (and handed to whatever replaces it).
 
-`package.json` pins the compiler for `npm install`; the build script does not
-need a local `node_modules`.
+`bun install` on its own is enough for an editor: the build script does it too.
 
 ## Trying it without the app
 

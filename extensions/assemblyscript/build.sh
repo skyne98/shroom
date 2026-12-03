@@ -2,7 +2,8 @@
 # Builds build/asm-ext.wasm and installs it where shroom looks for extensions.
 set -euo pipefail
 cd "$(dirname "$0")"
-npx --yes -p assemblyscript@0.28.2 asc src/plugin.ts \
+bun install
+bun x asc src/plugin.ts \
   --outFile build/asm-ext.wasm \
   --optimize --shrinkLevel 1 \
   --runtime stub --noAssert \
