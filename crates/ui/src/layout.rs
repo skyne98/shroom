@@ -340,6 +340,15 @@ fn add(row: &mut Row, used: &mut usize, width: usize, text: &str, paint: Paint) 
 /// Running jobs the dock shows at most; the rest are counted.
 const DOCK_JOBS: usize = 3;
 
+/// How long a job has been going: "12.3s", then "1m05s".
+fn age(secs: f64) -> String {
+    if secs < 60.0 {
+        return format!("{secs:.1}s");
+    }
+    let total = secs as u64;
+    format!("{}m{:02}s", total / 60, total % 60)
+}
+
 /// One row per running job: what it is, how long it has been at it, and its
 /// newest line, clipped to `width`.
 pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
@@ -351,12 +360,14 @@ pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<Row> {
         // how long it has been going and what it last said.
         let call = clip(&job.call, (width / 3).max(16));
         add(&mut row, &mut used, width, "⏵ ", Paint::fg(NIGHT.accent));
+        add(&mut row, &mut used, width, &job.id, DIM);
+        add(&mut row, &mut used, width, " ", DIM);
         add(&mut row, &mut used, width, &call, TEXT);
         add(
             &mut row,
             &mut used,
             width,
-            &format!(" · {:.1}s", job.secs),
+            &format!(" · {}", age(job.secs)),
             DIM,
         );
         if let Some(line) = &job.line {
@@ -2265,11 +2276,26 @@ mod tests {
         ];
         let rows = job_rows(&jobs, 60);
         let texts: Vec<String> = rows.iter().map(|row| text(row)).collect();
-        assert_eq!(texts[0], "⏵ sh cargo build · 12.3s · compiling shroom-ui");
-        assert_eq!(texts[1], "⏵ sh npm start · 0.4s");
+        assert_eq!(
+            texts[0],
+            "⏵ j1 sh cargo build · 12.3s · compiling shroom-ui"
+        );
+        assert_eq!(texts[1], "⏵ j2 sh npm start · 0.4s");
+        let paint = |run: &str| {
+            rows[0]
+                .iter()
+                .find(|piece| piece.text == run)
+                .unwrap_or_else(|| panic!("{run:?} on the row: {texts:?}"))
+                .paint
+        };
         assert_eq!(rows[0][0].paint.fg, crate::NIGHT.accent, "the mark leads");
-        assert_eq!(rows[0][1].paint, TEXT, "the call reads");
-        assert_eq!(rows[0][3].paint, DIM, "its line is secondary");
+        assert_eq!(paint("j1"), DIM, "the id, for jobs.wait");
+        assert_eq!(paint("sh cargo build"), TEXT, "the call reads");
+        assert_eq!(
+            paint(" · compiling shroom-ui"),
+            DIM,
+            "its last line is secondary"
+        );
 
         // Narrow: pieces are clipped, never wrapped.
         let narrow = job_rows(&jobs, 20);
@@ -2277,7 +2303,7 @@ mod tests {
             assert!(row.iter().map(|run| run.text.width()).sum::<usize>() <= 20);
         }
         assert!(
-            text(&narrow[0]).starts_with("⏵ sh cargo build"),
+            text(&narrow[0]).starts_with("⏵ j1 sh cargo build"),
             "{:?}",
             text(&narrow[0])
         );
