@@ -388,6 +388,18 @@ fn legacy_prompt(body: &[String], index: usize) -> Option<&str> {
 
 pub fn transcript(body: &[String]) -> Vec<Line> {
     let legacy = !body.iter().any(|line| line.starts_with(USER));
+    transcript_lines(body, legacy)
+}
+
+/// Lines of a run in flight: answers, and the prompts typed while it
+/// worked (`❯ ` lines, each under its clock), as the stored transcript
+/// reads them.
+pub fn live_lines(text: &str) -> Vec<Line> {
+    let body: Vec<String> = text.lines().map(String::from).collect();
+    transcript_lines(&body, false)
+}
+
+fn transcript_lines(body: &[String], legacy: bool) -> Vec<Line> {
     let mut raw: Vec<Line> = Vec::with_capacity(body.len());
     // A clock line stamps the message under it; it is no line of its own.
     let mut at: Option<String> = None;

@@ -693,7 +693,21 @@ impl Laid {
 /// (thinking, tool programs, markdown text), one blank row between turns.
 /// `copy` labels code headers when the client has a mouse.
 pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
-    let parsed = transcript(body);
+    lines_rows(&transcript(body), width, copy, fold, false)
+}
+
+/// The run in flight (`text` as `serialize` writes it): laid out exactly
+/// as it will be once stored, prompts typed while it worked included, with
+/// the step happening now shown as it goes. `fold.base` keys its steps
+/// after the stored transcript's.
+pub fn live_rows(text: &str, width: usize, copy: Option<&str>, fold: Fold) -> Laid {
+    lines_rows(&crate::live_lines(text), width, copy, fold, true)
+}
+
+/// Prompts as bands (bubbles in the window), each answer as its turn;
+/// `live`: the last answer is still being written.
+fn lines_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold, live: bool) -> Laid {
+    let base = fold.base;
     let mut laid = Laid::default();
     let mut index = 0;
     while index < parsed.len() {
@@ -728,7 +742,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), pad..pad + wide, Panel::Prompt));
-            laid.anchors.push((index, top));
+            laid.anchors.push((base + index, top));
             clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
@@ -748,7 +762,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             }
             laid.panels
                 .push((top..laid.rows.len(), 0..width, Panel::Prompt));
-            laid.anchors.push((index, top));
+            laid.anchors.push((base + index, top));
             clock(&mut laid, top, parsed[index].at.as_deref());
             index += 1;
             continue;
@@ -758,7 +772,7 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
             .position(|line| line.role == Role::User)
             .map_or(parsed.len(), |offset| index + offset);
         let fold = Fold {
-            base: index,
+            base: base + index,
             ..fold
         };
         let top = laid.rows.len();
@@ -767,7 +781,8 @@ pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: 
         let at = parsed[index..end]
             .iter()
             .find_map(|line| line.at.as_deref());
-        laid.extend(turn_rows(&parsed[index..end], width, copy, fold, false));
+        let now = live && end == parsed.len();
+        laid.extend(turn_rows(&parsed[index..end], width, copy, fold, now));
         let first = first_row(&laid, top);
         clock(&mut laid, first, at);
         index = end;

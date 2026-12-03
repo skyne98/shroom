@@ -1172,8 +1172,9 @@ fn fallback_model(key: &str) -> Model {
 enum Segment {
     Thinking(String),
     Text(String),
-    /// A message the user typed while the run worked; it joined the run.
-    User(String),
+    /// A message the user typed while the run worked; it joined the run
+    /// (when, for its clock).
+    User(String, std::time::SystemTime),
     /// Images the agent read: shown under the program that read them.
     Images(Vec<shroom_ai::Image>),
     /// A one-line event (compaction, a subagent finishing): drawn like a
@@ -1268,7 +1269,10 @@ fn serialize(segments: &[Segment]) -> String {
                     out.push_str(&format!("{}{line}\n", crate::THINK));
                 }
             }
-            Segment::User(text) => out.push_str(&crate::user_turn(text)),
+            Segment::User(text, at) => {
+                out.push_str(&crate::clock_line(*at));
+                out.push_str(&crate::user_turn(text));
+            }
             Segment::Images(images) => {
                 for image in images {
                     out.push_str(&image_line(image));
@@ -3145,7 +3149,9 @@ impl Chat {
                 }
             }
             AgentUpdate::Usage(usage) => self.usage = usage,
-            AgentUpdate::Steered(text) => self.live.push(Segment::User(text)),
+            AgentUpdate::Steered(text) => self
+                .live
+                .push(Segment::User(text, std::time::SystemTime::now())),
             AgentUpdate::Job(text) => self.live.push(job_segment(&text)),
             AgentUpdate::Shown(images) => self.live.push(Segment::Images(images)),
             AgentUpdate::Compacting => self.live.push(Segment::Note {
@@ -6098,9 +6104,9 @@ impl Chat {
         let viewed = self.client.app().selected().map(|doc| doc.id);
         let answering = self.clock.running_secs().is_some() && viewed == self.live_doc;
         if answering {
-            let lines = crate::answer_lines(&serialize(&self.live));
             // The answer in flight folds what is done and shows what is
-            // happening now; ctrl+o shows all of it.
+            // happening now; ctrl+o shows all of it. A prompt typed while it
+            // worked is a prompt band, as it will be once stored.
             let fold = layout::Fold {
                 all: self.settings.details,
                 open: self.unfolded.get(&viewed.unwrap_or(0)),
@@ -6108,7 +6114,7 @@ impl Chat {
                 // click on one of its steps cannot open a stored step.
                 base: view.transcript.len(),
             };
-            tail = layout::turn_rows(&lines, width, copy, fold, true);
+            tail = layout::live_rows(&serialize(&self.live), width, copy, fold);
             if !tail.rows.is_empty() {
                 tail.rows.push(Row::new());
             }
@@ -7966,6 +7972,56 @@ mod tests {
                 .iter()
                 .any(|r| r.starts_with("✻ look at the files"))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prompt typed while the agent worked looks the same in the turn in
+    /// flight as it does once that turn is stored: a band with its `>`.
+    #[test]
+    fn a_queued_prompt_shows_like_any_prompt() {
+        use shroom_backend::Update;
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_reduced_motion(true);
+        chat.paste("go");
+        chat.key(super::Key::Enter, super::Mods::default());
+        chat.live.clear();
+        chat.apply(Update::Text("working on it\n".into()));
+        chat.apply(Update::Steered("also check the tests".into()));
+        chat.apply(Update::Text("checking the tests too\n".into()));
+        let rows = |chat: &mut super::Chat| -> Vec<(String, Option<u32>)> {
+            let frame = chat.frame(80, 30);
+            frame
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.iter().map(|run| run.text.as_str()).collect(),
+                        r.first().and_then(|run| run.paint.bg),
+                    )
+                })
+                .collect()
+        };
+        let band = |rows: &[(String, Option<u32>)], prompt: &str| {
+            rows.iter()
+                .find(|(text, _)| text.contains(prompt))
+                .cloned()
+                .unwrap_or_else(|| panic!("{prompt}: {rows:#?}"))
+        };
+        let live = rows(&mut chat);
+        let (first, first_bg) = band(&live, "> go");
+        let (queued, queued_bg) = band(&live, "also check the tests");
+        assert!(queued.starts_with("> also check the tests"), "{live:#?}");
+        assert_eq!(queued_bg, first_bg, "the same band");
+        assert!(first_bg.is_some());
+        let answer = live
+            .iter()
+            .position(|(text, _)| text.contains("checking the tests too"))
+            .unwrap();
+        assert!(
+            live[answer].0.starts_with("● "),
+            "a fresh answer under it: {live:#?}"
+        );
+        let _ = first;
         let _ = std::fs::remove_dir_all(dir);
     }
 
