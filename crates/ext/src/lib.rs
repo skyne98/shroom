@@ -16,8 +16,29 @@
 //! * `shroom_commands`: no input, returns the commands it adds to the one
 //!   menu, `[{"name": "demo", "about": "Open the demo card"}]`. Asked once,
 //!   when the plugin starts.
-//! * `shroom_command`: receives `{"name": "demo", "args": "..."}` and returns
-//!   what to put on screen, `{"title": "demo", "lines": ["..."]}`, or nothing.
+//! * `shroom_command`: receives `{"name": "demo", "args": "...", "ctx": {...}}`
+//!   and returns what to put on screen, `{"title": "demo", "lines": ["..."]}`,
+//!   or nothing. `"send": "..."` also sends the model that message, as if the
+//!   user typed it; with no lines no card opens.
+//!
+//! The agent side, for plugins that work with the model:
+//!
+//! * `shroom_functions`: no input, returns `{"docs": "...", "names":
+//!   ["tasks.create", ...]}`: functions the model can call from its `js`
+//!   tool, and the text (system prompt) that says how. Asked once, at start.
+//! * `shroom_call`: receives `{"name", "args": [...], "ctx"}` when the model
+//!   calls one, returns `{"ok": <value>, "text": "<one line for the log>"}`
+//!   or `{"error": "..."}`.
+//! * `shroom_remind`: receives the ctx as a run starts, returns `{"text":
+//!   "..."}` to put in front of the model with the user's message (a
+//!   `<system-reminder>`), or nothing.
+//! * `shroom_settled`: receives the ctx (with `outcome`, `turns`, `tokens`,
+//!   `auto`) when a run ended, returns `{"prompt", "note"}` to start another
+//!   run, or nothing.
+//! * `shroom_panel`: receives the ctx, returns `{"lines": [...]}` to show
+//!   above the message box for that session.
+//!
+//! The ctx says where: `{"session": "<project>#<id>", "now": <unix ms>}`.
 //!
 //! That is the whole "extend anything" surface: every action and every frame
 //! passes through here, and neither client knows plugins exist.
@@ -34,8 +55,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use std::sync::{Arc, Mutex};
+
 use extism::{Function, Manifest, Plugin, Wasm};
-use shroom_core::{Action, Dialog, Hooks, PluginCommand, View};
+use shroom_core::{Action, Continue, Dialog, Hooks, PluginCommand, PluginFunctions, View};
 
 pub const ACTION_HOOK: &str = "shroom_action";
 pub const VIEW_HOOK: &str = "shroom_view";
@@ -43,6 +66,15 @@ pub const INIT_HOOK: &str = "shroom_init";
 pub const STATE_HOOK: &str = "shroom_state";
 pub const COMMANDS_HOOK: &str = "shroom_commands";
 pub const COMMAND_HOOK: &str = "shroom_command";
+pub const FUNCTIONS_HOOK: &str = "shroom_functions";
+pub const CALL_HOOK: &str = "shroom_call";
+pub const REMIND_HOOK: &str = "shroom_remind";
+pub const SETTLED_HOOK: &str = "shroom_settled";
+pub const PANEL_HOOK: &str = "shroom_panel";
+
+/// How long one hook may run: a plugin stuck in a loop must not freeze the
+/// window (or a run) for good.
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often the directory is looked at, at most: a rebuilt plugin should
 /// take effect on the next frame, not once per frame's worth of stats.
@@ -81,6 +113,8 @@ struct Loaded {
     saved: Option<Vec<u8>>,
     /// What it added to the menu when it started.
     commands: Vec<PluginCommand>,
+    /// What it added to the model's `js` tool when it started.
+    functions: PluginFunctions,
 }
 
 impl Loaded {
@@ -88,7 +122,7 @@ impl Loaded {
     /// nothing). None when it does not load, or its init refuses.
     fn build(path: PathBuf, old: Option<&[u8]>) -> Option<Self> {
         let (_, changed, len) = file_stamp(&path);
-        let manifest = Manifest::new([Wasm::file(&path)]);
+        let manifest = Manifest::new([Wasm::file(&path)]).with_timeout(CALL_TIMEOUT);
         let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
         if plugin.function_exists(INIT_HOOK) {
             let old: &[u8] = old.unwrap_or(b"null");
@@ -101,6 +135,15 @@ impl Loaded {
             .ok()
             .and_then(|reply| sonic_rs::from_slice::<Vec<PluginCommand>>(&reply).ok())
             .unwrap_or_default();
+        let functions = if plugin.function_exists(FUNCTIONS_HOOK) {
+            plugin
+                .call::<&[u8], Vec<u8>>(FUNCTIONS_HOOK, b"")
+                .ok()
+                .and_then(|reply| sonic_rs::from_slice::<PluginFunctions>(&reply).ok())
+                .unwrap_or_default()
+        } else {
+            PluginFunctions::default()
+        };
         #[cfg(test)]
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
@@ -108,6 +151,7 @@ impl Loaded {
             plugin,
             saved: None,
             commands,
+            functions,
         })
     }
 
@@ -123,17 +167,56 @@ impl Loaded {
     }
 }
 
-/// The input of `shroom_command`: `{"name": "demo", "args": "..."}`, the
-/// two strings escaped (`serde` is not a dependency here, and neither is a
-/// second way to build a JSON object).
-fn command_payload(name: &str, args: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(name.len() + args.len() + 24);
+/// The input of `shroom_command`: `{"name": "demo", "args": "...", "ctx":
+/// {...}}`, the two strings escaped. `ctx` is JSON already.
+fn command_payload(name: &str, args: &str, ctx: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + args.len() + ctx.len() + 32);
     out.extend_from_slice(b"{\"name\":");
     string(&mut out, name);
     out.extend_from_slice(b",\"args\":");
     string(&mut out, args);
+    out.extend_from_slice(b",\"ctx\":");
+    out.extend_from_slice(if ctx.is_empty() {
+        b"null"
+    } else {
+        ctx.as_bytes()
+    });
     out.push(b'}');
     out
+}
+
+/// The input of `shroom_call`: `{"name", "args", "ctx"}`; `args` and `ctx`
+/// are JSON already.
+fn call_payload(name: &str, args: &str, ctx: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + args.len() + ctx.len() + 32);
+    out.extend_from_slice(b"{\"name\":");
+    string(&mut out, name);
+    out.extend_from_slice(b",\"args\":");
+    out.extend_from_slice(if args.is_empty() {
+        b"[]"
+    } else {
+        args.as_bytes()
+    });
+    out.extend_from_slice(b",\"ctx\":");
+    out.extend_from_slice(if ctx.is_empty() {
+        b"null"
+    } else {
+        ctx.as_bytes()
+    });
+    out.push(b'}');
+    out
+}
+
+#[derive(serde::Deserialize)]
+struct Lines {
+    #[serde(default)]
+    lines: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Text {
+    #[serde(default)]
+    text: String,
 }
 
 fn string(out: &mut Vec<u8>, text: &str) {
@@ -193,6 +276,7 @@ impl Ext {
             plugin,
             saved: None,
             commands: Vec::new(),
+            functions: PluginFunctions::default(),
         });
         Ok(())
     }
@@ -330,6 +414,95 @@ impl Ext {
         self.plugins.len()
     }
 
+    /// What every plugin adds to the model's `js` tool, in load order.
+    pub fn functions(&mut self) -> Vec<PluginFunctions> {
+        self.refresh();
+        self.plugins
+            .iter()
+            .filter(|loaded| !loaded.functions.names.is_empty())
+            .map(|loaded| loaded.functions.clone())
+            .collect()
+    }
+
+    /// The model called `name` (a plugin's function) with `args` (a JSON
+    /// array): the plugin's reply, `{"ok", "text"}` or `{"error"}`.
+    pub fn call_function(&mut self, name: &str, args: &str, ctx: &str) -> Result<Vec<u8>, String> {
+        self.refresh();
+        let loaded = self
+            .plugins
+            .iter_mut()
+            .find(|loaded| loaded.functions.names.iter().any(|n| n == name))
+            .ok_or_else(|| format!("{name}: no plugin offers it (removed?)"))?;
+        loaded
+            .plugin
+            .call::<&[u8], Vec<u8>>(CALL_HOOK, &call_payload(name, args, ctx))
+            .map_err(|err| format!("{name}: the plugin failed: {err}"))
+    }
+
+    /// Runs a plugin's command in a session (`ctx`).
+    pub fn command_in(&mut self, name: &str, args: &str, ctx: &str) -> Option<Dialog> {
+        self.refresh();
+        let index = self
+            .plugins
+            .iter()
+            .position(|loaded| loaded.commands.iter().any(|command| command.name == name))?;
+        let payload = command_payload(name, args, ctx);
+        let reply = self.plugins[index]
+            .plugin
+            .call::<&[u8], Vec<u8>>(COMMAND_HOOK, &payload)
+            .ok()?;
+        if reply.is_empty() {
+            return None;
+        }
+        sonic_rs::from_slice(&reply).ok()
+    }
+
+    /// Asks every plugin that has `hook`; the non-empty replies, in load order.
+    fn ask(&mut self, hook: &str, payload: &[u8]) -> Vec<Vec<u8>> {
+        self.refresh();
+        let mut replies = Vec::new();
+        for loaded in &mut self.plugins {
+            if !loaded.plugin.function_exists(hook) {
+                continue;
+            }
+            if let Ok(reply) = loaded.plugin.call::<&[u8], Vec<u8>>(hook, payload)
+                && !reply.is_empty()
+                && reply != b"null"
+            {
+                replies.push(reply);
+            }
+        }
+        replies
+    }
+
+    /// What the plugins want the model reminded of as a run starts.
+    pub fn remind(&mut self, ctx: &str) -> Vec<String> {
+        self.ask(REMIND_HOOK, ctx.as_bytes())
+            .iter()
+            .filter_map(|reply| sonic_rs::from_slice::<Text>(reply).ok())
+            .map(|text| text.text)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    /// A run ended (`ctx` says how); every plugin hears it, the first that
+    /// wants another run gets it.
+    pub fn settled(&mut self, ctx: &str) -> Option<Continue> {
+        self.ask(SETTLED_HOOK, ctx.as_bytes())
+            .iter()
+            .filter_map(|reply| sonic_rs::from_slice::<Continue>(reply).ok())
+            .find(|next| !next.prompt.trim().is_empty())
+    }
+
+    /// The lines the plugins show above the message box for a session.
+    pub fn panel(&mut self, ctx: &str) -> Vec<String> {
+        self.ask(PANEL_HOOK, ctx.as_bytes())
+            .iter()
+            .filter_map(|reply| sonic_rs::from_slice::<Lines>(reply).ok())
+            .flat_map(|lines| lines.lines)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.plugins.is_empty()
     }
@@ -424,26 +597,67 @@ impl Hooks for Ext {
 
     /// The plugin that declared the name runs it; its reply is the card.
     fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
-        self.refresh();
-        let index = self
-            .plugins
-            .iter()
-            .position(|loaded| loaded.commands.iter().any(|command| command.name == name))?;
-        let payload = command_payload(name, args);
-        let reply = self.plugins[index]
-            .plugin
-            .call::<&[u8], Vec<u8>>(COMMAND_HOOK, &payload)
-            .ok()?;
-        if reply.is_empty() {
-            return None;
-        }
-        sonic_rs::from_slice(&reply).ok()
+        self.command_in(name, args, "")
     }
 
     fn flush(&mut self) {
         if !self.dir.as_os_str().is_empty() {
             self.save();
         }
+    }
+}
+
+/// One [`Ext`] for the window and the agent: the client's hooks hold a
+/// clone, the agent thread calls the plugins' functions through another.
+/// Each use holds the lock for one plugin call.
+#[derive(Clone, Default)]
+pub struct Shared(Arc<Mutex<Ext>>);
+
+impl Shared {
+    pub fn new(ext: Ext) -> Self {
+        Self(Arc::new(Mutex::new(ext)))
+    }
+
+    /// The plugins, for one call (a poisoned lock still works: a panic in
+    /// one call leaves the plugins as they were).
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Ext> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// The plugins if nobody is using them (a frame must not wait on a
+    /// plugin call the agent thread is making).
+    pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Ext>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
+impl Hooks for Shared {
+    fn action(&mut self, action: Action) -> Option<Action> {
+        self.lock().action(action)
+    }
+
+    fn view(&mut self, view: &mut View) {
+        self.lock().view(view);
+    }
+
+    fn event(&mut self, event: &shroom_core::Event) {
+        self.lock().event(event);
+    }
+
+    fn commands(&mut self) -> Vec<PluginCommand> {
+        self.lock().commands()
+    }
+
+    fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
+        self.lock().command(name, args)
+    }
+
+    fn flush(&mut self) {
+        self.lock().flush();
     }
 }
 

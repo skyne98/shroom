@@ -62,6 +62,29 @@ pub struct PluginCommand {
 pub struct Dialog {
     pub title: String,
     pub lines: Vec<String>,
+    /// A run to start with this message (a command that starts work, like
+    /// `/goal <objective>`), shown as its note. With no lines, no card opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<Continue>,
+}
+
+/// Functions a plugin adds to the model's `js` tool (`tasks.create(...)`),
+/// with the text that teaches the model to use them (system prompt).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginFunctions {
+    #[serde(default)]
+    pub docs: String,
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// What a plugin wants after a run settled: another run, with `prompt` as
+/// the user's message and `note` as the line the transcript shows for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Continue {
+    pub prompt: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
