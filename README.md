@@ -33,6 +33,9 @@ Both hooks are optional, JSON in / JSON out, chained in load order:
 - shroom_action(Action) -> Action: inspect or rewrite any action. Empty reply keeps it, null drops it.
 - shroom_view(View) -> View: decorate every frame: rows, status, title.
 
+The directory is watched: rebuild a plugin and it is live on the next frame, no
+restart, no session lost (a plugin that fails to load is skipped, never run stale).
+
 ## Install (Nix)
 
 ```sh
