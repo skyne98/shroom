@@ -536,6 +536,10 @@ pub struct Model {
     /// the API needs them, and without them the model loses its reasoning
     /// after every tool call and plans again from scratch.
     pub(crate) signed_thinking: bool,
+    /// OpenCode (Zen, Go): it asks every coding agent for a stable
+    /// `x-opencode-session` per conversation and its own user agent, and
+    /// refuses Go requests without the session.
+    pub(crate) opencode: bool,
     /// Takes image input. When it doesn't, images go as their metadata
     /// (size, format, file), decided per request: the conversation keeps
     /// the images for a model that can see them.
@@ -573,6 +577,7 @@ impl Model {
             cache_key: matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp),
             reasoning_passback: false,
             signed_thinking: adapter == AdapterKind::Anthropic,
+            opencode: false,
             vision: true,
             claude: false,
             agy: false,
@@ -664,6 +669,7 @@ impl Model {
             price: None,
             reasoning_passback: false,
             signed_thinking,
+            opencode: false,
             vision: true,
             cache_key: false,
             claude: false,
@@ -691,6 +697,7 @@ impl Model {
             price: None,
             reasoning_passback: false,
             signed_thinking: false,
+            opencode: false,
             vision: true,
             cache_key: false,
             claude: false,
@@ -793,6 +800,9 @@ impl Client {
             && let Some(key) = &ctx.cache_key
         {
             options = options.with_prompt_cache_key(key.clone());
+        }
+        if model.opencode {
+            options = options.with_extra_headers(opencode_headers(ctx.cache_key.as_deref()));
         }
         if let Some(trace) = Trace::from_env() {
             options = options.with_raw_frame_sink(trace);
@@ -1044,6 +1054,32 @@ fn content_parts(content: &Content, model: &Model) -> Vec<ContentPart> {
     }
 }
 
+/// What OpenCode asks of a coding agent: who it is, and which conversation
+/// a request belongs to (for routing and prompt caching). Without a cache
+/// key the session is this process.
+fn opencode_headers(cache_key: Option<&str>) -> genai::Headers {
+    static PROCESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let session = match cache_key {
+        Some(key) => key.to_string(),
+        None => PROCESS
+            .get_or_init(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                format!("shroom-{}-{now}", std::process::id())
+            })
+            .clone(),
+    };
+    genai::Headers::from(vec![
+        ("x-opencode-session".to_string(), session),
+        (
+            "user-agent".to_string(),
+            concat!("shroom/", env!("CARGO_PKG_VERSION")).to_string(),
+        ),
+    ])
+}
+
 // ---------------------------------------------------------------- accumulation
 
 #[derive(Default)]
@@ -1232,6 +1268,7 @@ impl Accum {
             price,
             reasoning_passback: false,
             signed_thinking: false,
+            opencode: false,
             vision: true,
             cache_key: false,
             claude: false,
@@ -1708,6 +1745,28 @@ mod tests {
             p,
             ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_)
         )));
+    }
+
+    #[test]
+    fn opencode_requests_name_their_session_and_client() {
+        let headers = opencode_headers(Some("shroom-42"));
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(get("x-opencode-session").as_deref(), Some("shroom-42"));
+        assert!(get("user-agent").unwrap().starts_with("shroom/"));
+        // Without a cache key: one stable session for the process.
+        let a = opencode_headers(None);
+        let b = opencode_headers(None);
+        let session = |h: &genai::Headers| {
+            h.iter()
+                .find(|(k, _)| k.as_str() == "x-opencode-session")
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(session(&a), session(&b));
     }
 
     #[test]

@@ -99,6 +99,7 @@ impl Entry {
             (None, None) => return None,
         };
         model.reasoning_passback = self.passback || self.provider == "deepseek";
+        model.opencode = self.provider.starts_with("opencode");
         model.vision = self.vision;
         model.price = self.price;
         Some(model)
@@ -227,7 +228,15 @@ impl Catalog {
             if !native && api.is_none() {
                 continue;
             }
-            let env = env.unwrap_or_default();
+            let mut env = env.unwrap_or_default();
+            // Some providers share a key variable with a sibling that takes a
+            // different key (OpenCode Zen and OpenCode Go both name
+            // OPENCODE_API_KEY): their own variable comes first.
+            if let Some(own) = own_key(&id)
+                && !env.iter().any(|name| name == own)
+            {
+                env.insert(0, own.to_string());
+            }
             for (model_id, model) in models {
                 let Some(model) = model else {
                     continue;
@@ -411,6 +420,15 @@ fn trim() {
     }
 }
 
+/// The key variable a provider reads before the one models.dev lists, where
+/// that one is shared with a provider taking other keys.
+fn own_key(provider: &str) -> Option<&'static str> {
+    match provider {
+        "opencode-go" => Some("OPENCODE_GO_API_KEY"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +475,31 @@ mod tests {
           "m3": { "id": "m3", "tool_call": true, "reasoning": true,
             "reasoning_options": [{"type":"effort","values":["low","medium","xhigh"]}] } } }
     }"#;
+
+    #[test]
+    fn opencode_go_reads_its_own_key_first() {
+        let json = r#"{
+            "opencode": {"id": "opencode", "env": ["OPENCODE_API_KEY"], "api": "https://opencode.ai/inference/openai/v1",
+                "models": {"m": {"id": "m", "tool_call": true}}},
+            "opencode-go": {"id": "opencode-go", "env": ["OPENCODE_API_KEY"], "api": "https://opencode.ai/inference/go/openai/v1",
+                "models": {"m": {"id": "m", "tool_call": true}}}
+        }"#;
+        let catalog = Catalog::parse(json).unwrap();
+        let env = |provider: &str| {
+            catalog
+                .entries
+                .iter()
+                .find(|e| e.provider == provider)
+                .unwrap()
+                .env
+                .clone()
+        };
+        assert_eq!(
+            env("opencode-go"),
+            ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+        );
+        assert_eq!(env("opencode"), ["OPENCODE_API_KEY"], "Zen keeps its key");
+    }
 
     #[test]
     fn parses_what_we_can_call() {
