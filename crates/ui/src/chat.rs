@@ -294,11 +294,10 @@ struct Pin {
 
 /// A clicked step opening or closing: its body grows or shrinks a row at a
 /// time under its header.
+#[derive(Clone, Copy)]
 struct Folding {
     key: usize,
     open: bool,
-    /// A closing step's rows, which the new layout no longer has.
-    body: Vec<Row>,
 }
 
 /// Matches shown at once in the session picker.
@@ -2896,10 +2895,6 @@ impl Chat {
                 // One click flips that step alone, whatever ctrl+o does.
                 let open = !self.step_open(doc, key);
                 self.fold_step(key, open, row);
-                self.unfolded.entry(doc).or_default().insert(key, open);
-                self.cache = None;
-                // Rows below the fold move: the selection would land on others.
-                self.picked = None;
                 return Outcome::Redraw;
             }
             Some(Hit::Output(key)) => {
@@ -3718,31 +3713,53 @@ impl Chat {
     }
 
     fn fold_step(&mut self, key: usize, open: bool, row: usize) {
-        let doc = self.client.app().selected().map(|doc| doc.id);
+        let doc = self.viewed_doc();
         self.pin = Some(Pin {
-            doc,
+            doc: self.client.app().selected().map(|doc| doc.id),
             key,
             row,
             scroll: None,
         });
-        // Steps of the stored turns move; the turn in flight is redrawn as
-        // it streams, so its steps just change.
-        let laid = self.cache.as_ref().map(|cache| &cache.laid);
-        let head = laid.and_then(|laid| laid.folds.iter().find(|(_, of)| *of == key));
-        self.folding = match (laid, head) {
-            (Some(laid), Some(&(head, _))) => {
-                let body = laid
-                    .spans
-                    .iter()
-                    .find(|(_, of)| *of == head)
-                    .map(|(rows, _)| laid.rows[rows.clone()].to_vec())
-                    .unwrap_or_default();
-                Some(Folding { key, open, body })
-            }
-            _ => None,
+        // A fold still on its way is over: this click starts from what the
+        // view shows now.
+        self.settle_fold();
+        // Opening is the layout's state from this frame on. Closing is not:
+        // the layout keeps the step open while its rows roll up, and the
+        // frame that ends the fold closes it. So the rows to animate are
+        // always in the layout this frame builds, whether the step is in a
+        // stored turn or in the one in flight (which keeps its own layout,
+        // and is laid out again on every frame of the answer).
+        if open {
+            self.unfolded.entry(doc).or_default().insert(key, true);
+        }
+        self.folding = Some(Folding { key, open });
+        self.motions.enter(Anim::Fold, 0.0, 1.0, Ease::RESIZE);
+        if self.motions.settled(&Anim::Fold) {
+            // Reduced motion, or no frames coming: over before it started.
+            self.settle_fold();
+        }
+        self.cache = None;
+        // Rows below the fold move: the selection would land on others.
+        self.picked = None;
+    }
+
+    /// Ends a fold in flight now, making the change it was in the middle of:
+    /// a closing step is closed for real, so the layout loses its rows.
+    fn settle_fold(&mut self) {
+        let Some(folding) = self.folding.take() else {
+            return;
         };
-        if self.folding.is_some() {
-            self.motions.enter(Anim::Fold, 0.0, 1.0, Ease::RESIZE);
+        self.motions.forget(&Anim::Fold);
+        if !folding.open {
+            let doc = self.viewed_doc();
+            self.unfolded
+                .entry(doc)
+                .or_default()
+                .insert(folding.key, false);
+            // The layout the frame was built from still has the step open.
+            // The cache at the end of a frame puts that layout back, so the
+            // version is what makes the next frame lay it out again.
+            self.version += 1;
         }
     }
 
@@ -3751,15 +3768,33 @@ impl Chat {
     /// still there under its header. Swaps it into `laid` and returns the
     /// whole one, to be put back after the frame.
     fn folding_view(&mut self, laid: &mut Laid) -> Option<Laid> {
-        let folding = self.folding.as_ref()?;
+        let full = laid.clone();
+        self.fold_rows(laid).then_some(full)
+    }
+
+    /// `laid`'s rows as this frame of a fold in flight shows them: a body
+    /// unrolling under its header, or rolling back up into it, a row or two
+    /// each frame. False when this layout does not hold the step — the turn
+    /// in flight is laid out on its own, and is asked separately.
+    fn fold_rows(&mut self, laid: &mut Laid) -> bool {
+        let Some(folding) = self.folding else {
+            return false;
+        };
         let t = self.motions.value(&Anim::Fold).unwrap_or(1.0);
-        if self.motions.settled(&Anim::Fold) || t >= 1.0 {
-            self.folding = None;
-            return None;
-        }
-        let head = laid.folds.iter().find(|(_, key)| *key == folding.key)?.0;
+        let settled = self.motions.settled(&Anim::Fold) || t >= 1.0;
+        let Some(&(head, _)) = laid.folds.iter().find(|(_, key)| *key == folding.key) else {
+            return false;
+        };
+        // The step is open in this layout whichever way it is going, and the
+        // rows that show are the ones it has left to show.
+        let Some((body, _)) = laid.spans.iter().find(|(_, of)| *of == head).cloned() else {
+            return false;
+        };
+        let n = body.len();
+        let turn = if folding.open { t } else { 1.0 - t };
+        let shown = ((turn * n as f64).round() as usize).min(n);
         let pixels = self.pixels;
-        let fade = |row: &mut Row, t: f64| {
+        for row in &mut laid.rows[body.start..body.start + shown] {
             if pixels {
                 // As `faded` in the frame: fill fading in would show as bands.
                 for run in row.iter_mut() {
@@ -3768,31 +3803,13 @@ impl Chat {
                     }
                 }
             }
-            motion::fade(row, NIGHT.bg, t);
-        };
-        let mut shown = laid.clone();
-        if folding.open {
-            let body = laid.spans.iter().find(|(_, of)| *of == head)?.0.clone();
-            let n = body.len();
-            let k = ((t * n as f64).round() as usize).min(n);
-            for row in &mut shown.rows[body.start..body.start + k] {
-                fade(row, t);
-            }
-            shown.splice(body.start + k, n - k, Vec::new());
-        } else {
-            let n = folding.body.len();
-            let k = (((1.0 - t) * n as f64).round() as usize).min(n);
-            let rows = folding.body[..k]
-                .iter()
-                .cloned()
-                .map(|mut row| {
-                    fade(&mut row, 1.0 - t);
-                    row
-                })
-                .collect();
-            shown.splice(head + 1, 0, rows);
+            motion::fade(row, NIGHT.bg, turn);
         }
-        Some(std::mem::replace(laid, shown))
+        laid.splice(body.start + shown, n - shown, Vec::new());
+        if settled {
+            self.settle_fold();
+        }
+        true
     }
 
     fn toggle_thinking(&mut self) {
@@ -5585,8 +5602,25 @@ impl Chat {
             Key::PageDown => self.picker.move_by(PICKER_ROWS as isize),
             Key::Home => self.picker.select(0),
             Key::End => self.picker.select(usize::MAX),
-            Key::Char('u') if ctrl => self.picker.clear(),
-            Key::Backspace | Key::Char('h') if ctrl => self.picker.backspace_word(),
+            Key::Char('u') if ctrl => {
+                if self.slash {
+                    self.editor = Editor::default();
+                    self.slash_gone();
+                } else {
+                    self.picker.clear();
+                }
+            }
+            Key::Backspace | Key::Char('h') if ctrl && !self.slash => self.picker.backspace_word(),
+            Key::Backspace | Key::Char('h') if self.slash && (key == Key::Backspace || ctrl) => {
+                // The name is typed in the box like any line, so it can grow
+                // arguments; the menu follows it.
+                self.editor.backspace(ctrl);
+                if self.editor.is_empty() {
+                    self.slash_gone();
+                } else {
+                    self.slash_filter();
+                }
+            }
             Key::Backspace => self.picker.backspace(),
             Key::Enter => return self.open_selected(),
             Key::Delete => self.confirm = self.picked_session(),
@@ -5601,10 +5635,54 @@ impl Chat {
                 self.new_session();
                 self.mode = Mode::Chat;
             }
+            Key::Char(character) if !ctrl && self.slash => {
+                self.editor.insert(character.encode_utf8(&mut [0; 4]));
+                // Only a name goes in the menu: a space or a path's slash is
+                // the start of arguments, which the box holds as typed and
+                // the menu has nothing to say about.
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    self.slash_filter();
+                } else {
+                    self.slash_gone();
+                }
+            }
             Key::Char(character) if !ctrl => self.picker.push(character),
             _ => {}
         }
         Outcome::Redraw
+    }
+
+    /// The `/` typed at the start of an empty box is the menu's; the box
+    /// keeps it, so a path or a command with arguments can still be typed
+    /// out whole.
+    fn slash_typed(&mut self) {
+        self.open_palette();
+        self.slash = true;
+        self.slash_filter();
+    }
+
+    /// The menu is done with the box: what follows is a line being typed.
+    fn slash_gone(&mut self) {
+        self.slash = false;
+        self.mode = Mode::Chat;
+        self.picker.clear();
+    }
+
+    /// The `/` menu filters on the name being typed, the first word after
+    /// the slash, and leaves what follows it alone: arguments are the
+    /// command's business, and the box shows them as they are typed.
+    fn slash_filter(&mut self) {
+        let text = self.editor.text();
+        let name: String = text
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        self.picker.clear();
+        for character in name.chars() {
+            self.picker.push(character);
+        }
     }
 
     /// The session under the picker's highlight, in the sessions picker or
@@ -5687,8 +5765,7 @@ impl Chat {
             // in the box so an unknown name (a path) can still be typed and sent.
             Key::Char('/') if editor.is_empty() => {
                 editor.insert("/");
-                self.open_palette();
-                self.slash = true;
+                self.slash_typed();
             }
             // A control character (a terminal's leftovers) is never typed.
             Key::Char(character) if !ctrl && !character.is_control() => {
@@ -6225,6 +6302,9 @@ impl Chat {
                 base: view.transcript.len(),
             };
             tail = layout::live_rows(&serialize(&self.live), width, copy, fold);
+            // Its steps fold and open like the stored ones, on the same
+            // animation: only one layout holds the step, so only one shows it.
+            self.fold_rows(&mut tail);
             if !tail.rows.is_empty() {
                 tail.rows.push(Row::new());
             }
@@ -7453,7 +7533,7 @@ impl Chat {
 mod tests {
     use super::{Key, Mods, binding, history};
 
-    fn sample() -> Vec<super::Segment> {
+    pub(super) fn sample() -> Vec<super::Segment> {
         use super::Segment;
         vec![
             Segment::Thinking("look at the files\nthen answer".into()),
@@ -8525,6 +8605,91 @@ mod motion_tests {
     const COLS: usize = 60;
     const ROWS: usize = 16;
     const FRAME: Duration = Duration::from_millis(16);
+
+    /// The rows on screen, as text.
+    fn rows_at(chat: &mut Chat, at: Instant) -> Vec<String> {
+        chat.frame_at(COLS, ROWS, at)
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect()
+    }
+
+    /// Rows of a step's body: the ones on its gutter, under its header.
+    fn body_rows(rows: &[String]) -> usize {
+        rows.iter().filter(|row| row.contains('│')).count()
+    }
+
+    /// The row of the step headed `title`, on screen now.
+    fn step_row(chat: &mut Chat, at: Instant, title: &str) -> usize {
+        let rows = rows_at(chat, at);
+        rows.iter()
+            .position(|row| row.contains(title))
+            .unwrap_or_else(|| panic!("no step {title}: {rows:#?}"))
+    }
+
+    #[test]
+    fn a_clicked_step_unrolls_and_rolls_up() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&super::tests::sample())
+        );
+        let (mut chat, dir) = chat_in_dir();
+        chat = chat.with_mouse();
+        chat.dispatch(shroom_core::Action::Append(body));
+        let t0 = Instant::now();
+        let four = body_rows(&rows_at(&mut chat, t0).clone()).max(4);
+        assert_eq!(body_rows(&rows_at(&mut chat, t0)), 0, "folded at rest");
+        let at = step_row(&mut chat, t0, "read config");
+        chat.click(at, 4, 1, Mods::default());
+        assert!(chat.animating(), "the click starts an animation");
+        let open: Vec<usize> = (0..20)
+            .map(|n| body_rows(&rows_at(&mut chat, t0 + n * FRAME)))
+            .collect();
+        assert!(open.windows(2).all(|pair| pair[1] >= pair[0]), "{open:?}");
+        assert_eq!(open[19], four, "open by the end: {open:?}");
+        assert!(open[3] < four, "a row at a time, not at once: {open:?}");
+        // A click on the header folds it back, as slowly.
+        let at = step_row(&mut chat, t0 + 20 * FRAME, "read config");
+        chat.click(at, 4, 1, Mods::default());
+        assert!(chat.animating(), "folding animates too");
+        let shut: Vec<usize> = (0..20)
+            .map(|n| body_rows(&rows_at(&mut chat, t0 + (21 + n) * FRAME)))
+            .collect();
+        assert!(shut.windows(2).all(|pair| pair[1] <= pair[0]), "{shut:?}");
+        assert_eq!(shut[19], 0, "gone by the end: {shut:?}");
+        assert!(shut[3] > 0, "a row at a time, not at once: {shut:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_step_of_the_turn_in_flight_folds_the_same_way() {
+        let (mut chat, dir) = chat_in_dir();
+        chat = chat.with_mouse();
+        // The answer in flight: its done work folds into steps like any
+        // other, so a click on one must animate what the stored turns do.
+        chat.live_doc = Some(chat.viewed_doc());
+        chat.clock.start();
+        // The answer under way is the last block; the work before it folds.
+        chat.live.extend(super::tests::sample());
+        let t0 = Instant::now();
+        let at = step_row(&mut chat, t0, "read config");
+        assert_eq!(body_rows(&rows_at(&mut chat, t0)), 0, "folded at rest");
+        chat.click(at, 4, 1, Mods::default());
+        assert!(chat.animating(), "the turn in flight animates too");
+        let open: Vec<usize> = (0..20)
+            .map(|n| body_rows(&rows_at(&mut chat, t0 + n * FRAME)))
+            .collect();
+        assert!(open[3] > 0 && open[19] > open[3], "it unrolls: {open:?}");
+        let at = step_row(&mut chat, t0 + 20 * FRAME, "read config");
+        chat.click(at, 4, 1, Mods::default());
+        let shut: Vec<usize> = (0..20)
+            .map(|n| body_rows(&rows_at(&mut chat, t0 + (21 + n) * FRAME)))
+            .collect();
+        assert_eq!(shut[19], 0, "and rolls up: {shut:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn chat() -> (Chat, std::path::PathBuf) {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -10982,6 +11147,50 @@ mod key_tests {
         // esc closes it.
         chat.key(Key::Esc, NONE);
         assert!(chat.dialog.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_command_keeps_the_arguments_typed_after_its_name() {
+        let dir = std::env::temp_dir().join(format!("shroom-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        std::fs::write(
+            dir.join("extensions/demo.wasm"),
+            wat::parse_str(COMMANDS).unwrap(),
+        )
+        .unwrap();
+        let mut chat = Chat::open_in(dir.clone());
+        // `/` opens the menu; the name filters it while the box holds the
+        // line that is being typed.
+        chat.key(Key::Char('/'), NONE);
+        assert_eq!((chat.mode, chat.pick), (Mode::Picker, Pick::Commands));
+        typed(&mut chat, "demo");
+        assert_eq!(chat.editor.text(), "/demo", "the box holds what is typed");
+        assert!(
+            chat.picker
+                .matches()
+                .iter()
+                .any(|row| row.label.starts_with("/demo")),
+            "and the menu follows the name"
+        );
+        // A space starts the arguments: the menu goes, the line stays.
+        typed(&mut chat, " finish the export");
+        assert_eq!((chat.mode, chat.slash), (Mode::Chat, false));
+        assert_eq!(chat.editor.text(), "/demo finish the export");
+        // Enter runs the command with them, rather than sending the line.
+        chat.key(Key::Enter, NONE);
+        assert!(chat.dialog.is_some(), "the plugin ran, arguments and all");
+        assert!(chat.editor.is_empty(), "and took the line with it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_path_typed_after_a_slash_is_still_a_path() {
+        let (mut chat, dir) = chat();
+        typed(&mut chat, "/usr/bin/env");
+        assert_eq!(chat.mode, Mode::Chat, "the menu gets out of the way");
+        assert_eq!(chat.editor.text(), "/usr/bin/env", "the whole path");
         let _ = std::fs::remove_dir_all(dir);
     }
 

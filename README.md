@@ -41,6 +41,9 @@ A plugin can also add commands to the one menu (the `/` and ctrl+p list):
 
 - shroom_commands() -> [{"name": "demo", "about": "Open a card"}]: asked once,
   when the plugin starts. `/demo` then runs it, from the box or from the menu.
+  Arguments are typed after the name (`/goal finish the export`): the menu
+  filters on the name alone and steps out of the way at the first space, so
+  the box holds the whole line and Enter runs it, arguments and all.
 - shroom_command({"name": "demo", "args": "...", "ctx": {...}}) -> {"title":
   "demo", "lines": ["..."], "send"?: {"prompt", "note"}}: the card to put on
   screen, over everything, closed with esc (none without lines). `send` starts

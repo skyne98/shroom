@@ -50,7 +50,10 @@ at a time), scrollbar thumb (follows the shown scroll), image previews (fade
 in with their rows; real pictures follow the same fade and smooth scroll),
 folding a step of work (a click: its body unrolls or rolls up a row at a time
 under its header; the header, or with ctrl+o the part at the top of the view,
-stays on its screen row while scrolled up).
+stays on its screen row while scrolled up; the steps of the turn in flight
+fold on the same animation, from their own layout).
+Commands in the box take arguments: `/goal finish the export` filters the
+menu on the name and hands the line back to the box at the first space.
 
 ### Terminal-only flourishes (tachyonfx)
 
