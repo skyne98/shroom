@@ -104,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Update::Usage(_)
+                | Update::Checkpoint(_)
                 | Update::Attempt
                 | Update::Compacting
                 | Update::Drafting { .. } => {}

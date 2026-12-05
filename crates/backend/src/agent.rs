@@ -127,6 +127,10 @@ pub enum Update {
         /// Summarizer that wrote the summary (`digest`/`trim` = no model).
         by: String,
     },
+    /// The conversation so far, after a round of tool calls: valid to send
+    /// as it is (every call answered). Saved, so a crash or a power cut in
+    /// the middle of a long run keeps everything up to here.
+    Checkpoint(Vec<Message>),
 }
 
 pub struct Agent {
@@ -168,6 +172,10 @@ pub struct Agent {
     turn: std::sync::Mutex<Option<UnboundedSender<Update>>>,
     /// Where images the model looks at are prepared and kept.
     pub images: PathBuf,
+    /// Send [`Update::Checkpoint`] after every round of tool calls, so the
+    /// app can save a run's work as it goes (the main agent; subagents' runs
+    /// live in their own records).
+    pub checkpoints: bool,
 }
 
 /// Steering queue shared between an [`Agent`] run and whoever steers it.
@@ -272,7 +280,14 @@ impl Agent {
             cache_key: None,
             turn: std::sync::Mutex::new(None),
             images: std::env::temp_dir().join("shroom-images"),
+            checkpoints: false,
         }
+    }
+
+    /// Report the conversation after every round of tool calls.
+    pub fn checkpoints(mut self) -> Self {
+        self.checkpoints = true;
+        self
     }
 
     /// Keep images the model looks at in `dir` (the app's image store).
@@ -435,6 +450,9 @@ impl Agent {
             if !shown.is_empty() {
                 send(updates, Update::Shown(shown.clone()));
                 messages.push(shroom_ai::image::user_message(SHOWN, shown));
+            }
+            if self.checkpoints {
+                send(updates, Update::Checkpoint(messages.clone()));
             }
             if cancel.is_cancelled() {
                 return Err(cancelled());

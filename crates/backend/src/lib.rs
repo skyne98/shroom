@@ -13,6 +13,34 @@ pub use agents::Agents;
 pub use compact::{Compactor, Summarizer};
 pub use tokio_util::sync::CancellationToken;
 
+/// Write `bytes` to `path` so that a crash or a power cut leaves either the
+/// old file or the new one, never an empty or half-written one: the data is
+/// flushed before the rename that makes it the file, and the rename before
+/// this returns. (Without the flush, XFS and ext4 can keep the rename and
+/// lose the data, leaving a file of zeros where a session was.)
+pub fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let partial = path.with_extension(match path.extension() {
+        Some(ext) => format!("{}.part", ext.to_string_lossy()),
+        None => "part".into(),
+    });
+    let mut file = fs::File::create(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&partial, path)?;
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = fs::File::open(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        })
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -80,11 +108,8 @@ impl Files {
             Effect::Save(doc) => {
                 fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
                 let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
-                // Write-then-rename: a crash mid-save never leaves half a session.
-                let path = self.path(doc.id);
-                let partial = path.with_extension("json.part");
-                fs::write(&partial, bytes).map_err(|e| e.to_string())?;
-                fs::rename(&partial, &path).map_err(|e| e.to_string())?;
+                // A crash or a power cut mid-save never leaves half a session.
+                write_durably(&self.path(doc.id), &bytes).map_err(|e| e.to_string())?;
                 Ok(Event::Saved(doc.id))
             }
             Effect::Drop(id) => {

@@ -294,6 +294,50 @@ struct Pin {
 
 /// A clicked step opening or closing: its body grows or shrinks a row at a
 /// time under its header.
+/// The process running an answer: a side file it keeps is someone else's
+/// to recover only once that process is gone (or the machine restarted).
+struct Owner {
+    pid: u32,
+    boot: String,
+}
+
+impl Owner {
+    fn me() -> Self {
+        Self {
+            pid: std::process::id(),
+            boot: Self::boot(),
+        }
+    }
+
+    /// This boot's id (Linux); empty elsewhere.
+    fn boot() -> String {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|id| id.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn line(&self) -> String {
+        format!("shroom-run {} {}", self.pid, self.boot)
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("shroom-run ")?.split(' ');
+        let pid = words.next()?.parse().ok()?;
+        let boot = words.next().unwrap_or_default().to_string();
+        Some(Self { pid, boot })
+    }
+
+    /// Still answering: another live shroom of this boot. This process (a
+    /// restart into a new build keeps its pid) never is: its runs ended.
+    fn running(&self) -> bool {
+        if self.pid == std::process::id() || self.boot != Self::boot() {
+            return false;
+        }
+        std::fs::read_to_string(format!("/proc/{}/cmdline", self.pid))
+            .is_ok_and(|cmdline| cmdline.contains("shroom"))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Folding {
     key: usize,
@@ -606,7 +650,8 @@ impl Worker {
                         .host(host, &docs)
                         .jobs(jobs_of(&shared, doc, &outbox))
                         .cache_key(format!("shroom-{doc}"))
-                        .images(images.clone()),
+                        .images(images.clone())
+                        .checkpoints(),
                 );
                 let _ = bound.set(agent.clone());
                 let (result, messages) = runtime.block_on(async {
@@ -758,7 +803,7 @@ impl Settings {
 
     fn save(&self, path: &std::path::Path) {
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+            let _ = shroom_backend::write_durably(path, text.as_bytes());
         }
     }
 }
@@ -2045,6 +2090,7 @@ impl Chat {
             total: 0,
         };
         chat.tidy_sessions();
+        chat.recover_runs();
         chat
     }
 
@@ -3201,6 +3247,7 @@ impl Chat {
                 }
             }
             AgentUpdate::Usage(usage) => self.usage = usage,
+            AgentUpdate::Checkpoint(messages) => self.checkpoint_run(messages),
             AgentUpdate::Steered(text) => self
                 .live
                 .push(Segment::User(text, std::time::SystemTime::now())),
@@ -3527,6 +3574,8 @@ impl Chat {
             };
             self.append_to(doc, &format!("{clock}{body}\n"));
         }
+        // The answer is in the session now: nothing left to recover.
+        let _ = std::fs::remove_file(self.live_path(doc));
         let limit = self.compactor.limit(
             &self.settings.model,
             self.entry().map_or(0, |entry| entry.context),
@@ -3606,7 +3655,64 @@ impl Chat {
             && std::fs::create_dir_all(dir).is_ok()
             && let Ok(text) = serde_json::to_string(messages)
         {
-            let _ = std::fs::write(path, text);
+            let _ = shroom_backend::write_durably(&path, text.as_bytes());
+        }
+    }
+
+    /// Where the run in flight on `doc` keeps what it has shown so far,
+    /// until it ends and its answer joins the session.
+    fn live_path(&self, doc: DocId) -> PathBuf {
+        self.project
+            .join("conversations")
+            .join(format!("{doc}.live"))
+    }
+
+    /// A round of tool calls is done: save the run so far, so a crash or a
+    /// power cut keeps it. The conversation (what the model sees) replaces
+    /// the saved one; what the transcript shows waits in a side file that
+    /// the next start puts into the session if this run never ends.
+    fn checkpoint_run(&mut self, messages: Vec<Message>) {
+        let Some(doc) = self.live_doc else {
+            return;
+        };
+        self.save_conversation(doc, &messages);
+        let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
+        let _ = shroom_backend::write_durably(&self.live_path(doc), body.as_bytes());
+        self.conversations.insert(doc, messages);
+    }
+
+    /// Runs that were cut off with their app (a crash, a power cut, a kill):
+    /// what they showed goes into their session, marked stopped, so it can
+    /// be read and continued (enter on an empty box). A run still going in
+    /// another shroom is left to it.
+    fn recover_runs(&mut self) {
+        let Ok(entries) = std::fs::read_dir(self.project.join("conversations")) else {
+            return;
+        };
+        let mut found: Vec<(DocId, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "live"))
+            .filter_map(|path| {
+                let doc = path.file_stem()?.to_str()?.parse::<DocId>().ok()?;
+                Some((doc, path))
+            })
+            .collect();
+        found.sort();
+        for (doc, path) in found {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (owner, body) = text.split_once('\n').unwrap_or((&text, ""));
+            if Owner::parse(owner).is_some_and(|owner| owner.running()) {
+                continue;
+            }
+            let known = self.client.app().docs().iter().any(|d| d.id == doc);
+            if known && !body.trim().is_empty() {
+                let clock = crate::clock_line(std::time::SystemTime::now());
+                self.append_to(doc, &format!("{clock}{body}*(stopped)*\n\n"));
+            }
+            let _ = std::fs::remove_file(&path);
         }
     }
 
@@ -11050,6 +11156,84 @@ mod key_tests {
         );
         assert_eq!(chat.mode, Mode::Chat);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_cut_off_by_a_crash_comes_back_after_a_restart() {
+        use shroom_ai::Message;
+        let (mut chat, dir) = chat();
+        chat.paste("port the renderer");
+        // A run in flight, as `start_run` leaves it, without a model.
+        chat.dispatch(Action::Append(crate::user_turn("port the renderer")));
+        let doc = chat.viewed_doc();
+        chat.live_doc = Some(doc);
+        chat.live.extend(super::tests::sample());
+        let messages = vec![
+            Message::user("port the renderer"),
+            Message::user("and carry on"),
+        ];
+        chat.checkpoint_run(messages.clone());
+        // The power goes: no finish, nothing else written.
+        drop(chat);
+        let back = Chat::open_in(dir.clone());
+        let body_of = |chat: &Chat| {
+            chat.client
+                .app()
+                .docs()
+                .iter()
+                .find(|d| d.id == doc)
+                .map(|d| d.body.clone())
+                .unwrap_or_default()
+        };
+        let body = body_of(&back);
+        assert!(body.contains("read config"), "the work is back: {body}");
+        assert!(body.contains("Resolver is **3**."), "{body}");
+        assert!(
+            body.trim_end().ends_with("*(stopped)*"),
+            "marked stopped, so enter continues: {body}"
+        );
+        assert_eq!(
+            back.load_conversation(doc).map(|m| m.len()),
+            Some(messages.len()),
+            "the model's side of it too"
+        );
+        // Once: the side file is gone after it was put back.
+        drop(back);
+        let again = Chat::open_in(dir.clone());
+        let body = body_of(&again);
+        assert_eq!(body.matches("Resolver is **3**.").count(), 1, "{body}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_still_going_in_another_shroom_is_left_alone() {
+        let mut other = std::process::Command::new("sh")
+            // Two commands: a lone one would replace the shell, name and all.
+            .args(["-c", "sleep 5; true", "shroom-other"])
+            .spawn()
+            .unwrap();
+        let mine = super::Owner {
+            pid: other.id(),
+            boot: super::Owner::boot(),
+        };
+        assert!(mine.running(), "another shroom, this boot");
+        let parsed = super::Owner::parse(&mine.line()).unwrap();
+        assert!(parsed.running());
+        let rebooted = super::Owner {
+            boot: "another-boot".into(),
+            ..parsed
+        };
+        assert!(!rebooted.running(), "a restart ended every run");
+        assert!(
+            !super::Owner::me().running(),
+            "this process's runs are over"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(
+            !super::Owner::parse(&mine.line()).unwrap().running(),
+            "it died"
+        );
     }
 
     #[test]
