@@ -158,7 +158,89 @@ pub trait Host: Send + Sync {
     fn call<'a>(&'a self, name: &'a str, args: Vec<Value>) -> HostFuture<'a>;
 }
 
-struct Env {
+/// The functions a program can call: read, write, edit, ls, sh, jobs by
+/// default. An app that brings its own agent brings its own set (or none),
+/// and the VM knows nothing about either.
+pub trait Tools: Send + Sync {
+    /// What the model's prompt says about them.
+    fn docs(&self) -> &str;
+    /// JS installed before the program: the globals, and how their
+    /// arguments are normalised.
+    fn prelude(&self) -> &str;
+    /// The row in the tool log for a call: a path, a command.
+    fn target(&self, _name: &str, args: &[Value]) -> String {
+        args.first()
+            .map(|arg| match arg {
+                Value::String(text) => one_line(text),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    }
+    /// One call. The harness logs it; refusals, ordering and timeouts are
+    /// the set's own.
+    fn call<'a>(
+        &'a self,
+        env: &'a Arc<Env>,
+        id: usize,
+        name: &'a str,
+        args: Vec<Value>,
+    ) -> Answered<'a>;
+}
+
+/// The default set: the file and shell tools, and their background jobs.
+pub struct Builtins;
+
+impl Tools for Builtins {
+    fn docs(&self) -> &str {
+        TOOLS
+    }
+
+    fn prelude(&self) -> &str {
+        BUILTIN_PRELUDE
+    }
+
+    fn target(&self, name: &str, args: &[Value]) -> String {
+        let text = |index: usize| {
+            args.get(index)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        match name {
+            "sh" => one_line(&text(0)),
+            "ls" if text(0).is_empty() => ".".into(),
+            "jobs.send" => format!(
+                "{} ← {}",
+                text(0),
+                args.get(1)
+                    .and_then(Value::as_str)
+                    .map(|t| t.escape_debug().to_string())
+                    .unwrap_or_default()
+            ),
+            "jobs.wait" => match args.first() {
+                Some(Value::Array(ids)) => ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => text(0),
+            },
+            _ => text(0),
+        }
+    }
+
+    fn call<'a>(
+        &'a self,
+        env: &'a Arc<Env>,
+        id: usize,
+        name: &'a str,
+        args: Vec<Value>,
+    ) -> Answered<'a> {
+        Box::pin(dispatch(env, id, name, args))
+    }
+}
+
+pub struct Env {
     cwd: PathBuf,
     log: UnboundedSender<Call>,
     read_only: bool,
@@ -198,18 +280,32 @@ pub async fn run(code: &str, cwd: &Path, limits: Limits, log: UnboundedSender<Ca
     run_with(code, cwd, limits, log, None).await
 }
 
-/// [`run`] with the host's functions available as globals.
-/// Whether the caller asked the program to stop.
-fn stopped(limits: &Limits) -> bool {
-    limits.stop.as_ref().is_some_and(|stop| stop())
-}
-
+/// [`run`] with the app's own host functions, on top of the built-in tools.
 pub async fn run_with(
     code: &str,
     cwd: &Path,
     limits: Limits,
     log: UnboundedSender<Call>,
     host: Option<Arc<dyn Host>>,
+) -> Outcome {
+    run_with_tools(code, cwd, limits, log, host, Some(Arc::new(Builtins))).await
+}
+
+/// [`run`] with the host's functions available as globals.
+/// Whether the caller asked the program to stop.
+fn stopped(limits: &Limits) -> bool {
+    limits.stop.as_ref().is_some_and(|stop| stop())
+}
+
+/// [`run_with`] with the app's own tool set instead of the built-ins (or
+/// with none: `None` leaves the program only the host's functions).
+pub async fn run_with_tools(
+    code: &str,
+    cwd: &Path,
+    limits: Limits,
+    log: UnboundedSender<Call>,
+    host: Option<Arc<dyn Host>>,
+    tools: Option<Arc<dyn Tools>>,
 ) -> Outcome {
     let start = Instant::now();
     let env = Arc::new(Env {
@@ -226,7 +322,7 @@ pub async fn run_with(
     let secs = limits.timeout.as_secs();
     let result = tokio::time::timeout(
         limits.timeout,
-        execute(code, env.clone(), calls.clone(), &limits),
+        execute(code, env.clone(), calls.clone(), &limits, tools.clone()),
     )
     .await;
     let (out, error) = match result {
@@ -320,22 +416,7 @@ fn join(out: &str, value: Option<&str>) -> String {
 
 /// Glue: one host function `__call(name, argsJson) -> resultJson`; the
 /// prelude turns it into throwing async functions and captures console.
-const PRELUDE: &str = r#"
-const __out = [];
-const __pending = [];
-// Images are plain objects from read(); they print as one short line.
-const __isImage = (x) => !!x && typeof x === 'object' && x.type === 'image' && typeof x.path === 'string';
-const __imageText = (x) => '[image ' + x.path + ' ' + x.width + '×' + x.height + ']';
-const __fmt = (x) => {
-  if (typeof x === 'string') return x;
-  if (x && typeof x.then === 'function') return '<' + (x.__label || 'call') + ' not awaited>';
-  if (__isImage(x)) return __imageText(x);
-  try { return JSON.stringify(x, (k, v) => (__isImage(v) ? __imageText(v) : v)); } catch (e) { return String(x); }
-};
-
-globalThis.console = { log: (...a) => { __out.push(a.map(__fmt).join(' ')); } };
-console.error = console.warn = console.info = console.debug = console.log;
-// One object argument works too: read({path}), edit({path, old, new}), sh({cmd}).
+const BUILTIN_PRELUDE: &str = r#"// One object argument works too: read({path}), edit({path, old, new}), sh({cmd}).
 const __norm = (name, a) => {
   if (a.length === 1 && a[0] && typeof a[0] === 'object' && !Array.isArray(a[0])) {
     const o = a[0];
@@ -355,10 +436,30 @@ const __norm = (name, a) => {
   if (name === 'write' && a[1] !== undefined && a[1] !== null && typeof a[1] !== 'string') a = [a[0], JSON.stringify(a[1], null, 2), ...a.slice(2)];
   return a;
 };
+for (const name of ['read', 'write', 'edit', 'ls', 'sh']) globalThis[name] = __tool(name);
+globalThis.jobs = { wait: __tool('jobs.wait'), send: __tool('jobs.send'), read: __tool('jobs.read'), list: __tool('jobs.list'), stop: __tool('jobs.stop') };
+"#;
+
+const PRELUDE: &str = r#"
+const __out = [];
+const __pending = [];
+// Images are plain objects from read(); they print as one short line.
+const __isImage = (x) => !!x && typeof x === 'object' && x.type === 'image' && typeof x.path === 'string';
+const __imageText = (x) => '[image ' + x.path + ' ' + x.width + '×' + x.height + ']';
+const __fmt = (x) => {
+  if (typeof x === 'string') return x;
+  if (x && typeof x.then === 'function') return '<' + (x.__label || 'call') + ' not awaited>';
+  if (__isImage(x)) return __imageText(x);
+  try { return JSON.stringify(x, (k, v) => (__isImage(v) ? __imageText(v) : v)); } catch (e) { return String(x); }
+};
+
+globalThis.console = { log: (...a) => { __out.push(a.map(__fmt).join(' ')); } };
 // Calls start at once. The returned thenable records whether anyone awaited
 // it, so failures nobody looked at are still reported.
 const __tool = (name) => (...args) => {
-  const norm = __norm(name, args);
+  // The built-ins normalise loose argument shapes; a set of one's own need
+  // not define __norm at all.
+  const norm = typeof __norm === 'function' ? __norm(name, args) : args;
   const label = name + '(' + JSON.stringify(norm[0] === undefined ? '' : norm[0]).slice(0, 60) + ')';
   const entry = { label, used: false, error: null };
   entry.inner = __call(name, JSON.stringify(norm)).then((s) => {
@@ -375,8 +476,8 @@ const __tool = (name) => (...args) => {
     finally(f) { entry.used = true; return entry.inner.finally(f); },
   };
 };
-for (const name of ['read', 'write', 'edit', 'ls', 'sh']) globalThis[name] = __tool(name);
-globalThis.jobs = { wait: __tool('jobs.wait'), send: __tool('jobs.send'), read: __tool('jobs.read'), list: __tool('jobs.list'), stop: __tool('jobs.stop') };
+
+console.error = console.warn = console.info = console.debug = console.log;
 // A returned value may hold calls that were never awaited: resolve them.
 const __settle = async (v, d = 0) => {
   if (v && typeof v.then === 'function') v = await v;
@@ -412,8 +513,8 @@ const WRAP_TAIL: &str = r#"
 "#;
 
 /// "eval_script:LINE" in an error, as `: <name> at line N\n  N | code`.
-fn locate(error: &str, name: &str, stack: &str, code: &str) -> String {
-    let offset = PRELUDE.matches('\n').count() + WRAP_HEAD.matches('\n').count();
+fn locate(error: &str, name: &str, stack: &str, code: &str, before: usize) -> String {
+    let offset = before;
     let mut lines = Vec::new();
     for text in [stack, error] {
         for (at, marker) in text.match_indices("eval_script:") {
@@ -453,6 +554,7 @@ async fn execute(
     env: Arc<Env>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     limits: &Limits,
+    tools: Option<Arc<dyn Tools>>,
 ) -> Result<Lines, (String, String)> {
     let fail = |err: String| (String::new(), format!(": {err}"));
     let runtime = AsyncRuntime::new().map_err(|err| fail(err.to_string()))?;
@@ -484,7 +586,12 @@ async fn execute(
                 .collect()
         })
         .unwrap_or_default();
-    let script = format!("{PRELUDE}{extra}{WRAP_HEAD}{code}{WRAP_TAIL}");
+    let tools_js = tools.as_ref().map(|tools| tools.prelude()).unwrap_or("");
+    let script = format!("{PRELUDE}{tools_js}{extra}{WRAP_HEAD}{code}{WRAP_TAIL}");
+    // Lines the program's code sits below, for error line numbers.
+    let before = PRELUDE.matches('\n').count()
+        + tools_js.matches('\n').count()
+        + WRAP_HEAD.matches('\n').count();
     let source = code.to_string();
     let raw: Result<String, String> = context
         .async_with(async move |ctx| {
@@ -496,8 +603,13 @@ async fn execute(
                     // in the order the program made the calls.
                     let id = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let args: Vec<Value> = serde_json::from_str(&args).unwrap_or_default();
-                    let turn = turn(&env, &name, &args);
-                    async move { dispatch(&env, id, &name, args, turn).await.to_string() }
+                    let tools = tools.clone();
+                    let host = env.host.clone();
+                    async move {
+                        call_tool(&env, id, &name, args, tools, host)
+                            .await
+                            .to_string()
+                    }
                 }),
             );
             let call = match call {
@@ -519,62 +631,69 @@ async fn execute(
         })
         .await;
     // Syntax errors never start the program: point at the line.
-    let raw = raw.map_err(|err| fail(locate(&err, "", "", &source)))?;
+    let raw = raw.map_err(|err| fail(locate(&err, "", "", &source, before)))?;
     let parsed: Value = serde_json::from_str(&raw).map_err(|err| fail(format!(": {err}")))?;
     let out = parsed["out"].as_str().unwrap_or_default().to_string();
     match parsed.get("error").and_then(Value::as_str) {
         Some(err) => {
             let name = parsed["name"].as_str().unwrap_or_default();
             let stack = parsed["stack"].as_str().unwrap_or_default();
-            Err((out, locate(err, name, stack, &source)))
+            Err((out, locate(err, name, stack, &source, before)))
         }
         None => Ok((out, parsed["value"].as_str().map(String::from))),
     }
 }
 
 /// Run one tool, log it, and answer `{"value": …}` or `{"error": "…"}`.
+/// The built-in tools: the jobs API, the refusals, and the call itself.
 async fn dispatch(
     env: &Arc<Env>,
     id: usize,
     name: &str,
     args: Vec<Value>,
-    turn: Option<Turn>,
-) -> Value {
+) -> (Done, Option<String>) {
     let text = |index: usize| {
         args.get(index)
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
     };
-    let host = env.host.clone().filter(|host| host.names().contains(&name));
-    let target = match name {
-        "sh" => one_line(&text(0)),
-        "ls" if text(0).is_empty() => ".".into(),
-        _ if host.is_some() => one_line(
-            &host
-                .as_ref()
-                .map(|h| h.target(name, &args))
-                .unwrap_or_default(),
-        ),
-        "jobs.send" => format!(
-            "{} ← {}",
-            text(0),
-            args.get(1)
-                .and_then(Value::as_str)
-                .map(|t| t.escape_debug().to_string())
-                .unwrap_or_default()
-        ),
-        "jobs.wait" => match args.first() {
-            Some(Value::Array(ids)) => ids
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => text(0),
-        },
-        _ => text(0),
-    };
     let file = text(0);
+    let started = Instant::now();
+    let turn = turn(env, name, &args);
+    let target = Builtins.target(name, &args);
+    let (result, short) = if name.starts_with("jobs.") {
+        (env.jobs.call(name, &args).await, None)
+    } else if let Some(refusal) = refused(env, name, &file) {
+        (Err(refusal), None)
+    } else {
+        in_time(env, name, args, None, &target, started, turn).await
+    };
+    if name == "read"
+        && let Ok((value, _)) = &result
+        && value["type"] == "image"
+    {
+        env.show(id, &file);
+    }
+    (result, short)
+}
+
+/// One call from the program: the log row around it, then the app's host
+/// functions or the app's tool set.
+async fn call_tool(
+    env: &Arc<Env>,
+    id: usize,
+    name: &str,
+    args: Vec<Value>,
+    tools: Option<Arc<dyn Tools>>,
+    host: Option<Arc<dyn Host>>,
+) -> Value {
+    let host = host.filter(|host| host.names().contains(&name));
+    let target = match (&host, &tools) {
+        (Some(host), _) => one_line(&host.target(name, &args)),
+        (None, Some(tools)) => tools.target(name, &args),
+        (None, None) => String::new(),
+    };
     let started = Instant::now();
     let _ = env.log.send(Call {
         id,
@@ -585,19 +704,16 @@ async fn dispatch(
         ok: true,
         output: String::new(),
     });
-    let (result, short) = if host.is_none() && name.starts_with("jobs.") {
-        (env.jobs.call(name, &args).await, None)
-    } else if let Some(refusal) = refused(env, name, &file) {
-        (Err(refusal), None)
+    let (result, short) = if let Some(host) = host {
+        in_time(env, name, args, Some(host), &target, started, None).await
+    } else if let Some(tools) = tools {
+        tools.call(env, id, name, args).await
     } else {
-        in_time(env, name, args, host, &target, started, turn).await
+        (
+            Err(format!("{name} is not a function in this program")),
+            None,
+        )
     };
-    if name == "read"
-        && let Ok((value, _)) = &result
-        && value["type"] == "image"
-    {
-        env.show(id, &file);
-    }
     let (answer, info, ok, output) = match result {
         Ok((value, info)) => {
             let output = preview(&value);
@@ -624,7 +740,13 @@ async fn dispatch(
     answer
 }
 
-type Done = Result<(Value, String), String>;
+/// What a tool call resolves to: the value for the script and the short
+/// line for its log row, or the error text thrown in the program.
+pub type Done = Result<(Value, String), String>;
+/// A call's result and, when the log row needs a shorter detail than the
+/// error text (a job that took over), that detail.
+pub type Answered<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (Done, Option<String>)> + Send + 'a>>;
 
 /// Why this agent may not make this call, if it may not.
 fn refused(env: &Env, name: &str, file: &str) -> Option<String> {

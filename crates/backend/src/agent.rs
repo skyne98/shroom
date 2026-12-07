@@ -157,6 +157,9 @@ pub struct Agent {
     pub max_turns: Option<usize>,
     /// Extra functions for the `js` tool (subagents).
     pub host: Option<Arc<dyn shroom_js::Host>>,
+    /// The functions the model's programs call. Shroom's file and shell
+    /// tools unless the app brings its own (or none).
+    pub tools: Option<Arc<dyn shroom_js::Tools>>,
     /// Calls that outlived their timeout, still running: one per
     /// conversation, so later programs and turns reach them (`jobs.wait`).
     pub jobs: Arc<shroom_js::Jobs>,
@@ -275,6 +278,7 @@ impl Agent {
             inbox: Inbox::default(),
             max_turns: None,
             host: None,
+            tools: Some(std::sync::Arc::new(shroom_js::Builtins)),
             jobs: Arc::default(),
             read_only: false,
             confine: false,
@@ -295,6 +299,21 @@ impl Agent {
     /// client: the run loop, the tools and compaction do not change.
     pub fn provider(mut self, provider: impl Provider + 'static) -> Self {
         self.provider = std::sync::Arc::new(provider);
+        self
+    }
+
+    /// The functions the model's programs call: another app's own set. Its
+    /// docs replace the built-in ones in the system prompt.
+    pub fn tools(mut self, tools: Arc<dyn shroom_js::Tools>) -> Self {
+        self.system = self.system.replacen(shroom_js::TOOLS, tools.docs(), 1);
+        self.tools = Some(tools);
+        self
+    }
+
+    /// No tools at all: a program can only call what the host provides.
+    pub fn without_tools(mut self) -> Self {
+        self.system = self.system.replacen(shroom_js::TOOLS, "", 1);
+        self.tools = None;
         self
     }
 
@@ -813,7 +832,14 @@ impl Agent {
             stop: Some(Arc::new(move || token.is_cancelled())),
             ..limits
         };
-        let run = shroom_js::run_with(&code, &self.cwd, limits, log, self.host.clone());
+        let run = shroom_js::run_with_tools(
+            &code,
+            &self.cwd,
+            limits,
+            log,
+            self.host.clone(),
+            self.tools.clone(),
+        );
         let started = std::time::Instant::now();
         let outcome = tokio::select! {
             () = cancel.cancelled() => {
