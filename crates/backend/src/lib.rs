@@ -8,11 +8,13 @@ pub mod agents;
 pub mod compact;
 pub mod git;
 mod provider;
+pub mod store;
 
 pub use agent::{Agent, IDLE_PROGRAMS, Inbox, JsTool, Run, Update, drain, js_mcp_tools};
 pub use agents::Agents;
 pub use compact::{Compactor, Summarizer};
 pub use provider::{Provider, Shared as SharedProvider};
+pub use store::{Directory, Slot, Store};
 pub use tokio_util::sync::CancellationToken;
 
 /// Write `bytes` to `path` so that a crash or a power cut leaves either the

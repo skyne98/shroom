@@ -1,0 +1,138 @@
+//! Where a session keeps its files.
+//!
+//! The engine never names a path: it asks a [`Store`] for the conversation it
+//! is running (what the model sees) and for the run in flight. Today that is
+//! one file per slot; a stream-backed store writes the same text as entries,
+//! and nothing above it changes.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use shroom_core::DocId;
+
+/// Which side of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    /// The conversation the model sees: messages, exactly as they are sent.
+    Conversation,
+    /// A run in flight: what it has shown so far, until it ends and its
+    /// answer joins the session.
+    Live,
+}
+
+impl Slot {
+    /// File extension: `<doc>.json`, `<doc>.live`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Slot::Conversation => "json",
+            Slot::Live => "live",
+        }
+    }
+}
+
+/// Where sessions are kept. Text in, text out: the caller owns the format, so
+/// the same store serves a JSON conversation and a rendered transcript.
+pub trait Store: Send + Sync {
+    fn read(&self, doc: DocId, slot: Slot) -> Option<String>;
+    /// Durable: a crash leaves this write or the one before it, never half.
+    fn write(&self, doc: DocId, slot: Slot, text: &str);
+    fn remove(&self, doc: DocId, slot: Slot);
+    /// Every doc with something in `slot`, ascending.
+    fn docs(&self, slot: Slot) -> Vec<DocId>;
+}
+
+/// One file per slot under `dir`, written durably (the layout sessions have
+/// always had, so an install keeps its history).
+pub struct Directory {
+    dir: PathBuf,
+}
+
+impl Directory {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn path(&self, doc: DocId, slot: Slot) -> PathBuf {
+        self.dir.join(format!("{doc}.{}", slot.extension()))
+    }
+}
+
+impl Store for Directory {
+    fn read(&self, doc: DocId, slot: Slot) -> Option<String> {
+        std::fs::read_to_string(self.path(doc, slot)).ok()
+    }
+
+    fn write(&self, doc: DocId, slot: Slot, text: &str) {
+        let path = self.path(doc, slot);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = crate::write_durably(&path, text.as_bytes());
+    }
+
+    fn remove(&self, doc: DocId, slot: Slot) {
+        let _ = std::fs::remove_file(self.path(doc, slot));
+    }
+
+    fn docs(&self, slot: Slot) -> Vec<DocId> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut found: Vec<DocId> = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == slot.extension())
+            })
+            .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<DocId>().ok())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+}
+
+/// In memory: tests, and the shape a stream-backed store takes.
+#[derive(Default)]
+pub struct Memory {
+    slots: Mutex<HashMap<(DocId, Slot), String>>,
+}
+
+impl Memory {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+impl Store for Memory {
+    fn read(&self, doc: DocId, slot: Slot) -> Option<String> {
+        self.slots.lock().ok()?.get(&(doc, slot)).cloned()
+    }
+
+    fn write(&self, doc: DocId, slot: Slot, text: &str) {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.insert((doc, slot), text.to_string());
+        }
+    }
+
+    fn remove(&self, doc: DocId, slot: Slot) {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.remove(&(doc, slot));
+        }
+    }
+
+    fn docs(&self, slot: Slot) -> Vec<DocId> {
+        let Ok(slots) = self.slots.lock() else {
+            return Vec::new();
+        };
+        let mut found: Vec<DocId> = slots
+            .keys()
+            .filter(|(_, which)| *which == slot)
+            .map(|(doc, _)| *doc)
+            .collect();
+        found.sort_unstable();
+        found
+    }
+}

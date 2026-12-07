@@ -17,8 +17,8 @@ use shroom_backend::agents::{
     DOCS as AGENT_DOCS, Event as AgentEvent, Info as AgentInfo, Spec, Status,
 };
 use shroom_backend::{
-    Agent, Agents, CancellationToken, Compactor, Files, Inbox, Run, Summarizer,
-    Update as AgentUpdate, git,
+    Agent, Agents, CancellationToken, Compactor, Files, Inbox, Run, Slot, Store, Summarizer,
+    Update as AgentUpdate, git, store::Directory as SessionFiles,
 };
 use shroom_client::Client;
 use shroom_core::Action;
@@ -1776,6 +1776,9 @@ pub struct Chat {
     /// This working directory's sessions, with their conversations,
     /// checkpoints and subagents (as in pi: sessions belong to a folder).
     project: PathBuf,
+    /// Where the conversations and the runs in flight are kept (the files
+    /// next to the sessions today; a stream under the same trait later).
+    store: Arc<dyn Store>,
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
@@ -1961,6 +1964,14 @@ impl Chat {
         Self::open_at(dir.clone(), dir)
     }
 
+    /// The same, with the conversations and runs in flight kept somewhere
+    /// other than the files: a stream, or a store a test can look inside.
+    pub fn open_with_store(dir: PathBuf, project: PathBuf, store: Arc<dyn Store>) -> Self {
+        let mut chat = Self::open_at(dir, project);
+        chat.store = store;
+        chat
+    }
+
     fn open_at(dir: PathBuf, project: PathBuf) -> Self {
         let ext = shroom_ext::Shared::new(shroom_ext::Ext::load_dir(dir.join("extensions")));
         let hooks: Box<dyn shroom_core::Hooks> =
@@ -2013,6 +2024,7 @@ impl Chat {
             account_asking: false,
             account_shown: false,
             data_dir: dir.clone(),
+            store: Arc::new(SessionFiles::new(project.join("conversations"))),
             project,
             usage: Usage::default(),
             catalog: Catalog::default(),
@@ -3577,7 +3589,7 @@ impl Chat {
             self.append_to(doc, &format!("{clock}{body}\n"));
         }
         // The answer is in the session now: nothing left to recover.
-        let _ = std::fs::remove_file(self.live_path(doc));
+        self.store.remove(doc, Slot::Live);
         let limit = self.compactor.limit(
             &self.settings.model,
             self.entry().map_or(0, |entry| entry.context),
@@ -3643,30 +3655,12 @@ impl Chat {
         }
     }
 
-    fn conversation_path(&self, doc: DocId) -> PathBuf {
-        self.project
-            .join("conversations")
-            .join(format!("{doc}.json"))
-    }
-
     /// Save `doc`'s exact conversation. ponytail: rewritten whole after each
     /// run; an append-only log if conversations get large.
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
-        let path = self.conversation_path(doc);
-        if let Some(dir) = path.parent()
-            && std::fs::create_dir_all(dir).is_ok()
-            && let Ok(text) = serde_json::to_string(messages)
-        {
-            let _ = shroom_backend::write_durably(&path, text.as_bytes());
+        if let Ok(text) = serde_json::to_string(messages) {
+            self.store.write(doc, Slot::Conversation, &text);
         }
-    }
-
-    /// Where the run in flight on `doc` keeps what it has shown so far,
-    /// until it ends and its answer joins the session.
-    fn live_path(&self, doc: DocId) -> PathBuf {
-        self.project
-            .join("conversations")
-            .join(format!("{doc}.live"))
     }
 
     /// A round of tool calls is done: save the run so far, so a crash or a
@@ -3679,7 +3673,7 @@ impl Chat {
         };
         self.save_conversation(doc, &messages);
         let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
-        let _ = shroom_backend::write_durably(&self.live_path(doc), body.as_bytes());
+        self.store.write(doc, Slot::Live, &body);
         self.conversations.insert(doc, messages);
     }
 
@@ -3688,21 +3682,8 @@ impl Chat {
     /// be read and continued (enter on an empty box). A run still going in
     /// another shroom is left to it.
     fn recover_runs(&mut self) {
-        let Ok(entries) = std::fs::read_dir(self.project.join("conversations")) else {
-            return;
-        };
-        let mut found: Vec<(DocId, PathBuf)> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "live"))
-            .filter_map(|path| {
-                let doc = path.file_stem()?.to_str()?.parse::<DocId>().ok()?;
-                Some((doc, path))
-            })
-            .collect();
-        found.sort();
-        for (doc, path) in found {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+        for doc in self.store.docs(Slot::Live) {
+            let Some(text) = self.store.read(doc, Slot::Live) else {
                 continue;
             };
             let (owner, body) = text.split_once('\n').unwrap_or((&text, ""));
@@ -3714,12 +3695,12 @@ impl Chat {
                 let clock = crate::clock_line(std::time::SystemTime::now());
                 self.append_to(doc, &format!("{clock}{body}*(stopped)*\n\n"));
             }
-            let _ = std::fs::remove_file(&path);
+            self.store.remove(doc, Slot::Live);
         }
     }
 
     fn load_conversation(&self, doc: DocId) -> Option<Vec<Message>> {
-        let text = std::fs::read_to_string(self.conversation_path(doc)).ok()?;
+        let text = self.store.read(doc, Slot::Conversation)?;
         serde_json::from_str(&text).ok()
     }
 
@@ -5594,7 +5575,7 @@ impl Chat {
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
-        let _ = std::fs::remove_file(self.conversation_path(id));
+        self.store.remove(id, Slot::Conversation);
         let _ = std::fs::remove_file(self.model_path(id));
         // ponytail: subagents still running keep going and may save once
         // more; stop them through the worker if that ever matters.
@@ -9387,6 +9368,30 @@ mod motion_tests {
             "tool calls and results kept"
         );
         assert_eq!(reopened.load_conversation(doc + 99), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sessions_survive_a_restart_in_any_store() {
+        use shroom_ai::Message;
+        let (_, dir) = chat();
+        let store = shroom_backend::store::Memory::new();
+        let chat = Chat::open_with_store(dir.clone(), dir.clone(), store.clone());
+        let doc = chat.client.app().selected().unwrap().id;
+        chat.save_conversation(doc, &[Message::user("kept elsewhere")]);
+        drop(chat);
+
+        // A new app over the same store finds it, and the files never saw it.
+        let reopened = Chat::open_with_store(dir.clone(), dir.clone(), store);
+        assert_eq!(
+            reopened.load_conversation(doc).map(|m| m[0].text()),
+            Some("kept elsewhere".into())
+        );
+        assert!(
+            !dir.join("conversations")
+                .join(format!("{doc}.json"))
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
