@@ -19,14 +19,18 @@ pub enum Slot {
     /// A run in flight: what it has shown so far, until it ends and its
     /// answer joins the session.
     Live,
+    /// The conversation as records: one line per prompt, answer or tool
+    /// result, in the order they happened (see crate::transcript).
+    Log,
 }
 
 impl Slot {
-    /// File extension: `<doc>.json`, `<doc>.live`.
+    /// File extension: `<doc>.json`, `<doc>.live`, `<doc>.log`.
     pub fn extension(self) -> &'static str {
         match self {
             Slot::Conversation => "json",
             Slot::Live => "live",
+            Slot::Log => "log",
         }
     }
 }

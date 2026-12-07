@@ -9,6 +9,7 @@ pub mod compact;
 pub mod git;
 mod provider;
 pub mod store;
+pub mod transcript;
 mod workspace;
 
 pub use agent::{Agent, IDLE_PROGRAMS, Inbox, JsTool, Run, Update, drain, js_mcp_tools};
