@@ -308,17 +308,10 @@ pub fn rewind(dir: &Path, cwd: &Path, marks: &[Mark], at: usize) -> Result<usize
     Ok(paths.len())
 }
 
-/// A subagent's own checkout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Worktree {
-    pub path: PathBuf,
-    pub branch: String,
-}
-
 /// The worktree for `name` of the checkout around `cwd`, made from HEAD
 /// (or the one already there). Gitignored files listed in `.worktreeinclude`
 /// (`.env`, local config) are copied in, as Claude Code does.
-pub fn worktree(cwd: &Path, name: &str) -> Result<Worktree, String> {
+pub fn worktree(cwd: &Path, name: &str) -> Result<crate::workspace::Checkout, String> {
     let root = toplevel(cwd).map_err(|_| {
         "worktree isolation needs a git repository; spawn without isolation".to_string()
     })?;
@@ -326,7 +319,7 @@ pub fn worktree(cwd: &Path, name: &str) -> Result<Worktree, String> {
     let path = home.join("worktrees").join(name);
     let branch = format!("shroom/{name}");
     if path.join(".git").exists() {
-        return Ok(Worktree { path, branch });
+        return Ok(crate::workspace::Checkout { path, branch });
     }
     std::fs::create_dir_all(home.join("worktrees")).map_err(|err| err.to_string())?;
     // The folder hides itself from the user's `git status`.
@@ -381,13 +374,13 @@ pub fn worktree(cwd: &Path, name: &str) -> Result<Worktree, String> {
             }
         }
     }
-    Ok(Worktree { path, branch })
+    Ok(crate::workspace::Checkout { path, branch })
 }
 
 /// Remove `worktree` and its branch if they hold nothing: no uncommitted
 /// change and no commit the main checkout lacks. True when removed (or
 /// already gone).
-pub fn remove_if_clean(worktree: &Worktree) -> Result<bool, String> {
+pub fn remove_if_clean(worktree: &crate::workspace::Checkout) -> Result<bool, String> {
     if !worktree.path.exists() {
         return Ok(true);
     }

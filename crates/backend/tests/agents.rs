@@ -23,6 +23,36 @@ fn spec(url: &str, dir: &std::path::Path) -> Spec {
     }
 }
 
+/// An app without git: each agent gets a plain copy of the project.
+struct Copies {
+    root: std::path::PathBuf,
+}
+
+impl shroom_backend::Workspace for Copies {
+    fn start(&self, cwd: &std::path::Path, name: &str) -> Result<shroom_backend::Checkout, String> {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(&path).map_err(|err| err.to_string())?;
+        for entry in std::fs::read_dir(cwd).map_err(|err| err.to_string())? {
+            let from = entry.map_err(|err| err.to_string())?.path();
+            let to = path.join(from.file_name().unwrap_or_default());
+            if from.is_file() {
+                std::fs::copy(&from, &to).map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(shroom_backend::Checkout {
+            path,
+            branch: format!("copy/{name}"),
+        })
+    }
+
+    fn finish(
+        &self,
+        checkout: &shroom_backend::Checkout,
+    ) -> Result<Option<shroom_backend::Checkout>, String> {
+        Ok(Some(checkout.clone()))
+    }
+}
+
 fn temp(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("shroom-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -260,6 +290,52 @@ fn worktree_script(body: &str) -> String {
     } else {
         common::text("nothing to change")
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_brings_its_own_workspace() {
+    let url = common::serve(Arc::new(|body: &str| {
+        if body.contains("COMMITTED") {
+            common::text("wrote my file")
+        } else {
+            common::js("await write('made.txt', 'mine'); return 'COMMITTED'")
+        }
+    }))
+    .await;
+    let project = temp("copy-project");
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    let agents = Arc::new(Agents::new(None, None).workspace(Arc::new(Copies {
+        root: project.join(".elsewhere"),
+    })));
+    let spec = spec(&url, &project);
+
+    let child = agents
+        .spawn("s", "make a file", None, true, true, None, &spec)
+        .unwrap();
+    let tree = child.worktree.clone().expect("a checkout from the app");
+    assert_eq!(tree.branch, "copy/s-a1");
+    assert!(
+        !tree.path.join(".git").exists(),
+        "nothing here made a worktree"
+    );
+    assert!(
+        tree.path.join("a.txt").exists(),
+        "the copy holds the project"
+    );
+
+    let done = agents
+        .wait("s", &child.id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(done.status, Status::Idle, "{}", done.report);
+    assert!(tree.path.join("made.txt").exists(), "it wrote in the copy");
+    assert!(
+        !project.join("made.txt").exists(),
+        "and the project itself never saw it"
+    );
+    // Kept: the app said so, so the parent still has a checkout to look at.
+    assert_eq!(done.worktree.map(|tree| tree.path), Some(tree.path));
+    let _ = std::fs::remove_dir_all(&project);
 }
 
 #[tokio::test(flavor = "multi_thread")]

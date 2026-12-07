@@ -91,7 +91,7 @@ pub struct Info {
     /// Its own checkout (`isolation: 'worktree'`); None once removed
     /// because it held no work.
     #[serde(default)]
-    pub worktree: Option<crate::git::Worktree>,
+    pub worktree: Option<crate::workspace::Checkout>,
     /// Asked for isolation (its worktree comes back when it is woken).
     #[serde(default)]
     pub isolated: bool,
@@ -170,6 +170,8 @@ pub struct Agents {
     dir: Option<PathBuf>,
     scopes: Mutex<HashMap<String, Vec<Arc<Child>>>>,
     events: Option<UnboundedSender<Event>>,
+    /// How a subagent gets its own place to work (git worktrees by default).
+    workspace: Arc<dyn crate::workspace::Workspace>,
 }
 
 impl Agents {
@@ -178,7 +180,15 @@ impl Agents {
             dir,
             scopes: Mutex::default(),
             events,
+            workspace: crate::workspace::default_workspace(),
         }
+    }
+
+    /// Where isolated subagents work: an app that is not in a git checkout
+    /// (or isolates some other way) brings its own `Workspace`.
+    pub fn workspace(mut self, workspace: Arc<dyn crate::workspace::Workspace>) -> Self {
+        self.workspace = workspace;
+        self
     }
 
     /// The `js` host for one parent run in session `scope`.
@@ -346,7 +356,7 @@ impl Agents {
                 + 1;
             let id = format!("a{next}");
             let worktree = if isolated {
-                Some(crate::git::worktree(&spec.cwd, &format!("{scope}-{id}"))?)
+                Some(self.workspace.start(&spec.cwd, &format!("{scope}-{id}"))?)
             } else {
                 None
             };
@@ -489,7 +499,10 @@ impl Agents {
             let worktree = match (&info.worktree, info.isolated) {
                 (Some(tree), _) => Some(tree.clone()),
                 (None, true) => {
-                    match crate::git::worktree(&spec.cwd, &format!("{scope}-{}", info.id)) {
+                    match self
+                        .workspace
+                        .start(&spec.cwd, &format!("{scope}-{}", info.id))
+                    {
                         Ok(tree) => {
                             if let Ok(mut state) = child.state.lock() {
                                 state.info.worktree = Some(tree.clone());
@@ -625,10 +638,11 @@ impl Agents {
         shroom_ai::agy::close(&agy_lane(scope, &child.info().id));
         // Done with its worktree: gone if it holds no work, kept for the
         // parent to merge otherwise.
-        let kept = child
-            .info()
-            .worktree
-            .filter(|tree| !matches!(crate::git::remove_if_clean(tree), Ok(true)));
+        let kept = match child.info().worktree {
+            // An error removing it keeps it: never lose the agent's work.
+            Some(tree) => self.workspace.finish(&tree).unwrap_or(Some(tree)),
+            None => None,
+        };
         if let Ok(mut state) = child.state.lock() {
             state.messages = messages;
             state.info.status = status;
@@ -682,7 +696,7 @@ pub fn child_system() -> String {
 }
 
 /// A subagent's first message: its mode, then the task.
-fn first_message(task: &str, write: bool, worktree: Option<&crate::git::Worktree>) -> String {
+fn first_message(task: &str, write: bool, worktree: Option<&crate::workspace::Checkout>) -> String {
     let mode = match worktree {
         Some(tree) => ISOLATED
             .replace("{path}", &tree.path.display().to_string())
