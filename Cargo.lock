@@ -6742,6 +6742,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shroom-harness"
+version = "0.1.0"
+dependencies = [
+ "shroom-ai",
+ "shroom-backend",
+ "shroom-js",
+]
+
+[[package]]
 name = "shroom-js"
 version = "0.1.0"
 dependencies = [
@@ -6785,12 +6794,10 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
- "shroom-ai",
- "shroom-backend",
  "shroom-client",
  "shroom-core",
  "shroom-ext",
- "shroom-js",
+ "shroom-harness",
  "shroom-session",
  "syntect",
  "tokio",

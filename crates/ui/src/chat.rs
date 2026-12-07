@@ -11,18 +11,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use shroom_ai::catalog::{Catalog, Entry};
-use shroom_ai::{Content, Effort, Error as AiError, Kind, Message, Model, Usage};
-use shroom_backend::agents::{
-    DOCS as AGENT_DOCS, Event as AgentEvent, Info as AgentInfo, Spec, Status,
-};
-use shroom_backend::{
-    Agent, Agents, CancellationToken, Compactor, Files, Inbox, Run, Slot, Store, Summarizer,
-    Update as AgentUpdate, git, store::Directory as SessionFiles,
-};
 use shroom_client::Client;
 use shroom_core::Action;
 use shroom_core::DocId;
+use shroom_harness::ai::catalog::{Catalog, Entry};
+use shroom_harness::ai::{Content, Effort, Error as AiError, Kind, Message, Model, Usage};
+use shroom_harness::engine::agents::{
+    DOCS as AGENT_DOCS, Event as AgentEvent, Info as AgentInfo, Spec, Status,
+};
+use shroom_harness::engine::{
+    Agent, Agents, CancellationToken, Compactor, Files, Inbox, Run, Slot, Store, Summarizer,
+    Update as AgentUpdate, git, store::Directory as SessionFiles,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::command;
@@ -247,7 +247,7 @@ struct AgentLive {
     started: Option<std::time::Instant>,
     /// Title of its current program (or "thinking").
     program: String,
-    calls: Vec<(shroom_js::Call, std::time::Instant)>,
+    calls: Vec<(shroom_harness::js::Call, std::time::Instant)>,
 }
 
 /// Key hints on the status bar at once.
@@ -369,7 +369,7 @@ struct Job {
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
     /// What the plugins add to the `js` tool, with the docs that teach it.
-    plugins: Option<(Arc<dyn shroom_js::Host>, String)>,
+    plugins: Option<(Arc<dyn shroom_harness::js::Host>, String)>,
 }
 
 enum Msg {
@@ -380,7 +380,7 @@ enum Msg {
     /// waits for input).
     JobNote(DocId),
     /// An account's usage came back (from `/usage`, or after a rate limit).
-    Usage(Result<shroom_ai::usage::Usage, String>),
+    Usage(Result<shroom_harness::ai::usage::Usage, String>),
     /// A compaction run on its own thread finished. `trigger` is "manual"
     /// (`/compact`) or "idle" (written while nothing ran, kept until used).
     Compacted {
@@ -412,17 +412,17 @@ struct Worker {
     out: Sender<Msg>,
 }
 
-type DocJobs = Arc<std::sync::Mutex<HashMap<DocId, Arc<shroom_js::Jobs>>>>;
+type DocJobs = Arc<std::sync::Mutex<HashMap<DocId, Arc<shroom_harness::js::Jobs>>>>;
 
 /// `doc`'s jobs, made on first use; a note from one wakes the chat
 /// (`Msg::JobNote`), which starts a turn for it when `doc` is idle.
-fn jobs_of(jobs: &DocJobs, doc: DocId, outbox: &Sender<Msg>) -> Arc<shroom_js::Jobs> {
+fn jobs_of(jobs: &DocJobs, doc: DocId, outbox: &Sender<Msg>) -> Arc<shroom_harness::js::Jobs> {
     let Ok(mut jobs) = jobs.lock() else {
         return Arc::default();
     };
     jobs.entry(doc)
         .or_insert_with(|| {
-            let made = Arc::new(shroom_js::Jobs::default());
+            let made = Arc::new(shroom_harness::js::Jobs::default());
             let outbox = std::sync::Mutex::new(outbox.clone());
             made.notify(move || {
                 if let Ok(outbox) = outbox.lock() {
@@ -437,12 +437,12 @@ fn jobs_of(jobs: &DocJobs, doc: DocId, outbox: &Sender<Msg>) -> Arc<shroom_js::J
 /// Several hosts' functions in one `js` tool: each call goes to the host
 /// that offers its name (subagents, then the plugins).
 struct Hosts {
-    hosts: Vec<Arc<dyn shroom_js::Host>>,
+    hosts: Vec<Arc<dyn shroom_harness::js::Host>>,
     names: Vec<&'static str>,
 }
 
 impl Hosts {
-    fn new(hosts: Vec<Arc<dyn shroom_js::Host>>) -> Self {
+    fn new(hosts: Vec<Arc<dyn shroom_harness::js::Host>>) -> Self {
         let mut names: Vec<&'static str> = Vec::new();
         for host in &hosts {
             for name in host.names() {
@@ -454,12 +454,12 @@ impl Hosts {
         Self { hosts, names }
     }
 
-    fn owner(&self, name: &str) -> Option<&Arc<dyn shroom_js::Host>> {
+    fn owner(&self, name: &str) -> Option<&Arc<dyn shroom_harness::js::Host>> {
         self.hosts.iter().find(|host| host.names().contains(&name))
     }
 }
 
-impl shroom_js::Host for Hosts {
+impl shroom_harness::js::Host for Hosts {
     fn names(&self) -> &[&'static str] {
         &self.names
     }
@@ -478,7 +478,7 @@ impl shroom_js::Host for Hosts {
         &'a self,
         name: &'a str,
         args: Vec<serde_json::Value>,
-    ) -> shroom_js::HostFuture<'a> {
+    ) -> shroom_harness::js::HostFuture<'a> {
         match self.owner(name) {
             Some(host) => host.call(name, args),
             None => Box::pin(async move { Err(format!("{name}: nobody offers it")) }),
@@ -486,7 +486,7 @@ impl shroom_js::Host for Hosts {
     }
 }
 
-/// Plugin names as `&'static str` (what [`shroom_js::Host::names`] wants):
+/// Plugin names as `&'static str` (what [`shroom_harness::js::Host::names`] wants):
 /// each distinct name is leaked once, however often plugins reload.
 fn intern(name: &str) -> &'static str {
     static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
@@ -507,7 +507,7 @@ struct PluginTools {
     session: String,
 }
 
-impl shroom_js::Host for PluginTools {
+impl shroom_harness::js::Host for PluginTools {
     fn names(&self) -> &[&'static str] {
         &self.names
     }
@@ -516,7 +516,7 @@ impl shroom_js::Host for PluginTools {
         &'a self,
         name: &'a str,
         args: Vec<serde_json::Value>,
-    ) -> shroom_js::HostFuture<'a> {
+    ) -> shroom_harness::js::HostFuture<'a> {
         Box::pin(async move {
             let args = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
             let ctx = plugin_ctx(&self.session, serde_json::Map::new());
@@ -528,7 +528,7 @@ impl shroom_js::Host for PluginTools {
 
 /// A plugin function's reply, `{"ok": value, "text": "log line"}` or
 /// `{"error": "..."}`, as the `js` tool's result.
-fn plugin_reply(name: &str, reply: &[u8]) -> shroom_js::HostResult {
+fn plugin_reply(name: &str, reply: &[u8]) -> shroom_harness::js::HostResult {
     let value: serde_json::Value = serde_json::from_slice(reply)
         .map_err(|_| format!("{name}: the plugin's answer is not JSON"))?;
     if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
@@ -625,7 +625,8 @@ impl Worker {
                 let host = agents.host(doc.to_string(), spec);
                 let (host, docs) = match plugins {
                     Some((tools, docs)) => (
-                        Arc::new(Hosts::new(vec![host, tools])) as Arc<dyn shroom_js::Host>,
+                        Arc::new(Hosts::new(vec![host, tools]))
+                            as Arc<dyn shroom_harness::js::Host>,
                         format!("{AGENT_DOCS}\n\n{docs}"),
                     ),
                     None => (host, AGENT_DOCS.to_string()),
@@ -633,12 +634,12 @@ impl Worker {
                 // A subscription model (agy) calls the js tool over MCP. Its
                 // handler waits for this turn's agent, which is built from the
                 // model, so the handler is created first and bound after.
-                let (js, bound) = shroom_backend::JsTool::new(cancel.clone());
+                let (js, bound) = shroom_harness::engine::JsTool::new(cancel.clone());
                 let model = if model.is_agy() {
                     model.with_agy(
-                        shroom_backend::agents::chat_lane(&doc.to_string()),
+                        shroom_harness::engine::agents::chat_lane(&doc.to_string()),
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                        shroom_backend::js_mcp_tools(),
+                        shroom_harness::engine::js_mcp_tools(),
                         Arc::new(js),
                     )
                 } else {
@@ -729,7 +730,7 @@ fn agy_models() -> String {
         .arg("models")
         // Its progress lines are not the answer.
         .stderr(std::process::Stdio::null());
-    shroom_ai::detach::detach(&mut command)
+    shroom_harness::ai::detach::detach(&mut command)
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
@@ -805,7 +806,7 @@ impl Settings {
 
     fn save(&self, path: &std::path::Path) {
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = shroom_backend::write_durably(path, text.as_bytes());
+            let _ = shroom_harness::engine::write_durably(path, text.as_bytes());
         }
     }
 }
@@ -1001,7 +1002,7 @@ fn first_prompt(body: &str) -> Option<String> {
         .map(|line| short_name(line.split('\t').next().unwrap_or_default()));
     // Image tokens say nothing about what the session is for.
     let mut text = prompt.join("\n");
-    for (range, _) in shroom_ai::image::tokens(&text).into_iter().rev() {
+    for (range, _) in shroom_harness::ai::image::tokens(&text).into_iter().rev() {
         text.replace_range(range, "");
     }
     title_from(text.trim(), image.as_deref())
@@ -1235,7 +1236,7 @@ fn fallback_model(key: &str) -> Model {
     match key.split_once(['/', ':']) {
         Some(("anthropic", id)) => Model::anthropic(id),
         Some(("openai", id)) => Model::openai(id),
-        Some((shroom_ai::agy::PROVIDER, id)) => Model::agy(id),
+        Some((shroom_harness::ai::agy::PROVIDER, id)) => Model::agy(id),
         Some((_, id)) => Model::deepseek(id),
         None => Model::deepseek(key),
     }
@@ -1250,7 +1251,7 @@ enum Segment {
     /// (when, for its clock).
     User(String, std::time::SystemTime),
     /// Images the agent read: shown under the program that read them.
-    Images(Vec<shroom_ai::Image>),
+    Images(Vec<shroom_harness::ai::Image>),
     /// A one-line event (compaction, a subagent finishing): drawn like a
     /// program row, but tool calls never attach to it.
     Note {
@@ -1260,7 +1261,7 @@ enum Segment {
     Program {
         title: String,
         /// Calls in start order, with when each started (for running ones).
-        calls: Vec<(shroom_js::Call, std::time::Instant)>,
+        calls: Vec<(shroom_harness::js::Call, std::time::Instant)>,
         summary: Option<String>,
     },
     /// A subagent: drawn on its own rail, never like the main answer.
@@ -1271,7 +1272,7 @@ enum Segment {
         title: String,
         status: String,
         activity: String,
-        calls: Vec<(shroom_js::Call, std::time::Instant)>,
+        calls: Vec<(shroom_harness::js::Call, std::time::Instant)>,
     },
 }
 
@@ -1295,7 +1296,7 @@ fn job_segment(note: &str) -> Segment {
 }
 
 /// One call line of the stored body.
-fn call_line(call: &shroom_js::Call, started: std::time::Instant, output: bool) -> String {
+fn call_line(call: &shroom_harness::js::Call, started: std::time::Instant, output: bool) -> String {
     let (mark, info) = match (call.running, call.ok) {
         (true, _) => (
             "…",
@@ -1459,7 +1460,7 @@ fn history(body: &[String]) -> Vec<Message> {
         text.clear();
     };
     let mut user = String::new();
-    let mut shown: Vec<shroom_ai::Image> = Vec::new();
+    let mut shown: Vec<shroom_harness::ai::Image> = Vec::new();
     for line in crate::transcript(body) {
         match line.role {
             Role::User => {
@@ -1488,20 +1489,26 @@ fn history(body: &[String]) -> Vec<Message> {
         }
         if !user.is_empty() {
             let images = std::mem::take(&mut shown);
-            messages.push(shroom_ai::image::inline_message(user.trim(), images));
+            messages.push(shroom_harness::ai::image::inline_message(
+                user.trim(),
+                images,
+            ));
             user.clear();
         }
     }
     flush(&mut messages, &mut thinking, &mut text);
     if !user.trim().is_empty() || !shown.is_empty() {
-        messages.push(shroom_ai::image::inline_message(user.trim(), shown));
+        messages.push(shroom_harness::ai::image::inline_message(
+            user.trim(),
+            shown,
+        ));
     }
     messages
 }
 
 /// The transcript line for an image sent with a prompt:
 /// `name\tWxH\tmime\tpath[\tsaved original]` after the `▣ ` marker.
-fn image_line(image: &shroom_ai::Image) -> String {
+fn image_line(image: &shroom_harness::ai::Image) -> String {
     let file = image
         .file
         .as_ref()
@@ -1519,14 +1526,14 @@ fn image_line(image: &shroom_ai::Image) -> String {
 }
 
 /// The image an image line describes, if its file is still there.
-fn image_from_line(text: &str) -> Option<shroom_ai::Image> {
+fn image_from_line(text: &str) -> Option<shroom_harness::ai::Image> {
     let mut fields = text.split('\t');
     let name = fields.next()?.to_string();
     let (width, height) = fields.next()?.split_once('×')?;
     let mime = fields.next()?.to_string();
     let path = std::path::PathBuf::from(fields.next()?);
     let file = fields.next().map(std::path::PathBuf::from);
-    path.exists().then(|| shroom_ai::Image {
+    path.exists().then(|| shroom_harness::ai::Image {
         path,
         mime,
         width: width.parse().unwrap_or(0),
@@ -1563,7 +1570,7 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
             format!("{provider} account is out of credit · top up, or ctrl+l other model")
         }
         Kind::RateLimit => {
-            if provider == "anthropic" && shroom_ai::claude::active() {
+            if provider == "anthropic" && shroom_harness::ai::claude::active() {
                 format!("your Claude plan is used up · enter retries · /usage shows when it resets")
             } else {
                 format!("{provider} still rate limiting · wait a minute, enter retries")
@@ -1631,7 +1638,7 @@ type Zone = (Range<usize>, Key, Mods);
 /// The job log dialog: whose job, and how far up from its newest line the
 /// view is scrolled (0 follows it as it prints).
 struct JobLog {
-    jobs: Arc<shroom_js::Jobs>,
+    jobs: Arc<shroom_harness::js::Jobs>,
     id: String,
     scroll: usize,
 }
@@ -1784,7 +1791,7 @@ pub struct Chat {
     conversations: HashMap<DocId, Vec<Message>>,
     /// The last account usage read, when it was read, and whether the card
     /// is on screen.
-    account: Option<shroom_ai::usage::Usage>,
+    account: Option<shroom_harness::ai::usage::Usage>,
     /// When a reading last came back, and when one was last asked for
     /// (a failed ask waits the interval out too).
     account_read: Option<std::time::Instant>,
@@ -1845,7 +1852,7 @@ pub struct Chat {
     entering_key: Option<String>,
     /// A Claude login waiting for its code (the key field takes it), and
     /// the token exchange in flight.
-    claude_login: Option<Arc<shroom_ai::claude::Login>>,
+    claude_login: Option<Arc<shroom_harness::ai::claude::Login>>,
     claude_done: Option<Receiver<Result<(), String>>>,
     /// The last frame showed the welcome.
     was_welcome: bool,
@@ -1870,12 +1877,12 @@ pub struct Chat {
     /// Images waiting to go with the next prompt, by the number of their
     /// `[Image #N]` token in the box (chips above the input). One whose
     /// token was deleted is not sent.
-    attached: Vec<(usize, shroom_ai::Image)>,
+    attached: Vec<(usize, shroom_harness::ai::Image)>,
     /// The number the next attached image's token takes.
     next_image: usize,
     /// Images being prepared off the UI thread; they join `attached`.
-    preparing: Receiver<(usize, Result<shroom_ai::Image, String>)>,
-    prepare_tx: Sender<(usize, Result<shroom_ai::Image, String>)>,
+    preparing: Receiver<(usize, Result<shroom_harness::ai::Image, String>)>,
+    prepare_tx: Sender<(usize, Result<shroom_harness::ai::Image, String>)>,
     /// Attachments queued and not yet back from preparation.
     pending_images: usize,
     /// One-shot message on the status row (errors, "copied"); next input clears it.
@@ -1982,7 +1989,7 @@ impl Chat {
         let mut client = Client::with_hooks(Files::new(&project), hooks);
         client.start();
         crate::highlight::warm();
-        shroom_ai::claude::set_store(dir.join("claude.json"));
+        shroom_harness::ai::claude::set_store(dir.join("claude.json"));
         load_keys(&dir);
         let settings_path = dir.join("settings.json");
         let settings = Settings::load(&settings_path);
@@ -2207,7 +2214,7 @@ impl Chat {
         thread::spawn(move || {
             let _ = tx.send((
                 number,
-                shroom_ai::image::prepare_kept(&bytes, &name, &store),
+                shroom_harness::ai::image::prepare_kept(&bytes, &name, &store),
             ));
         });
     }
@@ -2219,7 +2226,7 @@ impl Chat {
         let (store, tx) = (self.image_store(), self.prepare_tx.clone());
         self.pending_images += 1;
         thread::spawn(move || {
-            let prepared = shroom_ai::image::prepare_file(&path, &store).map_err(|why| {
+            let prepared = shroom_harness::ai::image::prepare_file(&path, &store).map_err(|why| {
                 let name = path.file_name().map_or_else(
                     || path.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
@@ -2257,7 +2264,7 @@ impl Chat {
 
     /// A prepared image is back: it waits for the prompt, or, if it could
     /// not be read, its token leaves the box.
-    fn prepared(&mut self, number: usize, prepared: Result<shroom_ai::Image, String>) {
+    fn prepared(&mut self, number: usize, prepared: Result<shroom_harness::ai::Image, String>) {
         match prepared {
             Ok(image) => self.attached.push((number, image)),
             Err(why) => {
@@ -2281,8 +2288,8 @@ impl Chat {
     }
 
     /// The attached images whose token is still in the box, by number.
-    fn placed(&self) -> Vec<&(usize, shroom_ai::Image)> {
-        let numbers: Vec<usize> = shroom_ai::image::tokens(self.editor.text())
+    fn placed(&self) -> Vec<&(usize, shroom_harness::ai::Image)> {
+        let numbers: Vec<usize> = shroom_harness::ai::image::tokens(self.editor.text())
             .into_iter()
             .map(|(_, number)| number)
             .collect();
@@ -2296,7 +2303,7 @@ impl Chat {
     }
 
     /// Images waiting to go with the next prompt.
-    pub fn attachments(&self) -> Vec<shroom_ai::Image> {
+    pub fn attachments(&self) -> Vec<shroom_harness::ai::Image> {
         self.placed()
             .into_iter()
             .map(|(_, image)| image.clone())
@@ -2306,12 +2313,12 @@ impl Chat {
     /// `prompt` with its image tokens renumbered 1, 2, … in reading order,
     /// and the images in that order: what is sent, and what the transcript
     /// keeps. A token with no image stays as typed.
-    fn placed_prompt(&self, prompt: &str) -> (String, Vec<shroom_ai::Image>) {
+    fn placed_prompt(&self, prompt: &str) -> (String, Vec<shroom_harness::ai::Image>) {
         let mut images = Vec::new();
         let mut order: Vec<usize> = Vec::new();
         let mut text = String::with_capacity(prompt.len());
         let mut from = 0;
-        for (range, number) in shroom_ai::image::tokens(prompt) {
+        for (range, number) in shroom_harness::ai::image::tokens(prompt) {
             let Some((_, image)) = self.attached.iter().find(|(n, _)| *n == number) else {
                 continue;
             };
@@ -3542,7 +3549,7 @@ impl Chat {
         let late = self
             .steer
             .take()
-            .map(|inbox| shroom_backend::drain(&inbox))
+            .map(|inbox| shroom_harness::engine::drain(&inbox))
             .unwrap_or_default();
         self.retrying = None;
         self.clock.finish();
@@ -3573,7 +3580,7 @@ impl Chat {
                 }
             }
         }
-        if rate_limited && shroom_ai::claude::active() {
+        if rate_limited && shroom_harness::ai::claude::active() {
             self.usage_now();
         }
         if !changed.is_empty() {
@@ -3596,7 +3603,7 @@ impl Chat {
         );
         self.context.insert(
             doc,
-            shroom_backend::compact::estimate(&messages) as f64 / limit as f64,
+            shroom_harness::engine::compact::estimate(&messages) as f64 / limit as f64,
         );
         // The agent leaves `messages` valid even after an error (every tool
         // call answered), so a continue picks up with full tool context.
@@ -4541,8 +4548,8 @@ impl Chat {
         };
         self.take_precompacted(doc, &mut messages);
         match messages.last_mut() {
-            Some(last) if last.role == shroom_ai::Role::User => {
-                last.content.push(shroom_ai::Content::Text {
+            Some(last) if last.role == shroom_harness::ai::Role::User => {
+                last.content.push(shroom_harness::ai::Content::Text {
                     text: format!("\n\n{}", next.prompt),
                 });
             }
@@ -4704,7 +4711,8 @@ impl Chat {
             else {
                 return;
             };
-            let usage = runtime.block_on(shroom_ai::usage::fetch(&provider, key.as_deref()));
+            let usage =
+                runtime.block_on(shroom_harness::ai::usage::fetch(&provider, key.as_deref()));
             let _ = out.send(Msg::Usage(usage));
         });
         // A refresh keeps whatever is on screen; only the first ask says so.
@@ -4715,7 +4723,7 @@ impl Chat {
 
     /// The account answered: rate limits with their reset times, or the credit.
     /// Shown as the corner card, not in the transcript.
-    fn show_usage(&mut self, result: Result<shroom_ai::usage::Usage, String>) {
+    fn show_usage(&mut self, result: Result<shroom_harness::ai::usage::Usage, String>) {
         self.account_asking = false;
         match result {
             Ok(usage) => {
@@ -4757,7 +4765,10 @@ impl Chat {
         if let Some(at) = self.account_read {
             let secs = at.elapsed().as_secs();
             if secs >= 60 {
-                rows.push(format!("checked {}", shroom_ai::usage::words(secs * 1_000)));
+                rows.push(format!(
+                    "checked {}",
+                    shroom_harness::ai::usage::words(secs * 1_000)
+                ));
             }
         }
         Some(Widget { title, rows })
@@ -4787,7 +4798,7 @@ impl Chat {
             return;
         };
         // A short conversation summarised is a loss: no details, same size.
-        if shroom_backend::compact::estimate(&messages) < 2_000 {
+        if shroom_harness::engine::compact::estimate(&messages) < 2_000 {
             self.notice = Some("nothing to compact yet · this session is small".into());
             return;
         }
@@ -4847,8 +4858,8 @@ impl Chat {
             self.entry().map_or(0, |entry| entry.context),
         );
         // Worth it only where the next long turn would have to compact anyway.
-        let heavy = (limit as f64 * shroom_backend::compact::SWAP) as u64;
-        if shroom_backend::compact::estimate(&messages) < heavy {
+        let heavy = (limit as f64 * shroom_harness::engine::compact::SWAP) as u64;
+        if shroom_harness::engine::compact::estimate(&messages) < heavy {
             return;
         }
         self.spawn_compaction("idle", doc, messages);
@@ -4906,7 +4917,7 @@ impl Chat {
         );
         self.context.insert(
             doc,
-            shroom_backend::compact::estimate(&messages) as f64 / limit as f64,
+            shroom_harness::engine::compact::estimate(&messages) as f64 / limit as f64,
         );
         self.save_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
@@ -5150,7 +5161,7 @@ impl Chat {
     /// Sign in to a Claude subscription, as pi's `/login anthropic`: the
     /// browser opens the sign-in page, the key field takes the code it shows.
     fn open_claude_login(&mut self) -> Outcome {
-        let login = match shroom_ai::claude::login() {
+        let login = match shroom_harness::ai::claude::login() {
             Ok(login) => login,
             Err(err) => {
                 self.notice = Some(err);
@@ -5164,7 +5175,7 @@ impl Chat {
     }
 
     /// Trade the pasted code for tokens off the UI thread; `poll` reports.
-    fn finish_claude_login(&mut self, login: Arc<shroom_ai::claude::Login>, code: String) {
+    fn finish_claude_login(&mut self, login: Arc<shroom_harness::ai::claude::Login>, code: String) {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
@@ -5537,7 +5548,7 @@ impl Chat {
                 .or_else(|| self.load_conversation(doc))
                 .filter(|messages| {
                     messages.get(mark.messages).is_some_and(|next| {
-                        next.role == shroom_ai::Role::User
+                        next.role == shroom_harness::ai::Role::User
                             && next.text().trim_start().starts_with(mark.prompt.trim())
                     })
                 })
@@ -5571,7 +5582,7 @@ impl Chat {
         }
         self.conversations.remove(&id);
         // Its agy sessions (the chat's and its subagents') hold processes.
-        shroom_ai::agy::close(&shroom_backend::agents::chat_lane(&id.to_string()));
+        shroom_harness::ai::agy::close(&shroom_harness::engine::agents::chat_lane(&id.to_string()));
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
@@ -5866,12 +5877,12 @@ impl Chat {
             // An image token goes whole: one key takes the image out.
             Key::Backspace | Key::Delete if !ctrl && !alt && editor.selection().is_none() => {
                 let at = editor.cursor();
-                let token = shroom_ai::image::tokens(editor.text()).into_iter().find(
-                    |(range, _)| match key {
+                let token = shroom_harness::ai::image::tokens(editor.text())
+                    .into_iter()
+                    .find(|(range, _)| match key {
                         Key::Backspace => range.start < at && at <= range.end,
                         _ => range.start <= at && at < range.end,
-                    },
-                );
+                    });
                 match token {
                     Some((range, _)) => {
                         editor.move_to(range.start, false);
@@ -5998,7 +6009,7 @@ impl Chat {
         // attaches it after the text, and the words stay in the prompt.
         let (prompt, mut images) = self.placed_prompt(&prompt);
         for path in mentioned_images(&prompt, &self.cwd()) {
-            match shroom_ai::image::prepare_file(&path, &self.image_store()) {
+            match shroom_harness::ai::image::prepare_file(&path, &self.image_store()) {
                 Ok(image) => images.push(image),
                 Err(why) => {
                     self.notice = Some(format!("can't attach {}: {why}", path.display()));
@@ -6040,7 +6051,13 @@ impl Chat {
 
     /// Start a run of `doc` (the session shown, or one being woken by a
     /// job note in the background) with `prompt` as the user's message.
-    fn start(&mut self, doc: DocId, prompt: String, images: Vec<shroom_ai::Image>, resume: bool) {
+    fn start(
+        &mut self,
+        doc: DocId,
+        prompt: String,
+        images: Vec<shroom_harness::ai::Image>,
+        resume: bool,
+    ) {
         // The exact conversation (tool calls and results included) keeps the
         // provider's prompt cache warm across restarts; the transcript text
         // is the fallback for sessions from before conversations were saved.
@@ -6067,7 +6084,7 @@ impl Chat {
         }
         let body = self.body_len(doc);
         let mark = git::Mark::new(if resume { "" } else { &prompt }, body, messages.len());
-        messages.push(shroom_ai::image::inline_message(&prompt, images));
+        messages.push(shroom_harness::ai::image::inline_message(&prompt, images));
         self.append_to(doc, &turn);
         // An unnamed session takes its first prompt as its name.
         if let Some(doc) = self.client.app().selected()
@@ -6109,8 +6126,8 @@ impl Chat {
         if !reminders.is_empty() {
             let text = reminders.join("\n\n");
             match messages.last_mut() {
-                Some(last) if last.role == shroom_ai::Role::User => {
-                    last.content.push(shroom_ai::Content::Text {
+                Some(last) if last.role == shroom_harness::ai::Role::User => {
+                    last.content.push(shroom_harness::ai::Content::Text {
                         text: format!("\n\n{text}"),
                     });
                 }
@@ -6133,7 +6150,7 @@ impl Chat {
                 names,
                 session,
             };
-            (Arc::new(tools) as Arc<dyn shroom_js::Host>, docs)
+            (Arc::new(tools) as Arc<dyn shroom_harness::js::Host>, docs)
         });
         let cancel = CancellationToken::new();
         let inbox = Inbox::default();
@@ -6165,7 +6182,7 @@ impl Chat {
     }
 
     /// `doc`'s background jobs, if it ever had any.
-    fn jobs(&self, doc: DocId) -> Option<Arc<shroom_js::Jobs>> {
+    fn jobs(&self, doc: DocId) -> Option<Arc<shroom_harness::js::Jobs>> {
         self.worker.doc_jobs.lock().ok()?.get(&doc).cloned()
     }
 
@@ -6199,8 +6216,8 @@ impl Chat {
 ",
         );
         match messages.last_mut() {
-            Some(last) if last.role == shroom_ai::Role::User => {
-                last.content.push(shroom_ai::Content::Text {
+            Some(last) if last.role == shroom_harness::ai::Role::User => {
+                last.content.push(shroom_harness::ai::Content::Text {
                     text: format!(
                         "
 
@@ -7064,7 +7081,7 @@ impl Chat {
     }
 
     /// A job's output as log rows: stdout, then stderr, newest last.
-    fn log_lines(job: &shroom_js::Log) -> Vec<(String, Paint)> {
+    fn log_lines(job: &shroom_harness::js::Log) -> Vec<(String, Paint)> {
         let mut lines = Vec::new();
         for (text, paint) in [(&job.out, DIM), (&job.err, Paint::fg(NIGHT.error))] {
             let all: Vec<&str> = text.lines().collect();
@@ -7630,7 +7647,7 @@ mod tests {
                 title: "read config".into(),
                 calls: vec![
                     (
-                        shroom_js::Call {
+                        shroom_harness::js::Call {
                             id: 0,
                             running: false,
                             verb: "read".into(),
@@ -7642,7 +7659,7 @@ mod tests {
                         std::time::Instant::now(),
                     ),
                     (
-                        shroom_js::Call {
+                        shroom_harness::js::Call {
                             id: 1,
                             running: false,
                             verb: "sh".into(),
@@ -8346,7 +8363,7 @@ mod tests {
     /// flight as it does once that turn is stored: a band with its `>`.
     #[test]
     fn a_queued_prompt_shows_like_any_prompt() {
-        use shroom_backend::Update;
+        use shroom_harness::engine::Update;
         let (chat, dir) = super::motion_tests::chat_in_dir();
         let mut chat = chat.with_reduced_motion(true);
         chat.paste("go");
@@ -8394,7 +8411,7 @@ mod tests {
 
     #[test]
     fn a_live_turns_finished_steps_take_the_pointer_and_open_on_click() {
-        use shroom_backend::Update;
+        use shroom_harness::engine::Update;
         let (chat, dir) = super::motion_tests::chat_in_dir();
         let mut chat = chat.with_mouse().with_reduced_motion(true);
         chat.paste("go");
@@ -8459,7 +8476,7 @@ mod tests {
 
     #[test]
     fn the_answer_in_flight_shows_only_its_current_step() {
-        use shroom_backend::Update;
+        use shroom_harness::engine::Update;
         let (chat, dir) = super::motion_tests::chat_in_dir();
         let mut chat = chat.with_reduced_motion(true);
         chat.paste("go");
@@ -8644,8 +8661,9 @@ mod tests {
         .map(String::from)
         .collect();
         let messages = history(&body);
-        let roles: Vec<shroom_ai::Role> = messages.iter().map(|message| message.role).collect();
-        use shroom_ai::Role::*;
+        let roles: Vec<shroom_harness::ai::Role> =
+            messages.iter().map(|message| message.role).collect();
+        use shroom_harness::ai::Role::*;
         assert_eq!(roles, [User, Assistant, User]);
         assert_eq!(
             messages[1].text(),
@@ -8653,7 +8671,7 @@ mod tests {
             "tool logs are not replayed as text"
         );
         assert!(
-            matches!(&messages[1].content[0], shroom_ai::Content::Thinking { text, .. } if text.contains("then answer"))
+            matches!(&messages[1].content[0], shroom_harness::ai::Content::Thinking { text, .. } if text.contains("then answer"))
         );
         assert_eq!(messages[2].text(), "next");
     }
@@ -9119,7 +9137,7 @@ mod motion_tests {
 
     #[test]
     fn the_program_shows_while_it_is_written_then_runs_in_place() {
-        use shroom_backend::Update;
+        use shroom_harness::engine::Update;
         let (mut chat, dir) = chat();
         chat.apply(Update::Drafting {
             title: None,
@@ -9137,7 +9155,7 @@ mod motion_tests {
         assert_eq!(chat.live.len(), 1, "the draft becomes the program");
         assert!(!chat.drafting());
         chat.apply(Update::Compacting);
-        chat.apply(Update::Call(shroom_js::Call {
+        chat.apply(Update::Call(shroom_harness::js::Call {
             id: 0,
             running: true,
             verb: "sh".into(),
@@ -9164,7 +9182,7 @@ mod motion_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn agent(id: &str, status: shroom_backend::agents::Status) -> super::AgentInfo {
+    fn agent(id: &str, status: shroom_harness::engine::agents::Status) -> super::AgentInfo {
         super::AgentInfo {
             id: id.into(),
             title: format!("Title of {id}"),
@@ -9180,8 +9198,8 @@ mod motion_tests {
         }
     }
 
-    fn call(id: usize, running: bool) -> shroom_backend::Update {
-        shroom_backend::Update::Call(shroom_js::Call {
+    fn call(id: usize, running: bool) -> shroom_harness::engine::Update {
+        shroom_harness::engine::Update::Call(shroom_harness::js::Call {
             id,
             running,
             verb: "sh".into(),
@@ -9194,7 +9212,7 @@ mod motion_tests {
 
     #[test]
     fn subagents_live_in_a_fixed_dock_that_never_moves_the_transcript() {
-        use shroom_backend::agents::{Event, Status};
+        use shroom_harness::engine::agents::{Event, Status};
         let (mut chat, dir) = chat();
         chat.dispatch(Action::Append(lines(40)));
         let doc = chat.client.app().selected().unwrap().id;
@@ -9262,7 +9280,7 @@ mod motion_tests {
     #[test]
     fn plugin_functions_answer_through_one_host() {
         struct One(&'static str);
-        impl shroom_js::Host for One {
+        impl shroom_harness::js::Host for One {
             fn names(&self) -> &[&'static str] {
                 std::slice::from_ref(&self.0)
             }
@@ -9270,7 +9288,7 @@ mod motion_tests {
                 &'a self,
                 name: &'a str,
                 _args: Vec<serde_json::Value>,
-            ) -> shroom_js::HostFuture<'a> {
+            ) -> shroom_harness::js::HostFuture<'a> {
                 Box::pin(async move { Ok((serde_json::json!(self.0), name.to_string())) })
             }
         }
@@ -9279,18 +9297,21 @@ mod motion_tests {
             Arc::new(One("tasks.list")),
             Arc::new(One("agents.run")),
         ]);
-        assert_eq!(shroom_js::Host::names(&hosts), ["agents.run", "tasks.list"]);
+        assert_eq!(
+            shroom_harness::js::Host::names(&hosts),
+            ["agents.run", "tasks.list"]
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let reply = runtime.block_on(shroom_js::Host::call(&hosts, "tasks.list", vec![]));
+        let reply = runtime.block_on(shroom_harness::js::Host::call(&hosts, "tasks.list", vec![]));
         assert_eq!(
             reply,
             Ok((serde_json::json!("tasks.list"), "tasks.list".into()))
         );
         assert!(
             runtime
-                .block_on(shroom_js::Host::call(&hosts, "nope", vec![]))
+                .block_on(shroom_harness::js::Host::call(&hosts, "nope", vec![]))
                 .is_err()
         );
         assert!(std::ptr::eq(intern("tasks.x"), intern("tasks.x")));
@@ -9312,7 +9333,7 @@ mod motion_tests {
 
     #[test]
     fn each_session_keeps_its_model_and_thinking() {
-        use shroom_ai::Effort;
+        use shroom_harness::ai::Effort;
         let (mut chat, dir) = chat();
         let a = chat.client.app().selected().unwrap().id;
         // A session with a turn: empty ones are tidied away on restart.
@@ -9344,7 +9365,7 @@ mod motion_tests {
 
     #[test]
     fn exact_conversations_survive_a_restart() {
-        use shroom_ai::{Content, Message};
+        use shroom_harness::ai::{Content, Message};
         let (chat, dir) = chat();
         let doc = chat.client.app().selected().unwrap().id;
         let exact = vec![
@@ -9373,9 +9394,9 @@ mod motion_tests {
 
     #[test]
     fn sessions_survive_a_restart_in_any_store() {
-        use shroom_ai::Message;
+        use shroom_harness::ai::Message;
         let (_, dir) = chat();
-        let store = shroom_backend::store::Memory::new();
+        let store = shroom_harness::engine::store::Memory::new();
         let chat = Chat::open_with_store(dir.clone(), dir.clone(), store.clone());
         let doc = chat.client.app().selected().unwrap().id;
         chat.save_conversation(doc, &[Message::user("kept elsewhere")]);
@@ -9632,7 +9653,7 @@ mod motion_tests {
 
     #[test]
     fn rewinding_the_chat_fades_it_back_in_with_the_prompt_in_the_box() {
-        use shroom_ai::Message;
+        use shroom_harness::ai::Message;
         let (mut chat, dir) = chat();
         let doc = chat.client.app().selected().unwrap().id;
         // Two prompts; the second is where we go back to.
@@ -9646,20 +9667,20 @@ mod motion_tests {
             crate::user_turn("two")
         )));
         let marks = chat.checkpoints(doc);
-        shroom_backend::git::save_marks(
+        shroom_harness::engine::git::save_marks(
             &marks,
             &[
-                shroom_backend::git::Mark::new("one", 0, 0),
-                shroom_backend::git::Mark::new("two", body, 2),
+                shroom_harness::engine::git::Mark::new("one", 0, 0),
+                shroom_harness::engine::git::Mark::new("two", body, 2),
             ],
         );
         let exact = vec![
             Message::user("one"),
-            Message::assistant(vec![shroom_ai::Content::Text {
+            Message::assistant(vec![shroom_harness::ai::Content::Text {
                 text: "first answer".into(),
             }]),
             Message::user("two"),
-            Message::assistant(vec![shroom_ai::Content::Text {
+            Message::assistant(vec![shroom_harness::ai::Content::Text {
                 text: "second answer".into(),
             }]),
         ];
@@ -9696,7 +9717,7 @@ mod motion_tests {
         );
         assert_eq!(chat.load_conversation(doc).unwrap(), exact[..2].to_vec());
         assert_eq!(
-            shroom_backend::git::marks(&marks).len(),
+            shroom_harness::engine::git::marks(&marks).len(),
             1,
             "later marks dropped"
         );
@@ -10018,10 +10039,11 @@ mod motion_tests {
         let (mut chat, dir) = chat();
         let mut t = Instant::now();
         chat.frame_at(COLS, ROWS, t);
-        let queue: shroom_backend::Inbox = std::sync::Arc::new(std::sync::Mutex::new(vec![
-            "first thing".to_string(),
-            "second thing".to_string(),
-        ]));
+        let queue: shroom_harness::engine::Inbox =
+            std::sync::Arc::new(std::sync::Mutex::new(vec![
+                "first thing".to_string(),
+                "second thing".to_string(),
+            ]));
         chat.steer = Some(queue.clone());
         let before = chat.frame_at(COLS, ROWS, t);
         let rows = text(&before);
@@ -10094,14 +10116,14 @@ mod motion_tests {
             .enable_all()
             .build()
             .unwrap();
-        let limits = || shroom_js::Limits {
+        let limits = || shroom_harness::js::Limits {
             timeout: std::time::Duration::from_secs(10),
             jobs: jobs.clone(),
             ..Default::default()
         };
         let start = |code: &str| {
             let (log, _calls) = tokio::sync::mpsc::unbounded_channel();
-            rt.block_on(shroom_js::run(code, &dir, limits(), log));
+            rt.block_on(shroom_harness::js::run(code, &dir, limits(), log));
         };
         start("await sh('echo hello from the job; sleep 30', {interactive: true})");
         let mut t = Instant::now();
@@ -10501,10 +10523,10 @@ mod key_tests {
         assert!(!notice.is_empty(), "it always answers");
         assert!(chat.frame(60, 24).widget.is_none(), "no card yet");
 
-        let usage = shroom_ai::usage::Usage {
+        let usage = shroom_harness::ai::usage::Usage {
             provider: "anthropic".into(),
             plan: Some("max".into()),
-            windows: vec![shroom_ai::usage::Window {
+            windows: vec![shroom_harness::ai::usage::Window {
                 name: "5 hour".into(),
                 used: 46.0,
                 resets: None,
@@ -10529,10 +10551,10 @@ mod key_tests {
     #[test]
     fn the_card_asks_again_once_a_minute_has_passed() {
         let (mut chat, dir) = chat();
-        let usage = shroom_ai::usage::Usage {
+        let usage = shroom_harness::ai::usage::Usage {
             provider: "anthropic".into(),
             plan: None,
-            windows: vec![shroom_ai::usage::Window {
+            windows: vec![shroom_harness::ai::usage::Window {
                 name: "5 hour".into(),
                 used: 10.0,
                 resets: None,
@@ -10573,7 +10595,7 @@ mod key_tests {
     fn a_finished_compaction_replaces_the_conversation() {
         let (mut chat, dir) = chat();
         let doc = sessions(&chat)[0];
-        use shroom_ai::{Content, Message};
+        use shroom_harness::ai::{Content, Message};
         chat.conversations.insert(
             doc,
             vec![
@@ -10609,7 +10631,7 @@ mod key_tests {
     fn an_idle_summary_is_used_only_by_the_conversation_it_saw() {
         let (mut chat, dir) = chat();
         let doc = sessions(&chat)[0];
-        use shroom_ai::Message;
+        use shroom_harness::ai::Message;
         let original = vec![Message::user("first"), Message::user("second")];
         let idle = || Precompacted {
             hash: conversation_hash(&original),
@@ -10725,7 +10747,7 @@ mod key_tests {
         let all = sessions(&chat);
         assert_eq!(all.len(), 3);
         let doomed = chat.client.app().selected().unwrap().id;
-        chat.save_conversation(doomed, &[shroom_ai::Message::user("x")]);
+        chat.save_conversation(doomed, &[shroom_harness::ai::Message::user("x")]);
 
         chat.key(Key::Char('s'), CTRL);
         assert_eq!(chat.pick, Pick::Sessions);
@@ -10843,7 +10865,7 @@ mod key_tests {
 
     #[test]
     fn model_rows_line_up_and_keep_their_marks() {
-        use shroom_ai::catalog::Entry;
+        use shroom_harness::ai::catalog::Entry;
         let entry = |name: &str, provider: &str, context: u64, vision: bool, thinks: bool| Entry {
             provider: provider.into(),
             provider_name: provider.into(),
@@ -10852,13 +10874,13 @@ mod key_tests {
             env: Vec::new(),
             api: None,
             efforts: if thinks {
-                vec![shroom_ai::Effort::High]
+                vec![shroom_harness::ai::Effort::High]
             } else {
                 Vec::new()
             },
             context,
             output: 0,
-            price: Some(shroom_ai::Price {
+            price: Some(shroom_harness::ai::Price {
                 input: 0.15,
                 output: 0.6,
                 cache_read: 0.0,
@@ -11167,7 +11189,7 @@ mod key_tests {
 
     #[test]
     fn a_run_cut_off_by_a_crash_comes_back_after_a_restart() {
-        use shroom_ai::Message;
+        use shroom_harness::ai::Message;
         let (mut chat, dir) = chat();
         chat.paste("port the renderer");
         // A run in flight, as `start_run` leaves it, without a model.
@@ -11696,8 +11718,8 @@ mod image_tests {
             .content
             .iter()
             .map(|c| match c {
-                shroom_ai::Content::Text { .. } => "text",
-                shroom_ai::Content::Image(_) => "image",
+                shroom_harness::ai::Content::Text { .. } => "text",
+                shroom_harness::ai::Content::Image(_) => "image",
                 _ => "other",
             })
             .collect();
@@ -11771,7 +11793,7 @@ mod image_tests {
             rebuilt[0]
                 .content
                 .iter()
-                .any(|c| matches!(c, shroom_ai::Content::Image(i) if i.name == "clipboard" && i.file.is_some()))
+                .any(|c| matches!(c, shroom_harness::ai::Content::Image(i) if i.name == "clipboard" && i.file.is_some()))
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11821,9 +11843,9 @@ mod image_tests {
 
     #[test]
     fn images_the_agent_reads_show_under_its_program() {
-        use shroom_backend::Update;
+        use shroom_harness::engine::Update;
         let (mut chat, dir, png) = setup();
-        let image = shroom_ai::image::prepare_file(&png, &dir.join("store")).unwrap();
+        let image = shroom_harness::ai::image::prepare_file(&png, &dir.join("store")).unwrap();
         chat.apply(Update::Program {
             title: "Read the image file".into(),
         });

@@ -364,7 +364,10 @@ pub fn age(secs: f64) -> String {
 /// One row per running job, with its id: what it is, how long it has been at
 /// it, and its newest line, clipped to `width` less the cells the cancel
 /// button takes (see [`cross`]). The row counting the rest has no id.
-pub fn job_rows(running: &[shroom_js::Running], width: usize) -> Vec<(Row, Option<String>)> {
+pub fn job_rows(
+    running: &[shroom_harness::js::Running],
+    width: usize,
+) -> Vec<(Row, Option<String>)> {
     let width = width.saturating_sub(CROSS);
     let mut rows = Vec::new();
     for job in running.iter().take(DOCK_JOBS) {
@@ -2761,13 +2764,13 @@ mod tests {
     fn running_jobs_get_a_dock_row_each() {
         let text = |row: &Row| -> String { row.iter().map(|run| run.text.as_str()).collect() };
         let jobs = vec![
-            shroom_js::Running {
+            shroom_harness::js::Running {
                 id: "j1".into(),
                 call: "sh cargo build".into(),
                 secs: 12.34,
                 line: Some("compiling shroom-ui".into()),
             },
-            shroom_js::Running {
+            shroom_harness::js::Running {
                 id: "j2".into(),
                 call: "sh npm start".into(),
                 secs: 0.4,
@@ -2837,7 +2840,7 @@ mod tests {
         assert_eq!(age(600.0), "10m00s");
 
         // A long command keeps its time and its line on the row.
-        let long = vec![shroom_js::Running {
+        let long = vec![shroom_harness::js::Running {
             id: "j9".into(),
             call: "sh for i in $(seq 1 60); do echo tick; sleep 5; done".into(),
             secs: 3.0,
@@ -2851,7 +2854,7 @@ mod tests {
 
         // More than the dock shows: the rest are counted.
         let many: Vec<_> = (0..5)
-            .map(|i| shroom_js::Running {
+            .map(|i| shroom_harness::js::Running {
                 id: format!("j{i}"),
                 call: format!("sh job {i}"),
                 secs: 1.0,

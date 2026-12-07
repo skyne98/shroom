@@ -1,0 +1,10 @@
+[package]
+name = "shroom-harness"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+shroom-ai = { path = "../ai" }
+shroom-backend = { path = "../backend" }
+shroom-js = { path = "../js" }
