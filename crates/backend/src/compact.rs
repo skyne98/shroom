@@ -19,9 +19,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::provider::{Provider, Shared};
 use futures_util::StreamExt;
 use serde_json::Value;
-use shroom_ai::{Client, Content, Context, Effort, Error, Event, Kind, Message, Model, Role, Tool};
+#[cfg(test)]
+use shroom_ai::Client;
+use shroom_ai::{Content, Context, Effort, Error, Event, Kind, Message, Model, Role, Tool};
 use tokio::task::JoinHandle;
 
 /// Start the background summary at this share of the limit...
@@ -182,7 +185,7 @@ impl Compactor {
         &self,
         messages: &[Message],
         summarizers: &[Summarizer],
-        client: &Client,
+        client: &Shared,
         prefix: Option<&Prefix>,
     ) {
         let Ok(mut pending) = self.pending.lock() else {
@@ -231,7 +234,7 @@ impl Compactor {
         fixed: u64,
         mut level: u8,
         summarizers: &[Summarizer],
-        client: &Client,
+        client: &Shared,
         prefix: Option<&Prefix>,
     ) -> Outcome {
         let before = estimate(messages) + fixed;
@@ -603,7 +606,7 @@ fn trim(messages: &mut Vec<Message>, target: u64) {
 
 /// The first summary any summarizer manages, in order.
 async fn summarize_any(
-    client: &Client,
+    client: &dyn Provider,
     summarizers: &[Summarizer],
     messages: &[Message],
     prefix: Option<&Prefix>,
@@ -648,7 +651,7 @@ fn log(name: &str, what: &str) {
 /// caller falls back to a written-out history) when the history no longer
 /// fits the model or the model calls a tool instead.
 async fn inline(
-    client: &Client,
+    client: &dyn Provider,
     model: &Model,
     prefix: &Prefix,
     messages: &[Message],
@@ -681,7 +684,7 @@ fn inline_messages(messages: &[Message]) -> Vec<Message> {
 /// Summarize `blocks` with one model. A history bigger than half its window
 /// goes in chunks, each folded into the summary so far.
 async fn summarize(
-    client: &Client,
+    client: &dyn Provider,
     summarizer: &Summarizer,
     blocks: &[String],
 ) -> Result<String, Error> {
@@ -723,7 +726,11 @@ fn chunks(blocks: &[String], budget: usize) -> Vec<String> {
 }
 
 /// One non-streaming-style completion: the final text of a streamed call.
-async fn complete(client: &Client, model: &Model, context: &Context) -> Result<String, Error> {
+async fn complete(
+    client: &dyn Provider,
+    model: &Model,
+    context: &Context,
+) -> Result<String, Error> {
     let mut stream = client.stream(model, context);
     loop {
         match tokio::time::timeout(IDLE, stream.next()).await {
@@ -741,6 +748,11 @@ async fn complete(client: &Client, model: &Model, context: &Context) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn shared() -> Shared {
+        Arc::new(Client::new())
+    }
 
     fn assistant(text: &str) -> Message {
         Message::assistant(vec![Content::Text { text: text.into() }])
@@ -960,7 +972,7 @@ mod tests {
     #[tokio::test]
     async fn background_summary_is_swapped_in_and_newer_messages_stay() {
         let compactor = Compactor::default();
-        let client = Client::new();
+        let client: Shared = Arc::new(Client::new());
         let mut messages = vec![
             Message::user("start"),
             assistant(&"old work ".repeat(5_000)),
@@ -1013,7 +1025,7 @@ mod tests {
             assistant(&"z".repeat(300_000)),
         ];
         let outcome = compactor
-            .shrink(&mut messages, 10_000, 500, 0, &[], &Client::new(), None)
+            .shrink(&mut messages, 10_000, 500, 0, &[], &shared(), None)
             .await;
         assert!(outcome.before > 100_000);
         assert!(outcome.after < 10_000, "{outcome:?}");
@@ -1030,7 +1042,7 @@ mod tests {
             })
             .collect();
         let outcome = compactor
-            .shrink(&mut many, 5_000, 0, 2, &[], &Client::new(), None)
+            .shrink(&mut many, 5_000, 0, 2, &[], &shared(), None)
             .await;
         assert!(outcome.after < 5_000, "{outcome:?}");
         assert!(

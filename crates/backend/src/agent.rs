@@ -21,6 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact::{self, Compactor, Summarizer};
+use crate::provider::Provider;
 
 /// Program output kept in the conversation; anything longer is saved to a
 /// file and the model gets its head, tail and the path. Output is never
@@ -134,7 +135,7 @@ pub enum Update {
 }
 
 pub struct Agent {
-    client: shroom_ai::Client,
+    provider: crate::provider::Shared,
     pub model: Model,
     pub system: String,
     pub max_tokens: Option<u32>,
@@ -261,7 +262,7 @@ struct Reply {
 impl Agent {
     pub fn new(model: Model) -> Self {
         Self {
-            client: shroom_ai::Client::new(),
+            provider: std::sync::Arc::new(shroom_ai::Client::new()),
             model,
             system: SYSTEM.replace("{TOOLS}", shroom_js::TOOLS),
             max_tokens: None,
@@ -287,6 +288,13 @@ impl Agent {
     /// Report the conversation after every round of tool calls.
     pub fn checkpoints(mut self) -> Self {
         self.checkpoints = true;
+        self
+    }
+
+    /// Stream model calls with the app's own transport instead of shroom's
+    /// client: the run loop, the tools and compaction do not change.
+    pub fn provider(mut self, provider: impl Provider + 'static) -> Self {
+        self.provider = std::sync::Arc::new(provider);
         self
     }
 
@@ -531,7 +539,7 @@ impl Agent {
             self.compactor.prepare(
                 messages,
                 &self.summarizers,
-                &self.client,
+                &self.provider,
                 Some(&self.prefix()),
             );
         }
@@ -554,7 +562,7 @@ impl Agent {
                 self.fixed(),
                 level,
                 &self.summarizers,
-                &self.client,
+                &self.provider,
                 Some(&self.prefix()),
             )
             .await;
@@ -586,7 +594,7 @@ impl Agent {
                 fixed,
                 1,
                 &self.summarizers,
-                &self.client,
+                &self.provider,
                 Some(&self.prefix()),
             )
             .await
@@ -674,7 +682,7 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<Reply, Error> {
         let _serving = Serving::new(&self.turn, updates);
-        let mut stream = self.client.stream(&self.model, context);
+        let mut stream = self.provider.stream(&self.model, context);
         let idle = idle();
         // Tool-call arguments as they stream, for the "writing" row.
         let mut drafts: Vec<String> = Vec::new();
