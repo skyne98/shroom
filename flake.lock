@@ -18,14 +18,15 @@
     "mycelium": {
       "flake": false,
       "locked": {
-        "path": "../mycelium",
+        "lastModified": 1796685675,
+        "narHash": "sha256-REC9FFT1zPj/UswRRR9u6otqO/5ygIhrs6N+eLWjuYY=",
+        "path": "/home/fox/Project/mycelium/crates",
         "type": "path"
       },
       "original": {
-        "path": "../mycelium",
+        "path": "/home/fox/Project/mycelium/crates",
         "type": "path"
-      },
-      "parent": []
+      }
     },
     "nixpkgs": {
       "locked": {

@@ -65,10 +65,11 @@ let
   # not reuse the dependencies it was handed.
   common = {
     inherit src;
-    # cargo resolves the mesh crates as ../mycelium from the workspace root,
-    # the way a local checkout sits beside this one.
+    # cargo resolves the mesh crates as ../mycelium/crates from the
+    # workspace root, the way a local checkout sits beside this one.
     postUnpack = ''
-      ln -sfn ${mycelium} ./mycelium
+      mkdir -p ./mycelium
+      ln -sfn ${mycelium} ./mycelium/crates
     '';
     pname = "shroom";
     version = "0.1.0";

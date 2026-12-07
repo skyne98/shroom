@@ -12,7 +12,10 @@
     # source tree, and the consumer (the nixos flake) points it at the
     # checkout it wants.
     mycelium = {
-      url = "path:../mycelium";
+      # The crates directory, not the whole checkout: a path input is copied
+      # whole, and mycelium's target directory is 8 GB. cargo resolves the
+      # mesh crates as ../mycelium/crates/mycelium.
+      url = "path:/home/fox/Project/mycelium/crates";
       flake = false;
     };
   };
