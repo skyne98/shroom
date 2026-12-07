@@ -13,8 +13,12 @@ import { card, carryOn, fail, nothing, ok, panel, send } from "../sdk/reply";
 import { afterFirstWord, clip, firstWord, oneLine, parseTokens, plural, tokens } from "../sdk/text";
 
 const VERSION = 1;
-/// Runs the plugin starts on its own before it asks the user (/goal resume).
-const MAX_AUTO = 25;
+/// Runs the plugin starts on its own before it asks the user (/goal resume
+/// goes on). A run is "send the prompt and work until the model answers",
+/// which can be hours: this is a long leash, and the stop is a chance for
+/// the user to steer, not a limit on a run. `/goal runs <n>` sets it per
+/// goal.
+const MAX_AUTO = 500;
 /// Runs in a row with no tool call: the model is talking, not working.
 const MAX_IDLE = 3;
 /// Runs in a row the model must report the same blocker before it holds.
@@ -23,6 +27,11 @@ const BLOCK_RUNS = 3;
 const HISTORY = 10;
 /// Sessions kept; the least recently touched go first.
 const KEEP = 200;
+
+/// The cap for this goal: its own, or the default.
+function autoMaxOf(goal: Goal): i32 {
+  return goal.autoMax > 0 ? goal.autoMax : MAX_AUTO;
+}
 
 const ACTIVE = "active";
 const PAUSED = "paused";
@@ -39,6 +48,8 @@ class Goal {
   runs: i32 = 0;
   /// Runs started by the plugin since the user last stepped in.
   autoRuns: i32 = 0;
+  /// How many of those before it asks (0: MAX_AUTO).
+  autoMax: i32 = 0;
   /// Runs in a row without a tool call.
   idle: i32 = 0;
   tokens: f64 = 0;
@@ -161,7 +172,7 @@ function budgetLines(goal: Goal, now: f64): Array<string> {
     "- Tokens used: " + tokens(goal.tokens),
     "- Token budget: " + (goal.budget > 0 ? tokens(goal.budget) : "none"),
     "- Tokens remaining: " + (goal.budget > 0 ? tokens(Math.max(0, goal.budget - goal.tokens)) : "unbounded"),
-    "- Automatic runs left before the user is asked: " + (MAX_AUTO - goal.autoRuns).toString(),
+    "- Automatic runs left before the user is asked: " + (autoMaxOf(goal) - goal.autoRuns).toString(),
   ];
 }
 
@@ -333,11 +344,12 @@ export function shroom_settled(): i32 {
     if (!ctx.flag("can_continue", true)) return nothing();
     return carryOn(budgetPrompt(goal, now), "\u25ce goal \u00b7 token budget reached \u00b7 wrapping up");
   }
-  if (goal.autoRuns >= MAX_AUTO) return pause(goal, PAUSED, MAX_AUTO.toString() + " runs on its own \u00b7 /goal resume for more");
+  const autoMax = autoMaxOf(goal);
+  if (goal.autoRuns >= autoMax) return pause(goal, PAUSED, autoMax.toString() + " runs on its own \u00b7 /goal resume for more");
   if (!ctx.flag("can_continue", true)) return nothing();
   return carryOn(
     continuePrompt(goal, now),
-    "\u25ce goal \u00b7 continuing \u00b7 run " + (goal.autoRuns + 1).toString() + "/" + MAX_AUTO.toString(),
+    "\u25ce goal \u00b7 continuing \u00b7 run " + (goal.autoRuns + 1).toString() + "/" + autoMaxOf(goal).toString(),
   );
 }
 
@@ -355,7 +367,7 @@ export function shroom_panel(): i32 {
   if (slot == null || slot.goal == null) return nothing();
   const goal = slot.goal!;
   let line = "\u25ce " + clip(goal.objective, 60) + " \u00b7 " + goal.status;
-  if (goal.status == ACTIVE) line += " \u00b7 " + goal.autoRuns.toString() + "/" + MAX_AUTO.toString() + " runs";
+  if (goal.status == ACTIVE) line += " \u00b7 " + goal.autoRuns.toString() + "/" + autoMaxOf(goal).toString() + " runs";
   else if (goal.why.length > 0 && goal.status != BUDGET) line += " \u00b7 " + clip(goal.why, 60);
   line += " \u00b7 " + tokens(goal.tokens) + (goal.budget > 0 ? "/" + tokens(goal.budget) : "") + " tokens";
   if (goal.status != ACTIVE) line += " \u00b7 /goal resume";
@@ -375,7 +387,7 @@ function status(slot: Slot | null, now: f64): Array<string> {
     lines.push(g.objective);
     lines.push("");
     lines.push("status   " + g.status + (g.why.length > 0 ? " \u00b7 " + g.why : ""));
-    lines.push("runs     " + g.runs.toString() + " \u00b7 " + g.autoRuns.toString() + "/" + MAX_AUTO.toString() + " on its own since you stepped in");
+    lines.push("runs     " + g.runs.toString() + " \u00b7 " + g.autoRuns.toString() + "/" + autoMaxOf(g).toString() + " on its own since you stepped in");
     lines.push("tokens   " + tokens(g.tokens) + (g.budget > 0 ? " of " + tokens(g.budget) : " \u00b7 no budget"));
     lines.push("time     " + duration(now - g.started));
     if (g.lastBlock.length > 0) lines.push("blocker  " + g.lastBlock + (g.blockRuns > 0 ? " (" + g.blockRuns.toString() + "/" + BLOCK_RUNS.toString() + ")" : ""));
@@ -394,7 +406,7 @@ function status(slot: Slot | null, now: f64): Array<string> {
     }
   }
   lines.push("");
-  lines.push("/goal <objective> \u00b7 pause \u00b7 resume \u00b7 clear \u00b7 budget <tokens|off>");
+  lines.push("/goal <objective> \u00b7 pause \u00b7 resume \u00b7 clear \u00b7 runs <n> \u00b7 budget <tokens|off>");
   return lines;
 }
 
@@ -403,7 +415,7 @@ export function shroom_commands(): i32 {
     Json.newArr().push(
       Json.newObj()
         .setStr("name", "goal")
-        .setStr("about", "Keep the model on one objective until it is done (pause, resume, clear, budget)"),
+        .setStr("about", "Keep the model on one objective until it is done (pause, resume, clear, runs, budget)"),
     ),
   );
   return 0;
@@ -444,6 +456,18 @@ export function shroom_command(): i32 {
     const objective = goal!.objective;
     retire(slot!, "cleared", now, "");
     return card("goal", ["Cleared: " + objective]);
+  }
+  if (verb == "runs" && rest.length > 0 && !rest.includes(" ")) {
+    if (goal == null) return card("goal", ["No goal to set. /goal <objective> sets one first."]);
+    const g = goal!;
+    if (rest == "default") g.autoMax = 0;
+    else {
+      const n = I32.parseInt(rest);
+      if (n <= 0) return card("goal", ["/goal runs <n>: how many runs it starts on its own before it asks, or default (" + MAX_AUTO.toString() + ")."]);
+      g.autoMax = n;
+    }
+    // The new cap counts from now: what is used up is still used up.
+    return card("goal", status(slot, now));
   }
   if (verb == "budget" && rest.length > 0 && !rest.includes(" ")) {
     if (goal == null) return card("goal", ["No goal to budget. /goal <objective> sets one first."]);
@@ -494,6 +518,7 @@ function goalOf(j: Json | null): Goal | null {
   g.started = j.num("started");
   g.runs = j.int("runs");
   g.autoRuns = j.int("autoRuns");
+  g.autoMax = j.int("autoMax");
   g.idle = j.int("idle");
   g.tokens = j.num("tokens");
   g.budget = j.num("budget");
@@ -553,6 +578,7 @@ export function shroom_state(): i32 {
           .setNum("started", g.started)
           .setNum("runs", g.runs)
           .setNum("autoRuns", g.autoRuns)
+          .setNum("autoMax", g.autoMax)
           .setNum("idle", g.idle)
           .setNum("tokens", g.tokens)
           .setNum("budget", g.budget)

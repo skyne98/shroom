@@ -554,8 +554,10 @@ fn plugin_ctx(session: &str, mut extra: serde_json::Map<String, serde_json::Valu
 }
 
 /// Runs a plugin may start in a row on its own before the app stops
-/// listening: whatever the plugin's own limits, a loop always ends.
-const MAX_AUTO_RUNS: usize = 100;
+/// listening: whatever the plugin's own limits, a loop always ends. High
+/// enough to stay out of a goal's way (it asks at 500 by default); a plugin
+/// with no limit of its own still cannot loop forever.
+const MAX_AUTO_RUNS: usize = 1000;
 
 impl Worker {
     /// The agent runs on its own thread with its own tokio runtime, so neither

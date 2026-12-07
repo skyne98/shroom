@@ -26,12 +26,13 @@ objective as untrusted data, the budget, a completion audit), until:
 
 - the model proves it done: `goal.complete({id, evidence})`;
 - the model reports the same blocker in 3 runs in a row: `goal.block({id, reason})`;
-- 25 runs on its own, 3 runs in a row without a tool call, or the token
-  budget (then one last run to wrap up);
+- 500 runs on its own (`/goal runs <n>` sets it for one goal, `default`
+  puts it back), 3 runs in a row without a tool call, or the token budget
+  (then one last run to wrap up);
 - you stop a run (esc), or one fails.
 
 `/goal` shows its state and the earlier goals; `/goal pause`, `resume`,
-`clear`, `budget <500k|2M|off>`.
+`clear`, `runs <n>`, `budget <500k|2M|off>`.
 
 ## SDK
 
