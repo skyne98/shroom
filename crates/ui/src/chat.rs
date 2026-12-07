@@ -21,7 +21,7 @@ use shroom_harness::engine::agents::{
 };
 use shroom_harness::engine::{
     Agent, Agents, CancellationToken, Compactor, Files, Inbox, Run, Slot, Store, Summarizer,
-    Update as AgentUpdate, git, store::Directory as SessionFiles,
+    Update as AgentUpdate, git, store::Directory as SessionFiles, transcript,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -3662,12 +3662,11 @@ impl Chat {
         }
     }
 
-    /// Save `doc`'s exact conversation. ponytail: rewritten whole after each
-    /// run; an append-only log if conversations get large.
+    /// Save `doc`'s exact conversation, as the records `mycelium-agents`
+    /// writes too: one line per prompt, answer or tool result.
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
-        if let Ok(text) = serde_json::to_string(messages) {
-            self.store.write(doc, Slot::Conversation, &text);
-        }
+        self.store
+            .write(doc, Slot::Log, &transcript::write(messages));
     }
 
     /// A round of tool calls is done: save the run so far, so a crash or a
@@ -3707,6 +3706,14 @@ impl Chat {
     }
 
     fn load_conversation(&self, doc: DocId) -> Option<Vec<Message>> {
+        if let Some(text) = self.store.read(doc, Slot::Log) {
+            let records = transcript::parse(&text);
+            if !records.is_empty() {
+                return Some(transcript::messages(&records));
+            }
+        }
+        // Sessions saved before the log: the whole conversation as one JSON
+        // array. Read once; the next save writes the log.
         let text = self.store.read(doc, Slot::Conversation)?;
         serde_json::from_str(&text).ok()
     }
@@ -5587,6 +5594,7 @@ impl Chat {
         self.precompacted.remove(&id);
         self.agents.remove(&id);
         self.store.remove(id, Slot::Conversation);
+        self.store.remove(id, Slot::Log);
         let _ = std::fs::remove_file(self.model_path(id));
         // ponytail: subagents still running keep going and may save once
         // more; stop them through the worker if that ever matters.
@@ -11245,6 +11253,12 @@ mod key_tests {
             pid: other.id(),
             boot: super::Owner::boot(),
         };
+        // Between fork and exec /proc has no cmdline: wait for the child to
+        // become the process the side file names.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !mine.running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(mine.running(), "another shroom, this boot");
         let parsed = super::Owner::parse(&mine.line()).unwrap();
         assert!(parsed.running());
