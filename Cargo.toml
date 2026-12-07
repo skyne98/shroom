@@ -15,6 +15,9 @@ shroom-harness = { path = "crates/harness" }
 shroom-ext = { path = "crates/ext" }
 shroom-session = { path = "crates/session" }
 shroom-ui = { path = "crates/ui" }
+# The mesh: sessions another app can read. Its crates live beside this
+# checkout (../mycelium); the nix build puts that source there too.
+mycelium = { path = "../mycelium/crates/mycelium" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

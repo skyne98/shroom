@@ -1,0 +1,12 @@
+[package]
+name = "shroom-mesh"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+mycelium = { workspace = true }
+shroom-backend = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+serde_json = { workspace = true }
+serde = { workspace = true }

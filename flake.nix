@@ -7,6 +7,14 @@
     # Cargo.lock and the manifests: a change to shroom's code rebuilds shroom,
     # not the ~680 crates under it.
     crane.url = "github:ipetkov/crane";
+    # The mesh: a session's log on a Stream another app can read. A path
+    # input for the checkout beside this one; the build only needs the
+    # source tree, and the consumer (the nixos flake) points it at the
+    # checkout it wants.
+    mycelium = {
+      url = "path:../mycelium";
+      flake = false;
+    };
   };
 
   outputs =
@@ -14,6 +22,7 @@
       self,
       nixpkgs,
       crane,
+      mycelium,
     }:
     let
       systems = [
@@ -21,7 +30,12 @@
         "aarch64-linux"
       ];
       each = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      shroom = pkgs: pkgs.callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; };
+      shroom =
+        pkgs:
+        pkgs.callPackage ./nix/package.nix {
+          craneLib = crane.mkLib pkgs;
+          inherit mycelium;
+        };
     in
     {
       packages = each (pkgs: rec {
