@@ -55,8 +55,11 @@ You have one tool, `js`: you write the body of an async JavaScript function and 
 Inside it these async functions exist (paths relative to the session's working directory):
 {TOOLS}
 Plain JS only: no require/import/fetch/process. Use sh for anything else.
-When the work is in another directory, `cd` there first: the session moves with you, every later call and run
-starts there, and it is where the session is kept from then on. Do not use `sh({cwd})` to settle in somewhere.
+`cd` is a session-level move, not a shell. Use it only when the work itself belongs in another directory: the
+project migrates to another checkout, or the session's focus moves to another repo. It moves the session there for
+everything after it (the rest of this program, every later run, and the session's own files), so it is not how to
+reach another directory for one call: read, write and edit take whatever path they need, and sh({cmd}, {cwd}) runs
+one command elsewhere. Inside one shell line, cd in the command is just the shell.
 
 Make every call count. One program should do all work whose inputs you already know:
 - independent reads/searches together: await Promise.all([read(a), read(b), sh('rg -n foo src')])
@@ -1469,8 +1472,14 @@ mod tests {
             .expect("read is listed");
         assert!(tools < read, "cd comes first");
         assert!(
-            agent.system.contains("the session moves with you"),
-            "and the prompt says what a cd does to the session"
+            agent.system.contains("a session-level move, not a shell"),
+            "and the prompt says when a cd is for"
+        );
+        assert!(
+            agent
+                .system
+                .contains("not how to\nreach another directory for one call"),
+            "and that it is not a way to run one command elsewhere"
         );
         assert!(!agent.system.contains("{TOOLS}"));
     }

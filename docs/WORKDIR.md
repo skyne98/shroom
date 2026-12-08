@@ -10,6 +10,11 @@ first functions in the tool list.
                           call here, every later run, and the session itself (it
                           moves to that directory's project)
 
+It is a session-level move, not a shell `cd` and not a way to reach a directory for one
+call: paths and `sh({cwd})` already do that, and a `cd` in the middle of a program is a
+move, not a shell builtin. It is for when the work itself belongs elsewhere: the project
+migrated to another checkout, or the session's focus moved to another repo.
+
 ## What follows a `cd`
 
 - **The program**: `env.cwd` is a cell, so `read`/`write`/`edit`/`ls`/`sh` (and the

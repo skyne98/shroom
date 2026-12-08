@@ -22,10 +22,15 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// Tool functions the script can call, for the model-facing description.
 pub const TOOLS: &str = "\
-cd(path) -> string                           the session's working directory from now on: every call after this one,
-                                             every later run, and the session itself (it moves to that directory's
-                                             project, so it shows up there next time). Paths resolve against it after;
-                                             throws when the path is missing or is not a directory
+cd(path) -> string                           a session-level move: for when the work itself belongs in another
+                                             directory (the project migrates to another checkout, or the session's
+                                             focus moves to another repo). Every call after this one, every later run
+                                             and the session itself work there from then on; its files move to that
+                                             directory's project, so that is where it shows up next time. The user put
+                                             the session where it is, so move it only when the work asks for it. Not a
+                                             shell cd, and not for one call: read, write and edit take the path they
+                                             need, and sh({cwd}) runs one command elsewhere. Throws when the path is
+                                             missing or is not a directory; returns the absolute path
 read(path, {offset?, limit?}) -> string      the whole file; or lines offset..offset+limit (1-based) ending in a
                                              note …[lines a-b of n]; long files come in 2000-line pages
                                              an image file: you see it (attached after this program's result)
@@ -934,9 +939,12 @@ fn files(env: &Env, name: &str, args: &[Value]) -> Done {
     }
 }
 
-/// `cd`: the session works here from now on. Later calls in the program
-/// resolve in `to`; the final directory goes back in `Outcome.cwd`, so the
-/// run and then the app move the session to that directory's project.
+/// `cd`: the session works here from now on. A session-level move, for when
+/// the work itself belongs in another directory (the project migrated, or the
+/// session's focus did): not a shell `cd`, and not a way to reach a directory
+/// for one call, which paths and `sh({cwd})` already do. Later calls in the
+/// program resolve in `to`; the final directory goes back in `Outcome.cwd`, so
+/// the run and then the app move the session to that directory's project.
 fn cd(env: &Env, to: &str) -> Done {
     let target = path(env, to)?;
     if !target.exists() {

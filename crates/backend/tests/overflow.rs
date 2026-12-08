@@ -179,9 +179,13 @@ async fn the_chat_model_compacts_inside_its_own_cached_conversation() {
         window: LIMIT,
     };
     let agent = Agent::new(model()).context("fake/inline", LIMIT, vec![summarizer], Arc::default());
-    // About 85 % of the window: past SWAP, still fits the provider.
+    // Both seams this test sits between count the system prompt: the history
+    // is past SWAP, and inside the room the prompt leaves, so the summary is
+    // written in the cached conversation instead of written out. So it sits in
+    // the middle of that band rather than at its edge, where the prompt
+    // growing by a line or two (a tool's description) would tip it over.
     let mut messages = vec![
-        Message::user(format!("log:\n{}", "a line of log output\n".repeat(1_700))),
+        Message::user(format!("log:\n{}", "a line of log output\n".repeat(1_380))),
         Message::assistant(vec![shroom_ai::Content::Text {
             text: "read".into(),
         }]),
