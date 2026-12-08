@@ -925,6 +925,23 @@ fn with_clock(row: &[layout::Run], margin: usize, text: &str, fade: f32) -> Opti
     Some(layout::place(row, margin - width - 2, text, paint))
 }
 
+/// A card's rows: one per line, a line holding newlines (a goal written
+/// over several, say) broken into one row each, and a trailing break
+/// dropped. A card is a stack of rows, so what a plugin wrote as one string
+/// with breaks in it would otherwise draw past its box.
+fn card_rows(lines: &[String]) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for line in lines {
+        for row in line.split('\n') {
+            rows.push(row.trim_end_matches('\r').to_string());
+        }
+    }
+    while rows.len() > 1 && rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows
+}
+
 /// First line, at most 60 characters.
 fn one_line(text: &str) -> String {
     let line = text
@@ -4803,6 +4820,7 @@ impl Chat {
             self.plugin_run(doc, next, false);
         }
         if !dialog.lines.is_empty() {
+            dialog.lines = card_rows(&dialog.lines);
             self.dialog = Some(dialog);
             self.dialog_scroll = 0;
         }
@@ -7419,18 +7437,17 @@ impl Chat {
 
     /// A plugin's card: its title, its lines, and how to close it.
     fn dialog_popup(&self, dialog: &shroom_core::Dialog, cols: usize) -> Popup {
-        let widest = dialog
-            .lines
+        let rows = card_rows(&dialog.lines);
+        let widest = rows
             .iter()
-            .map(|line| line.chars().count())
+            .map(|row| row.chars().count())
             .chain(std::iter::once(dialog.title.chars().count()))
             .max()
             .unwrap_or(0);
         let width = (widest + 4).clamp(24, cols.saturating_sub(6).max(24));
-        let lines: Vec<(String, Paint)> = dialog
-            .lines
-            .iter()
-            .map(|line| (line.clone(), Paint::fg(NIGHT.code)))
+        let lines: Vec<(String, Paint)> = rows
+            .into_iter()
+            .map(|row| (row, Paint::fg(NIGHT.code)))
             .collect();
         popup::log(
             dialog.title.clone(),
@@ -9414,6 +9431,45 @@ mod motion_tests {
             .iter()
             .map(|row| row.iter().map(|run| run.text.as_str()).collect())
             .collect()
+    }
+
+    /// A plugin's card can hold a line with breaks in it (a goal written
+    /// over several): each of them is a row of the card, drawn in its box.
+    #[test]
+    fn a_card_line_with_breaks_in_it_is_drawn_as_rows() {
+        let (mut chat, dir) = chat();
+        chat.dialog = Some(shroom_core::Dialog {
+            title: "goal".into(),
+            lines: vec!["Cleared: one\ntwo\r\nthree\n".into()],
+            send: None,
+        });
+        let mut t = Instant::now();
+        // A card fades in: settle the animation before reading its rows.
+        let frames = settle(&mut chat, &mut t, 40);
+        let popup = frames
+            .last()
+            .and_then(|frame| frame.popup.clone())
+            .expect("the card is drawn");
+        let rows: Vec<String> = popup
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        let joined = rows.join("\n");
+        let one = rows
+            .iter()
+            .position(|row| row.contains("Cleared: one"))
+            .unwrap_or_else(|| panic!("the first row is drawn:\n{joined}"));
+        let three = rows
+            .iter()
+            .position(|row| row.contains("three"))
+            .unwrap_or_else(|| panic!("the last row is drawn:\n{joined}"));
+        assert!(three > one, "one row a line:\n{joined}");
+        assert!(
+            !rows.iter().any(|row| row.contains('\n')),
+            "no row holds a break:\n{joined}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Frames until nothing moves; returns them all.

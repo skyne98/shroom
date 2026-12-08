@@ -45,14 +45,30 @@ pub struct Popup {
 /// left; they also keep a wide last glyph (▣) off the very edge.
 const GUTTER: usize = 2;
 
+/// `text` as one row: the characters a terminal would act on (a newline a
+/// plugin's text left in, a tab) become spaces. Without this the width the
+/// clipping counted and the width the row measures disagree, and the box
+/// comes out a cell per break too wide.
+fn one_row(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
+}
+
 /// `text` clipped (with `…`) and padded to exactly `width` cells in one paint.
 fn cell(text: &str, width: usize, paint: Paint) -> Row {
+    let text = one_row(text);
     let text = if text.width() > width && width > 1 {
-        format!("{}…", clip(text, width - 1))
+        format!("{}…", clip(&text, width - 1))
     } else {
-        clip(text, width)
+        clip(&text, width)
     };
-    let pad = width - text.width();
+    let pad = width.saturating_sub(text.width());
     vec![run(text, paint), run(" ".repeat(pad), paint)]
 }
 
@@ -282,5 +298,25 @@ mod tests {
             bar.thumb.end, bar.rows.end,
             "last page: thumb at the bottom"
         );
+    }
+
+    /// A card's line can hold a newline (a goal written over several): the
+    /// row is still one line, exactly as wide as the popup.
+    #[test]
+    fn a_row_with_a_break_in_it_is_still_one_row() {
+        let long = "The game reaches the open world after the prologue and shows a\nrecognizable lit scene";
+        let popup = log(
+            "goal".into(),
+            "esc closes".into(),
+            &[(long.into(), Paint::fg(NIGHT.code))],
+            20,
+            4,
+            0,
+        );
+        for row in &popup.rows {
+            let text: String = row.iter().map(|run| run.text.as_str()).collect();
+            assert!(!text.contains('\n'), "one row, no break: {text:?}");
+            assert_eq!(width(row), 20, "exact width: {text:?}");
+        }
     }
 }

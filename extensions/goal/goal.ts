@@ -366,7 +366,7 @@ export function shroom_panel(): i32 {
   const slot = slotOf(ctx);
   if (slot == null || slot.goal == null) return nothing();
   const goal = slot.goal!;
-  let line = "\u25ce " + clip(goal.objective, 60) + " \u00b7 " + goal.status;
+  let line = "\u25ce " + clip(oneLine(goal.objective), 60) + " \u00b7 " + goal.status;
   if (goal.status == ACTIVE) line += " \u00b7 " + goal.autoRuns.toString() + "/" + autoMaxOf(goal).toString() + " runs";
   else if (goal.why.length > 0 && goal.status != BUDGET) line += " \u00b7 " + clip(goal.why, 60);
   line += " \u00b7 " + tokens(goal.tokens) + (goal.budget > 0 ? "/" + tokens(goal.budget) : "") + " tokens";
@@ -400,7 +400,7 @@ function status(slot: Slot | null, now: f64): Array<string> {
     for (let i = 0; i < history.length; i++) {
       const done = history[i];
       lines.push(
-        (done.end == "complete" ? "\u2713 " : "\u00d7 ") + clip(done.objective, 60) + " \u00b7 " + done.end + " \u00b7 " +
+        (done.end == "complete" ? "\u2713 " : "\u00d7 ") + clip(oneLine(done.objective), 60) + " \u00b7 " + done.end + " \u00b7 " +
           plural(done.runs, "run") + " \u00b7 " + tokens(done.tokens) + " tokens",
       );
     }
@@ -449,13 +449,13 @@ export function shroom_command(): i32 {
     g.idle = 0;
     g.blockRuns = 0;
     g.blockNow = "";
-    return send(continuePrompt(g, now), "\u25ce goal \u00b7 resumed \u00b7 " + clip(g.objective, 60));
+    return send(continuePrompt(g, now), "\u25ce goal \u00b7 resumed \u00b7 " + clip(oneLine(g.objective), 60));
   }
   if (args == "clear") {
     if (goal == null) return card("goal", ["No goal to clear."]);
     const objective = goal!.objective;
     retire(slot!, "cleared", now, "");
-    return card("goal", ["Cleared: " + objective]);
+    return card("goal", ["Cleared: " + clip(oneLine(objective), 80)]);
   }
   if (verb == "runs" && rest.length > 0 && !rest.includes(" ")) {
     if (goal == null) return card("goal", ["No goal to set. /goal <objective> sets one first."]);
