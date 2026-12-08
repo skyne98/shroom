@@ -75,6 +75,25 @@ async fn two_apps_read_one_session_and_one_sees_it_live() {
     assert_eq!(back[1], calls);
     assert!(matches!(back[2], Record::ToolResults { .. }));
 
+    // And what the other app writes by its own name: mycelium-agents keeps
+    // its log the same way, a JSON line per entry on this stream with this
+    // tag, so an entry written here is one shroom reads.
+    let agents = one
+        .db()
+        .stream::<String>(&shroom_mesh::log_name("s1"))
+        .type_tag("mycelium_agents::log");
+    let spoken = Record::MidSystemMessage {
+        author: "u-1".into(),
+        text: "from the other app".into(),
+    };
+    agents
+        .append(&serde_json::to_string(&spoken).unwrap())
+        .await
+        .unwrap();
+    let back = two.read("s1").await.unwrap();
+    assert_eq!(back.len(), 4, "{back:?}");
+    assert_eq!(back[3], spoken);
+
     // Live: what one appends after the reader opened it still arrives.
     let mut watch = two.watch("s1", 0).await.unwrap();
     one.append("s1", &[answer("a text file")]).await.unwrap();

@@ -12,8 +12,9 @@ use shroom_backend::transcript::Record;
 
 /// The tag a log's entries carry. A stream's default is the name of the Rust
 /// type that wrote it, so two apps with two types would never see each
-/// other's entries; both name this one instead.
-pub const LOG_TAG: &str = "session.log.v1";
+/// other's entries: both name this one, which is `mycelium-agents`'
+/// (`LOG_TYPE_TAG` in its runner) — the app whose sessions these are.
+pub const LOG_TAG: &str = "mycelium_agents::log";
 
 pub struct Mesh {
     db: Mycelium,
@@ -22,6 +23,12 @@ pub struct Mesh {
 impl Mesh {
     pub fn at(db: Mycelium) -> Self {
         Self { db }
+    }
+
+    /// The node under the mesh, for the streams beside the log (a draft, a
+    /// live channel) that the session layout also names.
+    pub fn db(&self) -> &Mycelium {
+        &self.db
     }
 
     /// A node in this process, its log under dir. Keep the Running alive:
