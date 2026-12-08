@@ -52,9 +52,11 @@ pub const SYSTEM: &str = "You are a coding assistant working in the user's proje
 Answer directly; use code only when the task needs the filesystem or a shell.
 
 You have one tool, `js`: you write the body of an async JavaScript function and it runs at once.
-Inside it these async functions exist (paths relative to the project root):
+Inside it these async functions exist (paths relative to the session's working directory):
 {TOOLS}
 Plain JS only: no require/import/fetch/process. Use sh for anything else.
+When the work is in another directory, `cd` there first: the session moves with you, every later call and run
+starts there, and it is where the session is kept from then on. Do not use `sh({cwd})` to settle in somewhere.
 
 Make every call count. One program should do all work whose inputs you already know:
 - independent reads/searches together: await Promise.all([read(a), read(b), sh('rg -n foo src')])
@@ -88,6 +90,9 @@ pub enum Update {
     },
     /// One tool call inside the running program finished.
     Call(shroom_js::Call),
+    /// A program `cd`ed: the run works in this directory from now on, and
+    /// so does the session (the app moves it to that directory's project).
+    Cwd(PathBuf),
     /// The program finished.
     ProgramDone {
         calls: usize,
@@ -140,7 +145,10 @@ pub struct Agent {
     pub system: String,
     pub max_tokens: Option<u32>,
     pub effort: Option<Effort>,
-    pub cwd: PathBuf,
+    /// Where the programs work. A `cd` in one moves it, so the next program
+    /// in this run starts there, and the app is told (`Update::Cwd`) to
+    /// attach the session to that directory.
+    pub cwd: std::sync::Mutex<PathBuf>,
     /// Key for learned limits (`provider/model`).
     pub key: String,
     /// The model's context window in tokens; 0 = unknown.
@@ -270,7 +278,9 @@ impl Agent {
             system: SYSTEM.replace("{TOOLS}", shroom_js::TOOLS),
             max_tokens: None,
             effort: None,
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cwd: std::sync::Mutex::new(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
             key: String::new(),
             window: 0,
             summarizers: Vec::new(),
@@ -403,7 +413,7 @@ impl Agent {
     }
 
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd = cwd.into();
+        self.cwd = std::sync::Mutex::new(cwd.into());
         self
     }
 
@@ -832,9 +842,13 @@ impl Agent {
             stop: Some(Arc::new(move || token.is_cancelled())),
             ..limits
         };
+        let cwd = self
+            .cwd
+            .lock()
+            .map_or_else(|err| err.into_inner().clone(), |cwd| cwd.clone());
         let run = shroom_js::run_with_tools(
             &code,
-            &self.cwd,
+            &cwd,
             limits,
             log,
             self.host.clone(),
@@ -860,6 +874,13 @@ impl Agent {
             send(updates, Update::Call(call));
         }
         drop(calls);
+        // A program that `cd`d leaves the run there, and the session with it.
+        if let Some(moved) = &outcome.cwd {
+            if let Ok(mut cwd) = self.cwd.lock() {
+                *cwd = moved.clone();
+            }
+            send(updates, Update::Cwd(moved.clone()));
+        }
         send(
             updates,
             Update::ProgramDone {

@@ -97,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("\n⟲ compacted {before} → {after} tokens · {by}")
                 }
                 Update::Steered(text) => println!("\n❯ {text}"),
+                Update::Cwd(path) => println!("\n☞ working in {}", path.display()),
                 Update::Job(text) => println!("\n◆ {text}"),
                 Update::Shown(images) => {
                     for image in images {

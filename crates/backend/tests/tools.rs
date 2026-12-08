@@ -131,3 +131,61 @@ async fn a_program_calls_the_apps_tools_and_no_others() {
         "and read is not there: {results}"
     );
 }
+
+/// A program that `cd`s takes the run with it: the next program of the same
+/// run starts in the new directory, and the app is told (so it can attach the
+/// session there).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cd_moves_the_run_and_is_reported() {
+    let dir = std::env::temp_dir().join(format!("shroom-cd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("here.txt"), "in sub").unwrap();
+    std::fs::write(dir.join("outer.txt"), "outside").unwrap();
+    let provider = Arc::new(Scripted {
+        code: vec![
+            "await cd('sub'); return 1",
+            "return (await ls('.')).join(',') + '|' + (await sh('pwd')).out",
+        ],
+        calls: AtomicUsize::new(0),
+    });
+    let agent = Agent::new(Model::compatible("http://127.0.0.1:9", "KEY", "fake"))
+        .provider(provider)
+        .cwd(&dir);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let updates = tokio::spawn(async move {
+        let mut moves = Vec::new();
+        while let Some(update) = rx.recv().await {
+            if let shroom_backend::Update::Cwd(path) = update {
+                moves.push(path);
+            }
+        }
+        moves
+    });
+    let mut messages = vec![Message::user("go")];
+    agent
+        .run(&mut messages, &tx, &CancellationToken::new())
+        .await
+        .expect("a run");
+    drop(tx);
+    let moves = updates.await.unwrap();
+    let real = std::fs::canonicalize(&sub).unwrap();
+    assert_eq!(moves.as_slice(), [real.clone()], "the app is told once");
+    assert_eq!(*agent.cwd.lock().unwrap(), real, "the run moved");
+    let results: String = messages
+        .iter()
+        .filter(|message| message.role == shroom_ai::Role::Tool)
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        results.contains("here.txt") && !results.contains("outer.txt"),
+        "the second program ran in the new directory: {results}"
+    );
+    assert!(
+        results.contains(&real.display().to_string()),
+        "and so did its shell: {results}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -30,6 +30,14 @@ impl Client {
         }
     }
 
+    /// Point the client at another backend (the same app, another directory)
+    /// and load what is there: a session that moved to another working
+    /// directory finds the sessions that live in it.
+    pub fn rebind(&mut self, backend: impl Backend + 'static) {
+        self.backend = Box::new(backend);
+        self.start();
+    }
+
     /// Pull initial state from the backend.
     pub fn start(&mut self) {
         self.run(vec![Effect::Load]);

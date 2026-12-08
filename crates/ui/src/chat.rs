@@ -1853,6 +1853,10 @@ pub struct Chat {
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
+    /// Sessions that moved to another project under a new id (the target
+    /// already had theirs), old id → new: messages from a run started
+    /// before the move still name the old one.
+    renamed: HashMap<DocId, DocId>,
     /// The last account usage read, when it was read, and whether the card
     /// is on screen.
     account: Option<shroom_harness::ai::usage::Usage>,
@@ -2088,6 +2092,7 @@ impl Chat {
             live_doc: None,
             cancel: None,
             conversations: HashMap::new(),
+            renamed: HashMap::new(),
             mesh: None,
             mesh_tried: false,
             precompacted: HashMap::new(),
@@ -3226,8 +3231,29 @@ impl Chat {
             self.usage_fetch();
             changed = true;
         }
-        while let Ok(msg) = self.worker.msgs.try_recv() {
+        while let Ok(mut msg) = self.worker.msgs.try_recv() {
             changed = true;
+            // A run started before the session moved to another project still
+            // names its old id: read it under the new one.
+            match &mut msg {
+                Msg::JobNote(doc) | Msg::Compacted { doc, .. } | Msg::Done { doc, .. } => {
+                    *doc = self.renamed(*doc);
+                }
+                Msg::Agent(event) => {
+                    let scope = match event {
+                        AgentEvent::Update { scope, .. } | AgentEvent::Changed { scope, .. } => {
+                            scope
+                        }
+                    };
+                    if let Ok(doc) = scope.parse::<DocId>() {
+                        let now = self.renamed(doc);
+                        if now != doc {
+                            *scope = now.to_string();
+                        }
+                    }
+                }
+                Msg::Update(_) | Msg::Usage(_) => {}
+            }
             match msg {
                 Msg::Update(update) => self.apply(update),
                 Msg::Agent(event) => self.agent_event(event),
@@ -3357,6 +3383,8 @@ impl Chat {
                 ),
                 summary: "run them again if you need them".into(),
             }),
+            // A program cd'd: the session moves to that directory.
+            AgentUpdate::Cwd(cwd) => self.switch_project(&cwd),
             AgentUpdate::Compacted { before, after, by } => {
                 let note = compaction_note(before, after, &by, "auto");
                 match self
@@ -5918,6 +5946,158 @@ impl Chat {
             self.dispatch(Action::New);
         }
         self.scroll = 0;
+    }
+
+    /// The session works in `cwd` from now on (a `cd` in a program, see
+    /// docs/WORKDIR.md): the app's header and next runs read the new
+    /// directory, the session's files move to that directory's project, and
+    /// the client reloads from it, so the sidebar shows where it lives now.
+    fn switch_project(&mut self, cwd: &std::path::Path) {
+        if let Err(err) = std::env::set_current_dir(cwd) {
+            self.notice = Some(format!("could not work in {}: {err}", cwd.display()));
+            return;
+        }
+        let key = project_key(cwd);
+        if self.project.file_name().and_then(|name| name.to_str()) == Some(key.as_str()) {
+            self.stale_panel();
+            return;
+        }
+        let target = self.data_dir.join("projects").join(&key);
+        if let Err(err) = std::fs::create_dir_all(&target) {
+            self.notice = Some(format!("could not move to {}: {err}", cwd.display()));
+            return;
+        }
+        let doc = self
+            .live_doc
+            .or_else(|| self.client.app().selected().map(|doc| doc.id));
+        let moved = doc.map(|doc| self.move_session(doc, &target));
+        self.project = target;
+        self.store = Arc::new(SessionFiles::new(self.project.join("conversations")));
+        self.client.rebind(Files::new(&self.project));
+        if let Some(doc) = moved {
+            self.dispatch(Action::Select(doc));
+        }
+        self.cache = None;
+        self.stale_panel();
+        self.notice = Some(format!("moved to {}", home_short(cwd)));
+    }
+
+    /// Move session `doc` into project `target`: its document and its
+    /// conversation, under its own id when that is free, else the next one
+    /// (ids are per project, so two projects both have a `1.json`).
+    fn move_session(&mut self, doc: DocId, target: &std::path::Path) -> DocId {
+        let id = self.free_id(target, doc);
+        let conversations = target.join("conversations");
+        let _ = std::fs::create_dir_all(&conversations);
+        let old = self.project.join(format!("{doc}.json"));
+        if let Ok(text) = std::fs::read_to_string(&old) {
+            // The document carries its id: a moved session says where it is.
+            let bytes =
+                match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
+                    Ok(mut map) => {
+                        map.insert("id".into(), serde_json::json!(id));
+                        serde_json::to_vec_pretty(&map)
+                            .unwrap_or_else(|_| text.clone().into_bytes())
+                    }
+                    Err(_) => text.clone().into_bytes(),
+                };
+            let _ = std::fs::write(target.join(format!("{id}.json")), bytes);
+        }
+        let _ = std::fs::remove_file(&old);
+        for slot in [Slot::Conversation, Slot::Live, Slot::Log, Slot::Shared] {
+            let from = self.store_path(doc, slot);
+            if from.exists() {
+                let to = conversations.join(format!("{id}.{}", slot.extension()));
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+        if id != doc {
+            self.rekey(doc, id);
+        }
+        id
+    }
+
+    /// Where a slot's file is for the plain directory store the app keeps its
+    /// sessions in: what a move carries.
+    fn store_path(&self, doc: DocId, slot: Slot) -> PathBuf {
+        self.project
+            .join("conversations")
+            .join(format!("{doc}.{}", slot.extension()))
+    }
+
+    /// `doc`'s id in `target`: its own when nothing there has it, else the
+    /// next id no session there uses.
+    fn free_id(&self, target: &std::path::Path, doc: DocId) -> DocId {
+        let taken = |id: DocId| {
+            target.join(format!("{id}.json")).exists()
+                || target
+                    .join("conversations")
+                    .join(format!("{id}.json"))
+                    .exists()
+        };
+        if !taken(doc) {
+            return doc;
+        }
+        let mut next = doc;
+        while taken(next) {
+            next += 1;
+        }
+        next
+    }
+
+    /// A session's id changed: everything kept for it follows, and messages
+    /// from a run started before the move are read under the new one.
+    fn rekey(&mut self, from: DocId, to: DocId) {
+        fn moved<T>(map: &mut HashMap<DocId, T>, from: DocId, to: DocId) {
+            if let Some(value) = map.remove(&from) {
+                map.insert(to, value);
+            }
+        }
+        moved(&mut self.context, from, to);
+        moved(&mut self.agents, from, to);
+        moved(&mut self.auto_runs, from, to);
+        moved(&mut self.unfolded, from, to);
+        moved(&mut self.outputs, from, to);
+        moved(&mut self.conversations, from, to);
+        moved(&mut self.precompacted, from, to);
+        let live = std::mem::take(&mut self.agent_live);
+        self.agent_live = live
+            .into_iter()
+            .map(|((doc, name), value)| {
+                let doc = if doc == from { to } else { doc };
+                ((doc, name), value)
+            })
+            .collect();
+        if self.confirm == Some(from) {
+            self.confirm = Some(to);
+        }
+        if self.failed == Some(from) {
+            self.failed = Some(to);
+        }
+        if self.live_doc == Some(from) {
+            self.live_doc = Some(to);
+        }
+        if let Ok(mut panel) = self.panel.lock()
+            && panel.as_ref().is_some_and(|(doc, _, _)| *doc == from)
+        {
+            *panel = None;
+        }
+        if let Some(mesh) = self.mesh.as_mut() {
+            if let Some(key) = mesh.keys.remove(&from) {
+                mesh.keys.insert(to, key);
+            }
+            for doc in mesh.docs.values_mut() {
+                if *doc == from {
+                    *doc = to;
+                }
+            }
+        }
+        self.renamed.insert(from, to);
+    }
+
+    /// Where a session lives now, when a `cd` moved it to another id.
+    fn renamed(&self, doc: DocId) -> DocId {
+        self.renamed.get(&doc).copied().unwrap_or(doc)
     }
 
     /// Add the selected model to the compaction models, or take it out.
@@ -12689,5 +12869,102 @@ mod mesh {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod workdir {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("shroom-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A cd in a program moves the session: its document and conversation go
+    /// to that directory's project, the app follows, and it stays open.
+    #[test]
+    fn a_cd_moves_the_session_to_that_directories_project() {
+        let (mut chat, dir) = super::motion_tests::chat_in_dir();
+        let doc = chat.viewed_doc();
+        chat.append_to(doc, "a line of the session\n");
+        // A saved conversation next to it, as a session that ran has.
+        std::fs::create_dir_all(dir.join("conversations")).unwrap();
+        std::fs::write(dir.join("conversations").join(format!("{doc}.json")), "[]").unwrap();
+        let work = temp("workdir");
+        std::fs::create_dir_all(&work).unwrap();
+        let real = std::fs::canonicalize(&work).unwrap();
+        let before = std::env::current_dir().unwrap();
+        chat.apply(AgentUpdate::Cwd(real.clone()));
+        let project = dir.join("projects").join(project_key(&real));
+        assert_eq!(chat.project, project, "the app moved");
+        assert_eq!(chat.viewed_doc(), doc, "and kept the session open");
+        assert!(
+            project.join(format!("{doc}.json")).exists(),
+            "the session is there"
+        );
+        assert!(
+            !dir.join(format!("{doc}.json")).exists(),
+            "and gone from the old project"
+        );
+        assert!(
+            project
+                .join("conversations")
+                .join(format!("{doc}.json"))
+                .exists(),
+            "its conversation came along"
+        );
+        assert!(
+            chat.document(doc)
+                .is_some_and(|doc| doc.body.contains("a line of the session")),
+            "the body came along"
+        );
+        let _ = std::env::set_current_dir(before);
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Ids are per project, so the target may have the moved session's
+    /// number: it takes the next one, and what the app keeps for it follows.
+    #[test]
+    fn a_session_moving_to_a_taken_id_takes_the_next_one() {
+        let (mut chat, dir) = super::motion_tests::chat_in_dir();
+        let doc = chat.viewed_doc();
+        chat.append_to(doc, "mine\n");
+        let work = temp("workdir-taken");
+        std::fs::create_dir_all(&work).unwrap();
+        let real = std::fs::canonicalize(&work).unwrap();
+        let project = dir.join("projects").join(project_key(&real));
+        std::fs::create_dir_all(project.join("conversations")).unwrap();
+        let theirs = serde_json::json!({ "id": doc, "title": "theirs", "body": "other\n" });
+        std::fs::write(project.join(format!("{doc}.json")), theirs.to_string()).unwrap();
+        let before = std::env::current_dir().unwrap();
+        chat.apply(AgentUpdate::Cwd(real.clone()));
+        let moved = chat.viewed_doc();
+        assert_ne!(moved, doc, "a free id, not theirs");
+        assert_eq!(chat.renamed(doc), moved);
+        assert!(
+            project.join(format!("{moved}.json")).exists(),
+            "the moved one is there"
+        );
+        let kept: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project.join(format!("{doc}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            kept["title"], "theirs",
+            "the session already there is untouched"
+        );
+        assert!(
+            chat.document(moved)
+                .is_some_and(|doc| doc.body.contains("mine")),
+            "the moved session is the one open"
+        );
+        let _ = std::env::set_current_dir(before);
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -22,6 +22,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// Tool functions the script can call, for the model-facing description.
 pub const TOOLS: &str = "\
+cd(path) -> string                           the session's working directory from now on: every call after this one,
+                                             every later run, and the session itself (it moves to that directory's
+                                             project, so it shows up there next time). Paths resolve against it after;
+                                             throws when the path is missing or is not a directory
 read(path, {offset?, limit?}) -> string      the whole file; or lines offset..offset+limit (1-based) ending in a
                                              note …[lines a-b of n]; long files come in 2000-line pages
                                              an image file: you see it (attached after this program's result)
@@ -93,6 +97,9 @@ pub struct Outcome {
     /// Image files the program read, absolute, in order, without repeats:
     /// for the embedder to show the model (and the user).
     pub images: Vec<PathBuf>,
+    /// Where the program left the working directory (`cd`), when it moved:
+    /// the session is attached there from now on.
+    pub cwd: Option<PathBuf>,
 }
 
 /// Images one program may show; the rest are named in its output instead.
@@ -241,7 +248,9 @@ impl Tools for Builtins {
 }
 
 pub struct Env {
-    cwd: PathBuf,
+    /// Where the tools work: a call in the program can move it (`cd`), so
+    /// paths resolve here rather than in a fixed root.
+    cwd: std::sync::Mutex<PathBuf>,
     log: UnboundedSender<Call>,
     read_only: bool,
     confine: bool,
@@ -255,6 +264,19 @@ pub struct Env {
 }
 
 impl Env {
+    /// The directory calls resolve against now.
+    fn dir(&self) -> PathBuf {
+        self.cwd
+            .lock()
+            .map_or_else(|err| err.into_inner().clone(), |cwd| cwd.clone())
+    }
+
+    /// Move the session: later calls resolve in `to`, and the app follows.
+    fn go(&self, to: PathBuf) {
+        let mut cwd = self.cwd.lock().unwrap_or_else(|err| err.into_inner());
+        *cwd = to;
+    }
+
     /// Mark the image at `file` (relative to cwd), read by call `id`, for
     /// the model.
     fn show(&self, id: usize, file: &str) {
@@ -309,7 +331,7 @@ pub async fn run_with_tools(
 ) -> Outcome {
     let start = Instant::now();
     let env = Arc::new(Env {
-        cwd: cwd.to_path_buf(),
+        cwd: std::sync::Mutex::new(cwd.to_path_buf()),
         log,
         read_only: limits.read_only,
         confine: limits.confine,
@@ -397,12 +419,14 @@ pub async fn run_with_tools(
     } else {
         clip(&out, MAX_OUTPUT)
     };
+    let left = env.dir();
     Outcome {
         text,
         error,
         calls,
         elapsed: start.elapsed(),
         images,
+        cwd: (left != cwd).then_some(left),
     }
 }
 
@@ -425,6 +449,7 @@ const __norm = (name, a) => {
     if (name === 'write') a = [pick('path', 'file', 'file_path'), pick('content', 'text', 'data', 'contents'), { force: pick('force'), timeout: pick('timeout', 'timeout_ms') }];
     if (name === 'edit') a = [pick('path', 'file', 'file_path'), pick('old', 'old_text', 'old_string', 'search', 'find'), pick('new', 'new_text', 'new_string', 'replace', 'replacement'), { all: pick('all', 'replace_all'), timeout: pick('timeout', 'timeout_ms') }];
     if (name === 'ls') a = [pick('path', 'dir', 'directory'), { timeout: pick('timeout', 'timeout_ms') }];
+    if (name === 'cd') a = [pick('path', 'dir', 'directory'), { timeout: pick('timeout', 'timeout_ms') }];
     if (name === 'sh') a = [pick('cmd', 'command', 'script'), { cwd: pick('cwd', 'dir', 'workdir'), timeout: pick('timeout', 'timeout_ms'), input: pick('input', 'stdin'), interactive: pick('interactive') }];
   }
   if (name === 'sh' && Array.isArray(a[0])) {
@@ -436,7 +461,7 @@ const __norm = (name, a) => {
   if (name === 'write' && a[1] !== undefined && a[1] !== null && typeof a[1] !== 'string') a = [a[0], JSON.stringify(a[1], null, 2), ...a.slice(2)];
   return a;
 };
-for (const name of ['read', 'write', 'edit', 'ls', 'sh']) globalThis[name] = __tool(name);
+for (const name of ['read', 'write', 'edit', 'ls', 'sh', 'cd']) globalThis[name] = __tool(name);
 globalThis.jobs = { wait: __tool('jobs.wait'), send: __tool('jobs.send'), read: __tool('jobs.read'), list: __tool('jobs.list'), stop: __tool('jobs.stop') };
 "#;
 
@@ -756,7 +781,7 @@ fn refused(env: &Env, name: &str, file: &str) -> Option<String> {
         }
         "write" | "edit" if env.confine && !inside(env, file) => Some(format!(
             "{file} is outside your worktree {}; change files only inside it",
-            env.cwd.display()
+            env.dir().display()
         )),
         _ => None,
     }
@@ -904,8 +929,33 @@ fn files(env: &Env, name: &str, args: &[Value]) -> Done {
             _ => Err("edit needs old and new text as strings: edit(path, old, new); to delete text pass '' as new. Nothing was changed".into()),
         },
         "ls" => ls(env, if file.is_empty() { "." } else { file }),
+        "cd" => cd(env, file),
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// `cd`: the session works here from now on. Later calls in the program
+/// resolve in `to`; the final directory goes back in `Outcome.cwd`, so the
+/// run and then the app move the session to that directory's project.
+fn cd(env: &Env, to: &str) -> Done {
+    let target = path(env, to)?;
+    if !target.exists() {
+        return Err(missing(&target, to));
+    }
+    // A confined run (a subagent in its own worktree) stays in its root: the
+    // root is what confines writes, and it follows the program's directory.
+    if env.confine && !inside(env, to) {
+        return Err(format!(
+            "cd {to}: outside the working directory this run is confined to"
+        ));
+    }
+    let real = std::fs::canonicalize(&target).map_err(|err| format!("cd {to}: {err}"))?;
+    if !real.is_dir() {
+        return Err(format!("cd {to}: not a directory"));
+    }
+    env.go(real.clone());
+    let shown = real.display().to_string();
+    Ok((json!(shown.clone()), shown))
 }
 
 /// A place in one file's line: the call before (to wait for) and ours (the
@@ -1844,7 +1894,7 @@ fn path(env: &Env, path: &str) -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(home).join(rest));
     }
-    Ok(env.cwd.join(path))
+    Ok(env.dir().join(path))
 }
 
 /// `file` resolves inside the root folder (`..` and `.` folded away, no
@@ -1866,7 +1916,8 @@ fn inside(env: &Env, file: &str) -> bool {
     // Then through the file system: the deepest part that exists, with its
     // symlinks resolved, must still be inside the (resolved) root, so a link
     // in the worktree cannot carry a write out of it.
-    let root = std::fs::canonicalize(&env.cwd).unwrap_or_else(|_| env.cwd.clone());
+    let dir = env.dir();
+    let root = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
     let mut probe = folded.as_path();
     let real = loop {
         if let Ok(real) = std::fs::canonicalize(probe) {
@@ -1877,7 +1928,7 @@ fn inside(env: &Env, file: &str) -> bool {
             None => break folded.clone(),
         }
     };
-    folded.starts_with(&env.cwd) && real.starts_with(&root)
+    folded.starts_with(&dir) && real.starts_with(&root)
 }
 
 /// "no such file" plus up to five look-alike names from the same directory.
@@ -2201,8 +2252,8 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
         return Err("empty command".into());
     }
     let cwd = match opts.and_then(|o| o["cwd"].as_str()) {
-        Some(dir) => env.cwd.join(dir),
-        None => env.cwd.clone(),
+        Some(dir) => env.dir().join(dir),
+        None => env.dir(),
     };
     let input = opts.and_then(|o| o["input"].as_str()).map(String::from);
     let interactive = opts.is_some_and(|o| o["interactive"].as_bool() == Some(true));
@@ -2778,6 +2829,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cd_moves_where_the_later_calls_work() {
+        let dir = temp();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("in-sub.txt"), "here").unwrap();
+        std::fs::write(dir.join("top.txt"), "top").unwrap();
+        let code = "const before = (await ls('.')).join(','); \
+                    const to = await cd('sub'); \
+                    const after = (await ls('.')).join(','); \
+                    const there = (await sh('pwd')).out; \
+                    return [before, to, after, there]";
+        let (outcome, calls) = script(code, &dir).await;
+        let real = std::fs::canonicalize(&sub).unwrap();
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.cwd.as_deref(), Some(real.as_path()));
+        assert!(outcome.text.contains("top.txt"), "{}", outcome.text);
+        assert!(outcome.text.contains("in-sub.txt"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains(&real.display().to_string()),
+            "the shell runs there too: {}",
+            outcome.text
+        );
+        assert!(
+            calls.iter().any(|call| call.verb == "cd" && call.ok),
+            "{calls:?}"
+        );
+        let (still, _) = script("return 1", &dir).await;
+        assert_eq!(still.cwd, None, "a program that stays reports nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cd_refuses_a_file_and_a_missing_directory() {
+        let dir = temp();
+        std::fs::write(dir.join("file.txt"), "x").unwrap();
+        let code = "let a, b; \
+                    try { await cd('file.txt') } catch (e) { a = e.message } \
+                    try { await cd('nowhere') } catch (e) { b = e.message } \
+                    return [a, b]";
+        let (outcome, calls) = script(code, &dir).await;
+        assert!(outcome.text.contains("not a directory"), "{}", outcome.text);
+        assert!(outcome.text.contains("no such"), "{}", outcome.text);
+        assert_eq!(outcome.cwd, None, "a refused cd moves nothing");
+        assert!(
+            calls.iter().all(|call| call.verb != "cd" || !call.ok),
+            "{calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_confined_run_stays_in_its_root() {
+        let dir = temp();
+        let outside = temp();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let code = format!(
+            "let out; try {{ await cd('{}') }} catch (e) {{ out = e.message }} \
+             const inside = await cd('inner'); return [out, inside]",
+            outside.display()
+        );
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let outcome = run_with(
+            &code,
+            &dir,
+            Limits {
+                timeout: Duration::from_secs(5),
+                confine: true,
+                ..Limits::default()
+            },
+            tx,
+            None,
+        )
+        .await;
+        assert!(
+            outcome.text.contains("confined to"),
+            "leaving the root is refused: {}",
+            outcome.text
+        );
+        let real = std::fs::canonicalize(dir.join("inner")).unwrap();
+        assert_eq!(outcome.cwd.as_deref(), Some(real.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
     async fn at_most_max_shown_images_per_program() {
         let dir = temp();
         for i in 0..(MAX_SHOWN + 2) {
@@ -2866,7 +3002,12 @@ mod tests {
     }
 
     fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shroom-js-{}-{}", std::process::id(), rand()));
+        // A counter first: two tests starting in the same nanosecond would
+        // otherwise share a directory, and one would delete the other's.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("shroom-js-{}-{n}-{}", std::process::id(), rand()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
