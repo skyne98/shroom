@@ -28,7 +28,9 @@ first functions in the tool list.
   reloads the client from that directory, so the sidebar shows where the session now
   lives. The moved session is selected again afterwards.
 - **What stays**: the session's checkpoints and subagent files (they are snapshots of
-  the old checkout), and any background job already running.
+  the old checkout), and any background job already running. Plugins that key their
+  own state by session number (the goal extension does) keep it under the old one
+  when the moved session had to take a new id.
 
 ## Names
 

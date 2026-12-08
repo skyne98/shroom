@@ -1458,6 +1458,20 @@ mod tests {
     fn system_prompt_lists_the_tools() {
         let agent = Agent::new(Model::openai("unused"));
         assert!(agent.system.contains("edit(path, old, new"));
+        // First in the list: what it changes is what the rest resolve against.
+        let tools = agent
+            .system
+            .find("cd(path) -> string")
+            .expect("cd is listed");
+        let read = agent
+            .system
+            .find("read(path, {offset?")
+            .expect("read is listed");
+        assert!(tools < read, "cd comes first");
+        assert!(
+            agent.system.contains("the session moves with you"),
+            "and the prompt says what a cd does to the session"
+        );
         assert!(!agent.system.contains("{TOOLS}"));
     }
 }
