@@ -49,6 +49,14 @@ pub enum Record {
     ToolResults {
         results: Vec<ToolResult>,
     },
+    /// The conversation from here is exactly these records: a rewind, or a
+    /// compaction that folded the earlier turns into a summary. Never written
+    /// to a session's own file (which holds one snapshot); it is how a shared
+    /// log says a snapshot replaced what came before it. `mycelium-agents`
+    /// skips the line rather than failing the session.
+    Rewrite {
+        records: Vec<Record>,
+    },
 }
 
 impl Record {
@@ -58,6 +66,7 @@ impl Record {
             Record::UserMessage { .. } | Record::MidSystemMessage { .. } => Role::User,
             Record::AssistantMessage { .. } => Role::Assistant,
             Record::ToolResults { .. } => Role::Tool,
+            Record::Rewrite { .. } => Role::User,
         }
     }
 }
@@ -268,6 +277,8 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                     .collect();
                 messages.push(Message::assistant(content));
             }
+            // A snapshot replaces everything read so far.
+            Record::Rewrite { records } => messages = self::messages(records),
             Record::ToolResults { results } => {
                 for result in results {
                     messages.push(Message {

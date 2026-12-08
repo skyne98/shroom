@@ -1,14 +1,21 @@
-//! Sessions on the mesh: a conversation log on a mycelium Stream, so a
-//! session one app writes is read by another — and followed live.
+//! Sessions on the mesh: a conversation log and its rendered transcript as
+//! mycelium streams, so a session one app writes is read — and followed live
+//! — by another.
 //!
-//! Entries are the same JSON lines the local log holds, one record each: a
+//! Entries are the same JSON the local files hold, one per entry: a
 //! mycelium stream carries bytes it can encode itself, and a record holds
 //! serde_json::Values (a tool call's input), which its bincode encoding
 //! cannot decode back. JSON entries also mean the log reads the same in a
 //! file, on the wire and in a stream.
 
+use std::path::PathBuf;
+
 use mycelium::{Mycelium, Node, Running, Stream};
 use shroom_backend::transcript::Record;
+
+mod sync;
+
+pub use sync::{Ask, Heard, Link, View, Where};
 
 /// The tag a log's entries carry. A stream's default is the name of the Rust
 /// type that wrote it, so two apps with two types would never see each
@@ -16,6 +23,70 @@ use shroom_backend::transcript::Record;
 /// (`LOG_TYPE_TAG` in its runner) — the app whose sessions these are.
 pub const LOG_TAG: &str = "mycelium_agents::log";
 
+/// The tag the rendered transcript's entries carry.
+pub const VIEW_TAG: &str = "shroom.view";
+
+/// The stream of sessions that exist, announced once each.
+pub const SESSIONS: &str = "sessions";
+pub const SESSIONS_TAG: &str = "shroom.sessions";
+
+/// A session's name on the mesh: the device that made it, and the document
+/// id it has there. Document ids are small per-device numbers, so the pair
+/// is what makes a session unique between two apps.
+pub fn key(device: &str, doc: u64) -> String {
+    format!("{device}.{doc}")
+}
+
+pub fn log_name(key: &str) -> String {
+    format!("session/{key}/log")
+}
+
+pub fn view_name(key: &str) -> String {
+    format!("session/{key}/view")
+}
+
+/// This device's name on the mesh, made once and kept in `dir`: 16 hex
+/// digits, so two devices never claim the same session key.
+pub fn device(dir: impl Into<PathBuf>) -> String {
+    let path = dir.into().join("device");
+    if let Ok(name) = std::fs::read_to_string(&path) {
+        let name = name.trim().to_string();
+        if !name.is_empty() && name.len() <= 32 {
+            return name;
+        }
+    }
+    let name = random_hex();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, &name);
+    name
+}
+
+fn random_hex() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    format!(
+        "{:016x}",
+        nanos.rotate_left(17) ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    )
+}
+
+/// A session's announcement: what another app needs to list it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Announce {
+    pub key: String,
+    pub title: String,
+    /// The working directory the session belongs to, so another device opens
+    /// it in the same project.
+    pub project: String,
+}
+
+#[derive(Clone)]
 pub struct Mesh {
     db: Mycelium,
 }
@@ -25,17 +96,11 @@ impl Mesh {
         Self { db }
     }
 
-    /// The node under the mesh, for the streams beside the log (a draft, a
-    /// live channel) that the session layout also names.
-    pub fn db(&self) -> &Mycelium {
-        &self.db
-    }
-
-    /// A node in this process, its log under dir. Keep the Running alive:
-    /// dropping it stops the node. Another app reaches it at addr.
+    /// A node in this process, its log under `dir`. Keep the `Running` alive:
+    /// dropping it stops the node. Another app reaches it at `addr`.
     pub async fn serve(
         addr: std::net::SocketAddr,
-        dir: impl Into<std::path::PathBuf>,
+        dir: impl Into<PathBuf>,
     ) -> Result<(Running, Self), String> {
         let running = Node::bind(addr)
             .with_data_dir(dir)
@@ -52,27 +117,51 @@ impl Mesh {
         Ok(Self::at(db))
     }
 
-    fn log(&self, session: &str) -> Stream<String> {
-        self.db
-            .stream::<String>(&log_name(session))
-            .type_tag(LOG_TAG)
+    /// The node under the mesh, for the docs and channels beside the log.
+    pub fn db(&self) -> &Mycelium {
+        &self.db
+    }
+
+    pub(crate) fn log(&self, key: &str) -> Stream<String> {
+        self.db.stream::<String>(&log_name(key)).type_tag(LOG_TAG)
+    }
+
+    pub(crate) fn view(&self, key: &str) -> Stream<String> {
+        self.db.stream::<String>(&view_name(key)).type_tag(VIEW_TAG)
+    }
+
+    pub(crate) fn sessions(&self) -> Stream<String> {
+        self.db.stream::<String>(SESSIONS).type_tag(SESSIONS_TAG)
     }
 
     /// Append records: returns once a majority holds them on disk.
-    pub async fn append(&self, session: &str, records: &[Record]) -> Result<Vec<u64>, String> {
-        let lines = records
-            .iter()
-            .map(|record| serde_json::to_string(record).map_err(|err| err.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.log(session)
+    pub async fn append(&self, key: &str, records: &[Record]) -> Result<Vec<u64>, String> {
+        let lines = records.iter().map(to_line).collect::<Result<Vec<_>, _>>()?;
+        self.log(key)
             .append_many(&lines)
             .await
             .map_err(|err| err.to_string())
     }
 
+    pub(crate) async fn append_view(&self, key: &str, op: &View) -> Result<u64, String> {
+        let line = serde_json::to_string(op).map_err(|err| err.to_string())?;
+        self.view(key)
+            .append(&line)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) async fn announce(&self, announce: &Announce) -> Result<u64, String> {
+        let line = serde_json::to_string(announce).map_err(|err| err.to_string())?;
+        self.sessions()
+            .append(&line)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     /// The session's whole log.
-    pub async fn read(&self, session: &str) -> Result<Vec<Record>, String> {
-        let log = self.log(session);
+    pub async fn read(&self, key: &str) -> Result<Vec<Record>, String> {
+        let log = self.log(key);
         // Linearizable: every append acknowledged before this call counts.
         let len = log.len().await.map_err(|err| err.to_string())?;
         let mut lines = log.watch(0).await.map_err(|err| err.to_string())?;
@@ -97,11 +186,11 @@ impl Mesh {
     /// Every record from the given index on, then new ones as they commit.
     pub async fn watch(
         &self,
-        session: &str,
+        key: &str,
         from: u64,
     ) -> Result<tokio::sync::mpsc::Receiver<(u64, Record)>, String> {
         let mut lines = self
-            .log(session)
+            .log(key)
             .watch(from)
             .await
             .map_err(|err| err.to_string())?;
@@ -119,6 +208,7 @@ impl Mesh {
     }
 }
 
-pub fn log_name(session: &str) -> String {
-    format!("session/{session}/log")
+/// One record as the line the log holds.
+pub fn to_line(record: &Record) -> Result<String, String> {
+    serde_json::to_string(record).map_err(|err| err.to_string())
 }

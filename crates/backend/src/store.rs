@@ -22,6 +22,9 @@ pub enum Slot {
     /// The conversation as records: one line per prompt, answer or tool
     /// result, in the order they happened (see crate::transcript).
     Log,
+    /// The session's key on the mesh, for a session shared with another app.
+    /// Its presence is what makes a session shared.
+    Shared,
 }
 
 impl Slot {
@@ -31,6 +34,7 @@ impl Slot {
             Slot::Conversation => "json",
             Slot::Live => "live",
             Slot::Log => "log",
+            Slot::Shared => "shared",
         }
     }
 }

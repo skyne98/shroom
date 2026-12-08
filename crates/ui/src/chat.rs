@@ -1745,6 +1745,47 @@ pub(crate) enum Command {
     Plugin(usize),
 }
 
+/// This app on the mesh: what it shares, and the thread that keeps it in
+/// step with the other apps.
+struct Sharing {
+    link: shroom_mesh::Link,
+    /// This device's name, the prefix of every session key it makes.
+    device: String,
+    /// The key each session has there, and back.
+    keys: HashMap<DocId, String>,
+    docs: HashMap<String, DocId>,
+}
+
+/// `mesh.json` in the data dir (or `SHROOM_MESH` as the same JSON):
+/// `{"serve": "addr"}` makes this app the node the others join,
+/// `{"join": "addr"}` makes it a client of one. No file, no mesh: the app is
+/// as local as it ever was.
+#[derive(serde::Deserialize)]
+struct MeshConfig {
+    serve: Option<String>,
+    join: Option<String>,
+}
+
+impl MeshConfig {
+    fn load(dir: &std::path::Path) -> Option<Self> {
+        let text = std::env::var("SHROOM_MESH")
+            .ok()
+            .or_else(|| std::fs::read_to_string(dir.join("mesh.json")).ok())?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn at(&self, dir: &std::path::Path) -> Option<shroom_mesh::Where> {
+        if let Some(addr) = &self.serve {
+            return Some(shroom_mesh::Where::Serve(
+                addr.parse().ok()?,
+                dir.join("mesh"),
+            ));
+        }
+        let addr = self.join.as_ref()?.parse().ok()?;
+        Some(shroom_mesh::Where::Join(addr))
+    }
+}
+
 pub struct Chat {
     client: Client,
     worker: Worker,
@@ -1786,6 +1827,12 @@ pub struct Chat {
     /// Where the conversations and the runs in flight are kept (the files
     /// next to the sessions today; a stream under the same trait later).
     store: Arc<dyn Store>,
+    /// The mesh, when this app shares its sessions with others: the same
+    /// session, open in another app, live.
+    mesh: Option<Sharing>,
+    /// Whether the mesh has been looked for (once: a data directory without a
+    /// mesh.json stays offline).
+    mesh_tried: bool,
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
@@ -2024,6 +2071,8 @@ impl Chat {
             live_doc: None,
             cancel: None,
             conversations: HashMap::new(),
+            mesh: None,
+            mesh_tried: false,
             precompacted: HashMap::new(),
             account: None,
             account_read: None,
@@ -3123,6 +3172,8 @@ impl Chat {
     /// Drain agent output and catalog refreshes. True when the screen changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = self.expire_notice(std::time::Instant::now());
+        // What the other apps did to the sessions shared with them.
+        changed |= self.mesh_poll();
         // A preview finished: lay the transcript out again with it.
         if crate::thumbs::take_ready() {
             self.cache = None;
@@ -3662,11 +3713,236 @@ impl Chat {
         }
     }
 
+    /// Start syncing with the mesh if this data directory asks for it. Never
+    /// blocks: the node, or the connection, is made on the sync thread, and
+    /// what is published before it is up waits there.
+    fn mesh_open(&mut self) {
+        if self.mesh.is_some() || self.mesh_tried {
+            return;
+        }
+        self.mesh_tried = true;
+        let Some(config) = MeshConfig::load(&self.data_dir) else {
+            return;
+        };
+        let Some(at) = config.at(&self.data_dir) else {
+            return;
+        };
+        let mut keys = HashMap::new();
+        let mut docs = HashMap::new();
+        for doc in self.store.docs(Slot::Shared) {
+            let Some(key) = self.store.read(doc, Slot::Shared) else {
+                continue;
+            };
+            let key = key.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            keys.insert(doc, key.clone());
+            docs.insert(key, doc);
+        }
+        let device = shroom_mesh::device(&self.data_dir);
+        let link = shroom_mesh::Link::open(at, docs.keys().cloned().collect());
+        self.mesh = Some(Sharing {
+            link,
+            device,
+            keys,
+            docs,
+        });
+    }
+
+    /// Everything the mesh heard since the last frame, applied without
+    /// waiting. True when a session changed and the frame must be drawn
+    /// again.
+    fn mesh_poll(&mut self) -> bool {
+        self.mesh_open();
+        let mut changed = false;
+        while let Some(heard) = self.mesh.as_ref().and_then(|mesh| mesh.link.poll()) {
+            changed |= self.heard(heard);
+        }
+        changed
+    }
+
+    /// One thing another app did to a shared session, in the terms this app
+    /// thinks in: a session, its transcript, its conversation.
+    fn heard(&mut self, heard: shroom_mesh::Heard) -> bool {
+        use shroom_mesh::Heard;
+        match heard {
+            Heard::Session { key, title, .. } => {
+                if let Some(doc) = self
+                    .mesh
+                    .as_ref()
+                    .and_then(|mesh| mesh.docs.get(&key).copied())
+                {
+                    // Renamed over there: take the name, without saying it
+                    // back (a rename is not published by the app).
+                    let renamed = self
+                        .document(doc)
+                        .is_some_and(|document| document.title != title && !title.is_empty());
+                    if renamed {
+                        self.dispatch(Action::RenameTo(doc, title));
+                    }
+                    return renamed;
+                }
+                // This device's own, deleted here since: not to come back.
+                let mine = self
+                    .mesh
+                    .as_ref()
+                    .is_some_and(|mesh| key.starts_with(&format!("{}.", mesh.device)));
+                if mine {
+                    return false;
+                }
+                // A session another device started: a document here too, so
+                // it reads, continues and can be answered in this app.
+                let before = self.client.app().selected().map(|document| document.id);
+                self.dispatch(Action::New);
+                let Some(doc) = self.client.app().selected().map(|document| document.id) else {
+                    return false;
+                };
+                self.dispatch(Action::Rename(title));
+                if let Some(before) = before {
+                    self.dispatch(Action::Select(before));
+                }
+                self.store.write(doc, Slot::Shared, &key);
+                if let Some(mesh) = self.mesh.as_mut() {
+                    mesh.keys.insert(doc, key.clone());
+                    mesh.docs.insert(key, doc);
+                }
+                true
+            }
+            Heard::Body { key, text } => {
+                let Some(doc) = self
+                    .mesh
+                    .as_ref()
+                    .and_then(|mesh| mesh.docs.get(&key).copied())
+                else {
+                    return false;
+                };
+                let Some(body) = self.document(doc).map(|document| document.body.clone()) else {
+                    return false;
+                };
+                if body == text {
+                    return false;
+                }
+                // What grew, appended; anything else is a rewind or a
+                // rewrite, and the whole transcript replaces this one.
+                match text.strip_prefix(&body) {
+                    Some(more) if !more.is_empty() => {
+                        self.dispatch(Action::AppendTo(doc, more.to_string()));
+                    }
+                    _ => {
+                        if !body.is_empty() {
+                            self.dispatch(Action::TruncateTo(doc, 0));
+                        }
+                        if !text.is_empty() {
+                            self.dispatch(Action::AppendTo(doc, text));
+                        }
+                    }
+                }
+                true
+            }
+            Heard::Log { key, records } => {
+                let Some(doc) = self
+                    .mesh
+                    .as_ref()
+                    .and_then(|mesh| mesh.docs.get(&key).copied())
+                else {
+                    return false;
+                };
+                // A turn running here owns the conversation until it saves
+                // it: the next change carries this one anyway.
+                if self.live_doc == Some(doc) {
+                    return false;
+                }
+                let messages = transcript::messages(&records);
+                let known = self
+                    .conversations
+                    .get(&doc)
+                    .cloned()
+                    .or_else(|| self.load_conversation(doc));
+                if known.as_ref() == Some(&messages) {
+                    return false;
+                }
+                self.store
+                    .write(doc, Slot::Log, &transcript::write(&messages));
+                self.conversations.insert(doc, messages);
+                true
+            }
+        }
+    }
+
+    /// This session's document, if it is in the list.
+    fn document(&self, id: DocId) -> Option<&shroom_core::Doc> {
+        self.client.app().docs().iter().find(|doc| doc.id == id)
+    }
+
+    /// The key this session has on the mesh, sharing it now if it is new.
+    fn mesh_key(&mut self, doc: DocId) -> Option<String> {
+        if let Some(key) = self.mesh.as_ref()?.keys.get(&doc) {
+            return Some(key.clone());
+        }
+        let device = self.mesh.as_ref()?.device.clone();
+        let key = shroom_mesh::key(&device, doc);
+        let title = self
+            .document(doc)
+            .map(|document| document.title.clone())
+            .unwrap_or_default();
+        let project = self.project.display().to_string();
+        self.store.write(doc, Slot::Shared, &key);
+        let mesh = self.mesh.as_mut()?;
+        mesh.keys.insert(doc, key.clone());
+        mesh.docs.insert(key.clone(), doc);
+        mesh.link.share(&key, &title, &project);
+        Some(key)
+    }
+
+    /// Publish a session's transcript as it now reads. Called after every
+    /// local change; the sync thread appends only what the stream lacks.
+    fn mesh_body(&mut self, doc: DocId) {
+        if self.mesh.is_none() {
+            return;
+        }
+        let Some(key) = self.mesh_key(doc) else {
+            return;
+        };
+        let Some(body) = self.document(doc).map(|document| document.body.clone()) else {
+            return;
+        };
+        if let Some(mesh) = self.mesh.as_ref() {
+            mesh.link.body(&key, &body);
+        }
+    }
+
+    /// Say which session this is again: its title, and its project.
+    fn mesh_announce(&mut self, doc: DocId) {
+        let Some(key) = self
+            .mesh
+            .as_ref()
+            .and_then(|mesh| mesh.keys.get(&doc).cloned())
+        else {
+            return;
+        };
+        let title = self
+            .document(doc)
+            .map(|document| document.title.clone())
+            .unwrap_or_default();
+        let project = self.project.display().to_string();
+        if let Some(mesh) = self.mesh.as_ref() {
+            mesh.link.share(&key, &title, &project);
+        }
+    }
+
     /// Save `doc`'s exact conversation, as the records `mycelium-agents`
     /// writes too: one line per prompt, answer or tool result.
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
         self.store
             .write(doc, Slot::Log, &transcript::write(messages));
+        // Shared: the other apps read the same records. The sync thread
+        // appends what the log already has, or says what replaced it.
+        if let Some(mesh) = self.mesh.as_ref()
+            && let Some(key) = mesh.keys.get(&doc)
+        {
+            mesh.link.log(key, &transcript::records(messages));
+        }
     }
 
     /// A round of tool calls is done: save the run so far, so a crash or a
@@ -4065,11 +4341,23 @@ impl Chat {
     /// Every action that changes the transcript goes through here.
     fn dispatch(&mut self, action: Action) {
         let before = self.client.app().selected().map(|doc| doc.id);
+        // What this app does, the others see. The two that name a document
+        // are what the mesh said, and publishing those would echo them back.
+        let changing = matches!(action, Action::Append(_) | Action::Truncate(_));
+        let renaming = matches!(action, Action::Rename(_));
         self.client.dispatch(action);
         self.version += 1;
         let after = self.client.app().selected().map(|doc| doc.id);
         if let Some(doc) = after.filter(|doc| Some(*doc) != before) {
             self.restore_model(doc);
+        }
+        if let Some(doc) = after {
+            if changing {
+                self.mesh_body(doc);
+            }
+            if renaming {
+                self.mesh_announce(doc);
+            }
         }
     }
 
@@ -5595,6 +5883,13 @@ impl Chat {
         self.agents.remove(&id);
         self.store.remove(id, Slot::Conversation);
         self.store.remove(id, Slot::Log);
+        // Unshared: the other apps keep their copy, this one asks for none.
+        self.store.remove(id, Slot::Shared);
+        if let Some(mesh) = self.mesh.as_mut()
+            && let Some(key) = mesh.keys.remove(&id)
+        {
+            mesh.docs.remove(&key);
+        }
         let _ = std::fs::remove_file(self.model_path(id));
         // ponytail: subagents still running keep going and may save once
         // more; stop them through the worker if that ever matters.
@@ -12212,5 +12507,131 @@ mod editing_key_tests {
         }
         chat.key(Key::Backspace, mods(true, false, false));
         assert_eq!(chat.picker.query, "foo ");
+    }
+}
+
+#[cfg(test)]
+mod mesh {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// Both apps' frames, over and over, until `done` or the wait runs out.
+    fn settle(a: &mut Chat, b: &mut Chat, done: impl Fn(&Chat, &Chat) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            a.poll();
+            b.poll();
+            if done(a, b) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn titled(chat: &Chat, title: &str) -> Option<DocId> {
+        chat.client
+            .app()
+            .docs()
+            .iter()
+            .find(|doc| doc.title == title)
+            .map(|doc| doc.id)
+    }
+
+    fn body(chat: &Chat, doc: DocId) -> String {
+        chat.document(doc)
+            .map(|doc| doc.body.clone())
+            .unwrap_or_default()
+    }
+
+    /// Two apps, one node, one session: what one writes the other reads —
+    /// its transcript, its title, its conversation — and writes back.
+    #[test]
+    fn a_session_in_one_app_is_the_same_session_in_the_other() {
+        let root = std::env::temp_dir().join(format!("shroom-mesh-chat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (here, there) = (root.join("here"), root.join("there"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        // One serves, the other joins the same node: a config file each,
+        // and only the address is shared between them.
+        let port = free_port();
+        std::fs::write(
+            here.join("mesh.json"),
+            format!("{{\"serve\": \"127.0.0.1:{port}\"}}"),
+        )
+        .unwrap();
+        std::fs::write(
+            there.join("mesh.json"),
+            format!("{{\"join\": \"127.0.0.1:{port}\"}}"),
+        )
+        .unwrap();
+        let mut a = Chat::open_in(here.clone());
+        let mut b = Chat::open_in(there.clone());
+        a.poll();
+        b.poll();
+
+        // What a writes, b first learns of as a session...
+        let doc = a.viewed_doc();
+        a.dispatch(Action::Rename("first session".into()));
+        a.dispatch(Action::Append("what is here?\n\n".into()));
+        assert!(
+            settle(&mut a, &mut b, |_, b| titled(b, "first session").is_some()),
+            "the session never arrived"
+        );
+        let shared = titled(&b, "first session").unwrap();
+        assert_ne!(shared, doc, "a document of its own, not a copy of ours");
+        assert!(
+            settle(&mut a, &mut b, |_, b| body(b, shared)
+                == "what is here?\n\n"),
+            "its transcript did not follow: {:?}",
+            body(&b, shared)
+        );
+
+        // ...then, word by word.
+        a.dispatch(Action::Append("an answer.\n\n".into()));
+        assert!(
+            settle(&mut a, &mut b, |_, b| body(b, shared)
+                == "what is here?\n\nan answer.\n\n"),
+            "an append did not follow: {:?}",
+            body(&b, shared)
+        );
+
+        // The conversation the model sees is the same on both sides.
+        let messages = vec![Message::user("what is here?")];
+        a.save_conversation(doc, &messages);
+        assert!(
+            settle(&mut a, &mut b, |_, b| b.load_conversation(shared).as_ref()
+                == Some(&messages)),
+            "the conversation did not follow: {:?}",
+            b.load_conversation(shared)
+        );
+
+        // And back the other way: b answers in the same session.
+        b.dispatch(Action::Select(shared));
+        b.dispatch(Action::Append("an answer from there.\n\n".into()));
+        assert!(
+            settle(&mut a, &mut b, |a, _| body(a, doc)
+                .ends_with("an answer from there.\n\n")),
+            "the answer did not come back: {:?}",
+            body(&a, doc)
+        );
+
+        // A rewind cuts both, not just the one that rewound.
+        b.dispatch(Action::Truncate(0));
+        assert!(
+            settle(&mut a, &mut b, |a, _| body(a, doc).is_empty()),
+            "a rewind did not reach the other app: {:?}",
+            body(&a, doc)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

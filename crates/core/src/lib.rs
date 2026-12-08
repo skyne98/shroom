@@ -23,11 +23,19 @@ pub enum Action {
     Next,
     Prev,
     Rename(String),
+    /// The same on a named document: a session renamed in another app, while
+    /// this one reads a different session.
+    RenameTo(DocId, String),
     /// Appends text to the selected document's body (chat transcript).
     Append(String),
+    /// The same on a named document, selected or not: a session open in
+    /// another app, whose turns arrive while the user reads this one.
+    AppendTo(DocId, String),
     /// Cuts the selected document's body back to its first `len` bytes
     /// (rewinding the chat to before a prompt).
     Truncate(usize),
+    /// The same on a named document.
+    TruncateTo(DocId, usize),
     Close(DocId),
     Quit,
 }
@@ -221,41 +229,21 @@ impl App {
             }
             Action::Next => self.step(1),
             Action::Prev => self.step(-1),
-            Action::Rename(title) => {
-                let Some(id) = self.selected else {
-                    return Vec::new();
-                };
-                let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else {
-                    return Vec::new();
-                };
-                doc.title = title;
-                let saved = doc.clone();
-                vec![Effect::Save(saved)]
-            }
-            Action::Append(text) => {
-                let Some(id) = self.selected else {
-                    return Vec::new();
-                };
-                let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) else {
-                    return Vec::new();
-                };
-                doc.body.push_str(&text);
-                let saved = doc.clone();
-                vec![Effect::Save(saved)]
-            }
-            Action::Truncate(len) => {
-                let Some(id) = self.selected else {
-                    return Vec::new();
-                };
-                let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) else {
-                    return Vec::new();
-                };
-                if len >= doc.body.len() || !doc.body.is_char_boundary(len) {
-                    return Vec::new();
-                }
-                doc.body.truncate(len);
-                vec![Effect::Save(doc.clone())]
-            }
+            Action::Rename(title) => match self.selected {
+                Some(id) => self.rename(id, title),
+                None => Vec::new(),
+            },
+            Action::RenameTo(id, title) => self.rename(id, title),
+            Action::Append(text) => match self.selected {
+                Some(id) => self.append(id, text),
+                None => Vec::new(),
+            },
+            Action::AppendTo(id, text) => self.append(id, text),
+            Action::Truncate(len) => match self.selected {
+                Some(id) => self.truncate(id, len),
+                None => Vec::new(),
+            },
+            Action::TruncateTo(id, len) => self.truncate(id, len),
             Action::Close(id) => {
                 self.docs.retain(|d| d.id != id);
                 if self.selected == Some(id) {
@@ -279,6 +267,39 @@ impl App {
             Event::Dropped(id) => self.status = format!("dropped {id}"),
             Event::Failed(err) => self.status = err,
         }
+    }
+
+    /// Names one document, and saves it.
+    fn rename(&mut self, id: DocId, title: String) -> Vec<Effect> {
+        let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) else {
+            return Vec::new();
+        };
+        doc.title = title;
+        vec![Effect::Save(doc.clone())]
+    }
+
+    /// Appends to one document, and saves it: a session's transcript grows
+    /// a turn at a time, whether the turn was typed here or arrived over the
+    /// mesh.
+    fn append(&mut self, id: DocId, text: String) -> Vec<Effect> {
+        let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) else {
+            return Vec::new();
+        };
+        doc.body.push_str(&text);
+        let saved = doc.clone();
+        vec![Effect::Save(saved)]
+    }
+
+    /// Cuts one document back to its first `len` bytes (a rewind).
+    fn truncate(&mut self, id: DocId, len: usize) -> Vec<Effect> {
+        let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) else {
+            return Vec::new();
+        };
+        if len >= doc.body.len() || !doc.body.is_char_boundary(len) {
+            return Vec::new();
+        }
+        doc.body.truncate(len);
+        vec![Effect::Save(doc.clone())]
     }
 
     /// Selection moves in list order, the same for both clients.

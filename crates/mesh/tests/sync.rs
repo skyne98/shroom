@@ -1,0 +1,186 @@
+//! Two apps, one session: what one publishes the other hears — and a device
+//! that opens the session later hears its whole state on the way in.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use shroom_backend::transcript::{self, Record};
+use shroom_mesh::{Heard, Link, Mesh, key};
+
+fn free_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("shroom-mesh-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn prompt(text: &str) -> Record {
+    Record::UserMessage {
+        author: "u".into(),
+        device: "d".into(),
+        text: text.into(),
+        images: Vec::new(),
+    }
+}
+
+/// The next thing `link` hears that this predicate wants.
+async fn hear(link: &Link, mut wanted: impl FnMut(&Heard) -> bool) -> Heard {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        while let Some(heard) = link.poll() {
+            if wanted(&heard) {
+                return heard;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing heard in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_apps_share_a_session_and_a_late_one_catches_up() {
+    let dir = temp("sync");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+    let there = Mesh::connect(addr).await.unwrap();
+    let a = Link::start(here.clone(), Vec::new());
+    let b = Link::start(there.clone(), Vec::new());
+    let session = key("dev-a", 1);
+
+    // a shares it: b hears about it, then about everything it does.
+    a.share(&session, "a session", "/project");
+    let announced = hear(&b, |heard| matches!(heard, Heard::Session { .. })).await;
+    assert!(matches!(
+        announced,
+        Heard::Session { ref key, ref title, .. } if key == &session && title == "a session"
+    ));
+
+    // b has nothing yet, so its first news is an empty transcript; the text
+    // it was written with follows.
+    a.body(&session, "hello");
+    let body = hear(
+        &b,
+        |heard| matches!(heard, Heard::Body { text, .. } if text == "hello"),
+    )
+    .await;
+    assert!(matches!(body, Heard::Body { ref text, .. } if text == "hello"));
+
+    // An append is one op on the wire and the whole text across this seam.
+    a.body(&session, "hello, world");
+    let body = hear(
+        &b,
+        |heard| matches!(heard, Heard::Body { text, .. } if text == "hello, world"),
+    )
+    .await;
+    assert!(matches!(body, Heard::Body { ref text, .. } if text == "hello, world"));
+
+    // And the other way: what b writes, a hears.
+    b.body(&session, "hello, world!");
+    let body = hear(
+        &a,
+        |heard| matches!(heard, Heard::Body { text, .. } if text == "hello, world!"),
+    )
+    .await;
+    assert!(matches!(body, Heard::Body { ref text, .. } if text == "hello, world!"));
+
+    // The conversation follows the same way.
+    let first = prompt("what is here?");
+    a.log(&session, std::slice::from_ref(&first));
+    let log = hear(&b, |heard| matches!(heard, Heard::Log { records, .. } if records == std::slice::from_ref(&first))).await;
+    let Heard::Log { records, .. } = log else {
+        unreachable!()
+    };
+    assert_eq!(records, vec![first.clone()]);
+
+    let second = prompt("and there?");
+    a.log(&session, &[first.clone(), second.clone()]);
+    let both = [first.clone(), second.clone()];
+    let log = hear(
+        &b,
+        |heard| matches!(heard, Heard::Log { records, .. } if *records == both),
+    )
+    .await;
+    let Heard::Log { records, .. } = log else {
+        unreachable!()
+    };
+    assert_eq!(records, vec![first.clone(), second.clone()]);
+
+    // A rewind says what replaced what: the log keeps what happened, and
+    // folds to the conversation.
+    a.log(&session, std::slice::from_ref(&first));
+    let log = hear(&b, |heard| {
+        matches!(heard, Heard::Log { records, .. }
+            if transcript::messages(records) == transcript::messages(std::slice::from_ref(&first))
+                && records.iter().any(|record| matches!(record, Record::Rewrite { .. })))
+    })
+    .await;
+    let Heard::Log { records, .. } = log else {
+        unreachable!()
+    };
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        transcript::messages(&records),
+        transcript::messages(std::slice::from_ref(&first))
+    );
+
+    // A device that opens the session now hears it whole, from zero.
+    let late = Link::start(there.clone(), vec![session.clone()]);
+    let body = hear(
+        &late,
+        |heard| matches!(heard, Heard::Body { text, .. } if text == "hello, world!"),
+    )
+    .await;
+    assert!(matches!(body, Heard::Body { ref text, .. } if text == "hello, world!"));
+    let log = hear(&late, |heard| matches!(heard, Heard::Log { .. })).await;
+    let Heard::Log { records, .. } = log else {
+        unreachable!()
+    };
+    assert_eq!(
+        transcript::messages(&records),
+        transcript::messages(std::slice::from_ref(&first))
+    );
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A device never hears its own words back: publishing twice before the
+/// stream caught up used to come back as a body that undid the later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_never_hears_its_own_ops_back() {
+    let dir = temp("echo");
+    let addr = free_addr();
+    let (node, mesh) = Mesh::serve(addr, &dir).await.unwrap();
+    let a = Link::start(mesh.clone(), Vec::new());
+    let session = key("dev-a", 7);
+    a.share(&session, "echo", "/project");
+    a.body(&session, "one");
+    a.body(&session, "one two");
+    // Give the stream every chance to send it back.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while let Some(heard) = a.poll() {
+        assert!(
+            !matches!(heard, Heard::Body { .. }),
+            "its own body came back: {heard:?}"
+        );
+    }
+    // And the stream has both appends, in order: anyone opening it reads
+    // exactly what this device wrote.
+    let reader = Link::start(mesh, vec![session.clone()]);
+    let body = hear(
+        &reader,
+        |heard| matches!(heard, Heard::Body { text, .. } if text == "one two"),
+    )
+    .await;
+    assert!(matches!(body, Heard::Body { ref text, .. } if text == "one two"));
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
