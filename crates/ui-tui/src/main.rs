@@ -370,6 +370,10 @@ fn notify(body: &str) {
 }
 
 fn main() -> std::io::Result<()> {
+    // `shroom tools` and `shroom <tool> …` run before the app starts.
+    if let Some(code) = shroom_ui::cli::dispatch(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     // --help and --version are clap's, and exit before anything else runs.
     let args = shroom_ui::cli::Args::parse();
     let mut chat = Chat::open();

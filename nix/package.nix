@@ -7,6 +7,7 @@
 # A change to shroom's own code reuses the first one as it is.
 {
   lib,
+  pkgs,
   craneLib,
   pkg-config,
   makeWrapper,
@@ -46,6 +47,44 @@ let
     wayland
     vulkan-loader
     libglvnd
+  ];
+
+  # The fast tools a model can reach for: the ones that measured faster than
+  # what a base system has, plus the workflow ones a coding agent uses. They
+  # go on PATH for both front ends and `shroom <name>` runs them by name.
+  bundled = with pkgs; [
+    ripgrep
+    fd
+    ast-grep
+    fselect
+    tokei
+    typos
+    hexyl
+    jaq
+    yq-go
+    fq
+    qsv
+    huniq
+    b3sum
+    sd
+    ruplacer
+    ouch
+    xcp
+    trashy
+    dust
+    procs
+    hyperfine
+    just
+    watchexec
+    delta
+    difftastic
+    jujutsu
+    cargo-nextest
+    sccache
+    nh
+    nvd
+    comma
+    nixfmt
   ];
 
   # Only what cargo reads: never the (huge) target/ of a local checkout, and
@@ -151,17 +190,23 @@ craneLib.buildPackage (
     postFixup = ''
       wrapProgram $out/bin/shroom-tui \
         --suffix PATH : ${
-          lib.makeBinPath [
-            git
-            bash
-          ]
+          lib.makeBinPath (
+            [
+              git
+              bash
+            ]
+            ++ bundled
+          )
         }
       wrapProgram $out/bin/shroom-gpui \
         --suffix PATH : ${
-          lib.makeBinPath [
-            git
-            bash
-          ]
+          lib.makeBinPath (
+            [
+              git
+              bash
+            ]
+            ++ bundled
+          )
         } \
         --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}"
     '';
@@ -170,6 +215,9 @@ craneLib.buildPackage (
     installCheckPhase = ''
       $out/bin/shroom --version | grep -Fx "shroom 0.1.0"
       $out/bin/shroom-gpui --version | grep -Fx "shroom 0.1.0"
+      $out/bin/shroom tools | grep -q "^  rg "
+      $out/bin/shroom rg --version | grep -q "^ripgrep "
+      $out/bin/shroom nextest --version | grep -q "^cargo-nextest "
     '';
 
     passthru = { inherit cargoArtifacts; };

@@ -7481,6 +7481,7 @@ dependencies = [
  "shroom-core",
  "shroom-ext",
  "shroom-harness",
+ "shroom-js",
  "shroom-mesh",
  "shroom-session",
  "syntect",

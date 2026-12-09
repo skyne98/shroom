@@ -10,6 +10,7 @@ serde = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 shroom-core = { workspace = true }
+shroom-js = { path = "../js" }
 shroom-client = { workspace = true }
 shroom-harness = { workspace = true }
 shroom-ext = { workspace = true }

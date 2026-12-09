@@ -12,7 +12,8 @@ use clap::Parser;
     name = "shroom",
     version,
     about = "A coding agent that runs programs in your working directory.",
-    long_about = None
+    long_about = None,
+    after_help = "Fast tools ship with shroom: `shroom tools` lists them, and `shroom rg -n foo` runs one."
 )]
 pub struct Args {
     /// Continue a session: the last one here, or the one with this id.
@@ -27,6 +28,12 @@ pub enum Resume {
     Last,
     /// The session with this id.
     Session(u64),
+}
+
+/// `shroom tools` and `shroom <tool> …`, before the app starts: the exit
+/// code when the arguments asked for a tool, `None` when they did not.
+pub fn dispatch(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<i32> {
+    shroom_js::bundled::dispatch(args)
 }
 
 impl Args {
@@ -58,10 +65,23 @@ mod tests {
         assert!(help.contains("--resume [<ID>]"), "{help}");
         assert!(help.contains("-h, --help"), "{help}");
         assert!(help.contains("-V, --version"), "{help}");
+        // The bundled tools are how a model reaches the fast ones.
+        assert!(help.contains("shroom tools"), "{help}");
+        assert!(help.contains("shroom rg"), "{help}");
         // A help request is clap's DisplayHelp, not a parse failure.
         let err = Args::try_parse_from(["shroom", "--help"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
         assert!(err.to_string().contains("Usage: shroom"), "{err}");
+    }
+
+    #[test]
+    fn tool_arguments_are_not_flags() {
+        use std::ffi::OsString;
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(super::dispatch(args(&["tools"])), Some(0));
+        // Anything else is the app's: clap has the last word on it.
+        assert_eq!(super::dispatch(args(&["--help"])), None);
+        assert_eq!(super::dispatch(args(&["nope"])), None);
     }
 
     #[test]
