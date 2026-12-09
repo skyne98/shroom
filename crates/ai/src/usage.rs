@@ -42,7 +42,11 @@ impl Usage {
             .map(|window| {
                 let reset = match window.resets {
                     Some(at) if at > now => {
-                        format!(" · resets in {} ({})", words(at - now), local_datetime(at))
+                        format!(
+                            " · resets in {} ({})",
+                            words(at - now),
+                            local_datetime(at, now)
+                        )
                     }
                     Some(_) => " · resets now".into(),
                     None => String::new(),
@@ -78,7 +82,7 @@ impl Usage {
             return format!(
                 "{window} · resets in {} ({})",
                 words(at - now),
-                local_datetime(at)
+                local_datetime(at, now)
             );
         }
         self.lines()
@@ -352,46 +356,85 @@ pub fn words(ms: u64) -> String {
     format!("{days} days")
 }
 
-/// Precise local date and time for a unix-ms instant: `2026-12-10 05:18`.
-pub fn local_datetime(ms: u64) -> String {
+/// Readable local date and time for a unix-ms instant:
+/// `Thu, Dec 10 at 05:18` (includes the year when it differs from `now`).
+pub fn local_datetime(ms: u64, now: u64) -> String {
     #[cfg(unix)]
     {
-        let secs = (ms / 1_000) as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
-        if !ptr.is_null() {
-            return format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}",
-                tm.tm_year + 1900,
-                tm.tm_mon + 1,
-                tm.tm_mday,
-                tm.tm_hour,
-                tm.tm_min
+        let to_tm = |t: u64| -> Option<libc::tm> {
+            let secs = (t / 1_000) as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+            (!ptr.is_null()).then_some(tm)
+        };
+        if let Some(tm) = to_tm(ms) {
+            let year = tm.tm_year + 1900;
+            let now_year = to_tm(now).map_or(year, |t| t.tm_year + 1900);
+            return format_readable(
+                tm.tm_wday as usize,
+                year as i64,
+                (tm.tm_mon + 1) as u64,
+                tm.tm_mday as u64,
+                tm.tm_hour as i64,
+                tm.tm_min as i64,
+                year != now_year,
             );
         }
     }
-    format!("{} UTC", utc_datetime(ms))
+    format!("{} UTC", utc_datetime(ms, now))
 }
 
-/// Civil UTC date and time for a unix-ms instant: `2026-12-10 04:18`.
-fn utc_datetime(ms: u64) -> String {
-    let secs = (ms / 1_000) as i64;
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+/// Civil UTC date and time for a unix-ms instant: `Fri, Jan 31 at 14:03`.
+fn utc_datetime(ms: u64, now: u64) -> String {
+    let split = |t: u64| {
+        let secs = (t / 1_000) as i64;
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let hour = sod / 3_600;
+        let minute = (sod % 3_600) / 60;
+        // 1970-01-01 was Thursday (4 with Sunday = 0).
+        let wday = (days + 4).rem_euclid(7) as usize;
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(month <= 2);
+        (wday, year, month, day, hour, minute)
+    };
+    let (wday, year, month, day, hour, minute) = split(ms);
+    let (_, now_year, _, _, _, _) = split(now);
+    format_readable(wday, year, month, day, hour, minute, year != now_year)
+}
+
+fn format_readable(
+    wday: usize,
+    year: i64,
+    month: u64,
+    day: u64,
+    hour: i64,
+    minute: i64,
+    show_year: bool,
+) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let day_name = DAYS.get(wday).copied().unwrap_or("?");
+    let mon_name = MONTHS
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("?");
+    if show_year {
+        format!("{day_name}, {mon_name} {day}, {year} at {hour:02}:{minute:02}")
+    } else {
+        format!("{day_name}, {mon_name} {day} at {hour:02}:{minute:02}")
+    }
 }
 
 fn now_ms() -> u64 {
@@ -427,15 +470,20 @@ mod tests {
 
     #[test]
     fn reset_lines_and_headline_include_precise_date_and_time() {
-        assert_eq!(utc_datetime(1_738_332_180_000), "2025-01-31 14:03");
-        assert_eq!(utc_datetime(1_772_323_200_000), "2026-03-01 00:00");
-        let future = now_ms() + 2 * 3_600_000 + 15 * 60_000;
-        let expected_at = local_datetime(future);
+        assert_eq!(
+            utc_datetime(1_738_332_180_000, 1_738_000_000_000),
+            "Fri, Jan 31 at 14:03"
+        );
+        assert_eq!(
+            utc_datetime(1_772_323_200_000, 1_738_000_000_000),
+            "Sun, Mar 1, 2026 at 00:00"
+        );
+        let now = now_ms();
+        let future = now + 2 * 3_600_000 + 15 * 60_000;
+        let expected_at = local_datetime(future, now);
         assert!(
-            expected_at.len() >= 16
-                && expected_at.as_bytes()[4] == b'-'
-                && expected_at.as_bytes()[13] == b':',
-            "YYYY-MM-DD HH:MM shape: {expected_at}"
+            expected_at.contains(" at ") && expected_at.contains(':'),
+            "readable date/time shape: {expected_at}"
         );
         let usage = Usage {
             provider: "google".into(),
