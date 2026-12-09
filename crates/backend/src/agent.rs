@@ -304,7 +304,7 @@ impl Agent {
         Self {
             provider: std::sync::Arc::new(shroom_ai::Client::new()),
             model,
-            system: SYSTEM.replace("{TOOLS}", shroom_js::TOOLS),
+            system: SYSTEM.replace("{TOOLS}", shroom_js::bundled::prompt()),
             max_tokens: None,
             effort: None,
             cwd: std::sync::Mutex::new(
@@ -1551,6 +1551,13 @@ mod tests {
                 .system
                 .contains("not how to\nreach another directory for one call"),
             "and that it is not a way to run one command elsewhere"
+        );
+        // The bundled tools come with a table of what to prefer over the
+        // classic commands, so a model reaches for them on its own.
+        assert!(agent.system.contains("grep → rg"), "the instead-of table");
+        assert!(
+            agent.system.contains("cargo test → cargo nextest"),
+            "and the cargo one"
         );
         assert!(!agent.system.contains("{TOOLS}"));
     }

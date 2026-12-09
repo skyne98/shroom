@@ -45,9 +45,6 @@ sh(cmd, {cwd?, timeout?, input?}) -> {code, out, err}  bash -c; never throws on 
                                              stdin (else it has none);
                                              out/err lose trailing whitespace, and past 10000 chars their middle
                                              is cut (marked): not a byte-exact copy to write back
-Fast tools ship with shroom and are on PATH (`shroom tools` lists them): `rg` for grep, `fd` for find,
-`jaq` for jq, `qsv` for CSV, `huniq` for `sort -u`, `b3sum` for checksums, `sd` for sed, `ouch` for
-archives; prefer them over the classic ones.
 console.log(...)                             add a line to the output
 Every call starts immediately and runs concurrently: await only where you need the value.
 Calls you never await still finish before the program ends; their failures are reported.

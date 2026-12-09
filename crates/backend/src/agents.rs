@@ -692,7 +692,10 @@ fn default_title(task: &str) -> String {
 
 /// The system prompt every subagent shares, byte for byte.
 pub fn child_system() -> String {
-    format!("{}{CHILD}", SYSTEM.replace("{TOOLS}", shroom_js::TOOLS))
+    format!(
+        "{}{CHILD}",
+        SYSTEM.replace("{TOOLS}", shroom_js::bundled::prompt())
+    )
 }
 
 /// A subagent's first message: its mode, then the task.
