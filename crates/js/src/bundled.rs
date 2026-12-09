@@ -127,7 +127,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "trashy",
-        binary: "trashy",
+        binary: "trash",
         prefix: &[],
         summary: "rm that moves to the trash",
     },

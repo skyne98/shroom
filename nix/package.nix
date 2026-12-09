@@ -189,25 +189,11 @@ craneLib.buildPackage (
     # /run/opengl-driver on NixOS.
     postFixup = ''
       wrapProgram $out/bin/shroom-tui \
-        --suffix PATH : ${
-          lib.makeBinPath (
-            [
-              git
-              bash
-            ]
-            ++ bundled
-          )
-        }
+        --prefix PATH : ${lib.makeBinPath bundled} \
+        --suffix PATH : ${lib.makeBinPath [ git bash ]}
       wrapProgram $out/bin/shroom-gpui \
-        --suffix PATH : ${
-          lib.makeBinPath (
-            [
-              git
-              bash
-            ]
-            ++ bundled
-          )
-        } \
+        --prefix PATH : ${lib.makeBinPath bundled} \
+        --suffix PATH : ${lib.makeBinPath [ git bash ]} \
         --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}"
     '';
 

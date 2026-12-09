@@ -10,6 +10,7 @@ use clap::Parser;
 #[derive(Parser, Clone, Debug, Default)]
 #[command(
     name = "shroom",
+    bin_name = "shroom",
     version,
     about = "A coding agent that runs programs in your working directory.",
     long_about = None,
