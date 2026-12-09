@@ -89,6 +89,55 @@ async fn a_turn_calls_js_over_mcp_and_returns_the_answer() {
     );
 
     assert!(result.is_ok(), "run failed: {:?}", result.err());
+
+    // The call agy made over MCP is in the session's history with its result,
+    // as if the model had asked for it: the run wrote it in, so whoever reads
+    // the session next (another model, a reload) sees what ran.
+    let (call, arguments) = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|content| match content {
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } if name == "js" => Some((id.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("the call agy made is in the history");
+    assert!(
+        arguments.to_string().contains("6*7"),
+        "with what it ran: {arguments}"
+    );
+    let answered = messages
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("its result follows the call");
+    assert_eq!(answered.tool_call_id.as_deref(), Some(call.as_str()));
+    assert!(
+        answered.text().contains("42"),
+        "and the program's output: {answered:?}"
+    );
+
+    // And a reload keeps it: written to the session's log and read back, the
+    // call and its result are still there.
+    let reloaded = shroom_backend::transcript::messages(&shroom_backend::transcript::parse(
+        &shroom_backend::transcript::write(&messages),
+    ));
+    assert!(
+        reloaded
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|content| matches!(content, Content::ToolCall { name, .. } if name == "js")),
+        "the log keeps the call: {reloaded:?}"
+    );
+    assert!(
+        reloaded
+            .iter()
+            .any(|message| message.role == Role::Tool && message.text().contains("42")),
+        "and its result: {reloaded:?}"
+    );
+
     let answer = messages
         .iter()
         .rev()
@@ -109,5 +158,58 @@ async fn a_turn_calls_js_over_mcp_and_returns_the_answer() {
     assert!(
         log_text.contains("js result"),
         "agy got js output over MCP: {log_text:?}"
+    );
+}
+
+/// The calls written into the history are agy's own work, which it already
+/// knows: the next turn on the lane sends only what it has not seen.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn the_next_turn_sends_only_what_agy_has_not_seen() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-next-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+
+    let cancel = CancellationToken::new();
+    let (js, bound) = JsTool::new(cancel.clone());
+    let model = Model::agy("gemini-4-neon-high").with_agy(
+        "next-turn-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js),
+    );
+    let agent = Arc::new(Agent::new(model).cache_key("next-turn-test"));
+    let _ = bound.set(agent.clone());
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let mut messages = vec![user("use js to multiply six by seven")];
+    let first = agent.run(&mut messages, &tx, &cancel).await;
+    messages.push(user("now just answer"));
+    let second = agent.run(&mut messages, &tx, &cancel).await;
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("next-turn-test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "{:?} {:?} log {log_text:?}",
+        first.err(),
+        second.err()
+    );
+    assert_eq!(
+        log_text.matches("session/new").count(),
+        1,
+        "one session for the chat: {log_text:?}"
+    );
+    assert!(
+        !log_text.contains("history"),
+        "the second turn replayed what agy already had: {log_text:?}"
     );
 }

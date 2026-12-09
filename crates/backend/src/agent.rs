@@ -191,6 +191,32 @@ pub struct Agent {
     /// app can save a run's work as it goes (the main agent; subagents' runs
     /// live in their own records).
     pub checkpoints: bool,
+    /// The calls the provider ran itself during the model call in flight (agy
+    /// keeps the conversation and calls shroom's tool over MCP), waiting for
+    /// the run to write them into the history: nowhere else knows them.
+    mcp: std::sync::Mutex<Vec<McpCall>>,
+}
+
+/// One program the provider ran itself over MCP: what it asked for, and what
+/// came back. Written into the history as a normal tool call and result, so
+/// the session keeps it whoever reads it next.
+struct McpCall {
+    id: String,
+    name: String,
+    arguments: Value,
+    result: String,
+    /// The images the program showed: the history carries them as the user
+    /// message that follows the results, like a native call's.
+    images: Vec<shroom_ai::Image>,
+}
+
+/// An id for a call the provider named its own way: the history pairs the call
+/// with its result by it, so it is unique across the process, and across the
+/// sessions one process keeps.
+fn mcp_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("mcp-{n}")
 }
 
 /// Steering queue shared between an [`Agent`] run and whoever steers it.
@@ -299,6 +325,7 @@ impl Agent {
             turn: std::sync::Mutex::new(None),
             images: std::env::temp_dir().join("shroom-images"),
             checkpoints: false,
+            mcp: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -449,12 +476,42 @@ impl Agent {
             cost.total += reply.cost.total;
             send(updates, Update::Usage(usage));
 
-            let message = reply.message;
-            messages.push(message.clone());
+            let mut message = reply.message;
             let calls: Vec<(String, String, Value)> = message
                 .tool_calls()
                 .map(|(id, name, arguments)| (id.to_string(), name.to_string(), arguments.clone()))
                 .collect();
+            // What the provider ran itself (agy's MCP calls, see `js`) is not
+            // in its reply, and the session has to keep it: the run writes the
+            // calls into the reply and their results after it, as if the model
+            // had asked here. Read before the loop below, which runs only what
+            // the reply asked for.
+            let ran = self
+                .mcp
+                .lock()
+                .map(|mut calls| std::mem::take(&mut *calls))
+                .unwrap_or_default();
+            for call in &ran {
+                message.content.push(Content::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+            }
+            messages.push(message.clone());
+            let mut shown = Vec::new();
+            for call in &ran {
+                messages.push(Message::tool(call.id.clone(), call.result.clone()));
+                shown.extend(call.images.clone());
+            }
+            if !shown.is_empty() {
+                messages.push(shroom_ai::image::user_message(SHOWN, shown));
+            }
+            if !ran.is_empty() {
+                // The lane's session made these calls itself: it has seen
+                // them, so the next turn sends only what comes after.
+                shroom_ai::agy::mark_seen(&self.model, messages).await;
+            }
             // A steering message that arrived meanwhile keeps the run going.
             if calls.is_empty() && !self.steer(messages, updates) {
                 return Ok(Run {
@@ -946,6 +1003,20 @@ impl Agent {
                     image.placeholder(offset + 1, &format!("it could not be read ({why})"))
                 )),
             }
+        }
+        // agy keeps the conversation and runs the tool itself, so this call
+        // and its result exist nowhere else: the run writes them into the
+        // history after the model call (see `run`). A call made after the
+        // turn ended has no history to join and is left out.
+        let inside_turn = self.turn.lock().map(|turn| turn.is_some()).unwrap_or(false);
+        if inside_turn && let Ok(mut calls) = self.mcp.lock() {
+            calls.push(McpCall {
+                id: mcp_id(),
+                name: "js".into(),
+                arguments: arguments.clone(),
+                result: text.clone(),
+                images: ran.images.clone(),
+            });
         }
         ToolResult {
             text,

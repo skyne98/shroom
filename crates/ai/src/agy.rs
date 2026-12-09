@@ -585,6 +585,26 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
     })
 }
 
+/// What the lane has been given. A run writes the calls the provider ran
+/// itself into the history after its reply (see `Agent::run` in the backend:
+/// agy calls shroom's tool over MCP, and those calls belong in the session).
+/// Those are agy's own work, so its session has seen them: the next turn must
+/// not send them back as a transcript. Called after such a turn, with the
+/// history it left.
+pub async fn mark_seen(model: &Model, messages: &[Message]) {
+    let Some(lane) = &model.agy_lane else {
+        return;
+    };
+    let key = format!("{lane}{KEY_SEP}{}", model.agy_model_id());
+    let Some(slot) = LANES.lock().ok().and_then(|lanes| lanes.get(&key).cloned()) else {
+        return;
+    };
+    let mut slot = slot.lock().await;
+    if let Some(lane) = slot.as_mut() {
+        lane.seen = Some(Seen::of(messages));
+    }
+}
+
 /// The prompt for one turn: the messages from `start` on, which agy has not
 /// seen. The trailing user messages are the turn itself (text and images);
 /// anything before them (another model's turns, a stopped turn's partial
@@ -1077,8 +1097,24 @@ impl Seen {
         if messages.len() < self.count || fingerprint(&messages[..self.count]) != self.hash {
             return None;
         }
-        let answered = self.reply.is_some() && messages.get(self.count) == self.reply.as_ref();
+        let answered = messages
+            .get(self.count)
+            .is_some_and(|message| self.said(message));
         Some(self.count + usize::from(answered))
+    }
+
+    /// Whether `message` is this lane's answer. The caller may have written
+    /// the calls the provider ran itself into the reply it kept (agy calls
+    /// shroom's tool over MCP, and those belong in the session), so the answer
+    /// counts when the reply so far is the start of it: only what came after
+    /// differs, and agy already knows the calls it made.
+    fn said(&self, message: &Message) -> bool {
+        let Some(reply) = &self.reply else {
+            return false;
+        };
+        message.role == reply.role
+            && reply.content.len() <= message.content.len()
+            && message.content[..reply.content.len()] == reply.content[..]
     }
 }
 
