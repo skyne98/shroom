@@ -58,11 +58,19 @@ def prompt(rid, params):
         open(die_marker, "w").close()
         os._exit(3)
     reply = "stub model " + model[0]
+    usage = {"inputTokens": 10, "outputTokens": 5}
     if "use long js" in text:
         res = mcp_call("js", {"title": "stub", "code": "let n = 0; for (let i = 0; i < 2000000000; i++) { n += i } return 'done ' + n"})
         got = res.get("result", {}).get("content", [{}])[0].get("text", "")
         log("long js result " + got[:80])
         reply = "stale long " + got if cancelled.is_set() else "stub long " + got
+    elif "use slow js" in text:
+        out({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {"sessionUpdate": "tool_call", "toolCallId": "t-slow", "name": "mcp_shroom_js"}}})
+        res = mcp_call("js", {"title": "slow", "code": "const r = await sh('sleep 2'); return 'slept ' + r.code"})
+        got = res.get("result", {}).get("content", [{}])[0].get("text", "")
+        log("slow js result " + got[:80])
+        reply = "stub slow " + got
+        usage = {"inputTokens": 10, "outputTokens": 5, "thoughtTokens": 3, "cachedReadTokens": 100}
     elif "use failing js" in text:
         res = mcp_call("js", {"title": "stub", "code": "throw new Error('nope')"})
         log("failing js isError " + str(res.get("result", {}).get("isError")))
@@ -82,7 +90,7 @@ def prompt(rid, params):
     update(reply)
     stop = "cancelled" if cancelled.is_set() else "end_turn"
     cancelled.clear()
-    out({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop, "usage": {"inputTokens": 10, "outputTokens": 5}}})
+    out({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop, "usage": usage}})
 
 for line in sys.stdin:
     msg = json.loads(line)

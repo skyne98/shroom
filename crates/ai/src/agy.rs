@@ -128,8 +128,10 @@ pub fn update(params: &Value) -> Update {
     }
 }
 
-/// Token usage from a `session/prompt` result. agy counts cached reads and
-/// writes apart from input, and thinking separately from output.
+/// Token usage from a `session/prompt` result. agy reports cached reads and
+/// writes separately from `inputTokens`, and thinking separately from
+/// `outputTokens`; shroom's [`Usage::input`] is total prompt tokens (cached
+/// included), matching genai.
 pub fn prompt_usage(result: &Value) -> Usage {
     let number = |key: &str| {
         result
@@ -138,11 +140,13 @@ pub fn prompt_usage(result: &Value) -> Usage {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     };
+    let cache_read = number("cachedReadTokens");
+    let cache_write = number("cachedWriteTokens");
     Usage {
-        input: number("inputTokens"),
+        input: number("inputTokens") + cache_read + cache_write,
         output: number("outputTokens") + number("thoughtTokens"),
-        cache_read: number("cachedReadTokens"),
-        cache_write: number("cachedWriteTokens"),
+        cache_read,
+        cache_write,
     }
 }
 
@@ -436,12 +440,22 @@ mod tests {
         assert_eq!(
             usage,
             Usage {
-                input: 100,
+                input: 157,
                 output: 25,
                 cache_read: 50,
                 cache_write: 7
             }
         );
+        // Heavy cache reuse: cachedReadTokens dwarfs uncached inputTokens, yet
+        // total input always covers cache_read so cache share stays <= 100%.
+        let cached = prompt_usage(&json!({
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 3413, "outputTokens": 118, "thoughtTokens": 394,
+                      "cachedReadTokens": 106025}
+        }));
+        assert_eq!(cached.input, 109438);
+        assert_eq!(cached.cache_read, 106025);
+        assert_eq!(cached.output, 512);
         assert_eq!(prompt_stop(&result), StopReason::EndTurn);
         assert_eq!(
             prompt_stop(&json!({"stopReason": "max_tokens"})),

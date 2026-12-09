@@ -467,3 +467,76 @@ async fn a_failed_program_is_an_mcp_error() {
         "agy was told the program failed: {log_text:?}"
     );
 }
+
+/// A slow MCP js program running past the stream's idle timeout must not
+/// cancel or retry the turn, and agy's reported usage must include cached
+/// prompt tokens in `Usage::input`.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn a_slow_mcp_program_does_not_trip_idle_timeout_and_counts_cached_input() {
+    struct ResetIdle;
+    impl Drop for ResetIdle {
+        fn drop(&mut self) {
+            // SAFETY: serialized by lock() with the other PATH/env tests.
+            unsafe { std::env::remove_var("SHROOM_IDLE_SECS") };
+        }
+    }
+
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+        std::env::set_var("SHROOM_IDLE_SECS", "1");
+    }
+    let _reset = ResetIdle;
+
+    let cancel = CancellationToken::new();
+    let (js, bound) = JsTool::new(cancel.clone());
+    let model = Model::agy("gemini-4-neon-high").with_agy(
+        "slow-mcp-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js),
+    );
+    let agent = Arc::new(Agent::new(model).cache_key("slow-mcp-test"));
+    let _ = bound.set(agent.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let mut messages = vec![user("use slow js")];
+    let run = agent.run(&mut messages, &tx, &cancel).await;
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("slow-mcp-test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut retried = false;
+    while let Ok(update) = rx.try_recv() {
+        if matches!(update, Update::Retry { .. }) {
+            retried = true;
+        }
+    }
+    let run = run.expect("slow MCP program should finish without stalling");
+    assert!(!retried, "must not retry while MCP tool is running");
+    assert!(
+        !log_text.contains("cancel"),
+        "agy must not receive session/cancel: {log_text:?}"
+    );
+    assert_eq!(
+        log_text.matches("prompt use slow js").count(),
+        1,
+        "prompt sent once: {log_text:?}"
+    );
+    assert!(
+        reply_text(&messages).contains("slept 0"),
+        "slow program output reached reply: {messages:?}"
+    );
+    assert_eq!(
+        run.usage.input, 110,
+        "Usage::input includes cachedReadTokens (10 + 100)"
+    );
+    assert_eq!(run.usage.cache_read, 100);
+    assert_eq!(run.usage.output, 8, "outputTokens (5) + thoughtTokens (3)");
+}

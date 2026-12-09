@@ -286,8 +286,14 @@ impl Session {
                         }
                         // shroom's own tool calls show up as program rows
                         // from the tool server's side; agy's built-in tools
-                        // are refused by the hook before they run.
-                        Frame::ToolCall { .. } | Frame::None => {}
+                        // are refused by the hook before they run. Still
+                        // yield ToolCallStart so the caller's idle timer sees
+                        // activity when the model emits no text/thinking
+                        // between tool calls.
+                        Frame::ToolCall { .. } => {
+                            yield Ok(Event::ToolCallStart { index: 0 });
+                        }
+                        Frame::None => {}
                     }
                     continue;
                 }

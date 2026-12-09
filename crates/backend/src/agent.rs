@@ -195,6 +195,10 @@ pub struct Agent {
     /// keeps the conversation and calls shroom's tool over MCP), waiting for
     /// the run to write them into the history: nowhere else knows them.
     mcp: std::sync::Mutex<Vec<McpCall>>,
+    /// Number of in-flight MCP tool calls (`Agent::js`). While > 0, `agy` is
+    /// blocked waiting for shroom itself, so the stream's idle timeout pauses
+    /// and restarts fresh once all MCP calls return.
+    mcp_active: tokio::sync::watch::Sender<usize>,
 }
 
 /// One program the provider ran itself over MCP: what it asked for, and what
@@ -291,6 +295,23 @@ impl Drop for Serving<'_> {
     }
 }
 
+/// Counts one in-flight MCP tool call (`Agent::js`) until dropped, so the
+/// stream's idle timeout pauses while shroom is running a tool for `agy`.
+struct McpActive<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl<'a> McpActive<'a> {
+    fn enter(counter: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        counter.send_modify(|n| *n += 1);
+        Self(counter)
+    }
+}
+
+impl Drop for McpActive<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 /// One finished model call.
 struct Reply {
     message: Message,
@@ -326,6 +347,7 @@ impl Agent {
             images: std::env::temp_dir().join("shroom-images"),
             checkpoints: false,
             mcp: std::sync::Mutex::new(Vec::new()),
+            mcp_active: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -773,13 +795,30 @@ impl Agent {
         let _serving = Serving::new(&self.turn, updates);
         let mut stream = self.provider.stream(&self.model, context);
         let idle = idle();
+        let mut mcp_active = self.mcp_active.subscribe();
         // Tool-call arguments as they stream, for the "writing" row.
         let mut drafts: Vec<String> = Vec::new();
         let mut drafted = (None, 0);
         loop {
-            let next = tokio::select! {
-                () = cancel.cancelled() => return Err(cancelled()),
-                next = tokio::time::timeout(idle, stream.next()) => next,
+            let next = loop {
+                if *mcp_active.borrow_and_update() > 0 {
+                    // shroom is running an MCP tool call for agy; agy stays
+                    // quiet on stdout until it finishes, so pause the idle
+                    // timeout until the last call returns.
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        next = stream.next() => break Ok(next),
+                        Ok(()) = mcp_active.changed() => continue,
+                    }
+                } else {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        next = tokio::time::timeout(idle, stream.next()) => break next,
+                        // An MCP tool call started (or ran quickly and
+                        // finished): pause or restart the idle deadline.
+                        Ok(()) = mcp_active.changed() => continue,
+                    }
+                }
             };
             let event = match next {
                 Err(_) => {
@@ -988,6 +1027,7 @@ impl Agent {
         updates: &UnboundedSender<Update>,
         cancel: &CancellationToken,
     ) -> ToolResult {
+        let _active = McpActive::enter(&self.mcp_active);
         let ran = self.program("js", arguments, updates, cancel).await;
         if !ran.images.is_empty() {
             send(updates, Update::Shown(ran.images.clone()));
