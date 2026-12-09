@@ -368,6 +368,9 @@ struct Job {
     /// The session's checkpoint folder and this prompt's mark: the files
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
+    /// Persistent HOME for this session's agy process (`<project>/agy/<doc>`),
+    /// so restarts and idle evictions resume via `session/resume`.
+    agy_home: PathBuf,
     /// What the plugins add to the `js` tool, with the docs that teach it.
     plugins: Option<(Arc<dyn shroom_harness::js::Host>, String)>,
 }
@@ -599,6 +602,7 @@ impl Worker {
                     inbox: steer,
                     catalog,
                     checkpoint: (marks, mark),
+                    agy_home,
                     plugins,
                 } = job;
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -636,12 +640,14 @@ impl Worker {
                 // model, so the handler is created first and bound after.
                 let (js, bound) = shroom_harness::engine::JsTool::new(cancel.clone());
                 let model = if model.is_agy() {
-                    model.with_agy(
-                        shroom_harness::engine::agents::chat_lane(&doc.to_string()),
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                        shroom_harness::engine::js_mcp_tools(),
-                        Arc::new(js),
-                    )
+                    model
+                        .with_agy(
+                            shroom_harness::engine::agents::chat_lane(&doc.to_string()),
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                            shroom_harness::engine::js_mcp_tools(),
+                            Arc::new(js),
+                        )
+                        .with_agy_home(agy_home)
                 } else {
                     model
                 };
@@ -1364,7 +1370,7 @@ fn serialize(segments: &[Segment]) -> String {
                 }
             }
             Segment::Thinking(text) => {
-                for line in text.trim().lines() {
+                for line in text.trim().lines().filter(|line| !line.trim().is_empty()) {
                     out.push_str(&format!("{}{line}\n", crate::THINK));
                 }
             }
@@ -5937,6 +5943,7 @@ impl Chat {
             mesh.docs.remove(&key);
         }
         let _ = std::fs::remove_file(self.model_path(id));
+        let _ = std::fs::remove_dir_all(self.project.join("agy").join(id.to_string()));
         // ponytail: subagents still running keep going and may save once
         // more; stop them through the worker if that ever matters.
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
@@ -6667,6 +6674,7 @@ impl Chat {
             inbox: inbox.clone(),
             catalog: self.catalog.clone(),
             checkpoint: (self.checkpoints(doc), mark),
+            agy_home: self.project.join("agy").join(doc.to_string()),
             plugins,
         };
         if self.worker.jobs.send(job).is_err() {

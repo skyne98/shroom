@@ -135,6 +135,13 @@ fn stamp(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// Stops and reaps any open `agy` child processes right before `exec`ing a new
+/// shroom binary, so no defunct zombies or ephemeral temp homes survive the
+/// restart (persistent session homes stay on disk for `session/resume`).
+pub fn before_restart() {
+    shroom_harness::ai::agy::close_all();
+}
+
 /// The command line for the new binary: ours, without what `--resume` said,
 /// and with this session.
 pub fn restart_args(args: &[OsString], session: u64) -> Vec<OsString> {

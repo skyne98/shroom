@@ -2288,6 +2288,7 @@ fn restart_into(binary: &std::path::Path, session: Option<u64>) {
         Some(id) => shroom_ui::update::restart_args(&ours, id),
         None => ours,
     };
+    shroom_ui::update::before_restart();
     let _ = std::io::stdout().flush();
     let err = std::process::Command::new(binary).args(&args).exec();
     eprintln!("shroom: cannot start {}: {err}", binary.display());

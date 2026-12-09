@@ -59,7 +59,15 @@ def prompt(rid, params):
         os._exit(3)
     reply = "stub model " + model[0]
     usage = {"inputTokens": 10, "outputTokens": 5}
-    if "use long js" in text:
+    if "use two js then long" in text:
+        res1 = mcp_call("js", {"title": "first", "code": "return 6*7"})
+        got1 = res1.get("result", {}).get("content", [{}])[0].get("text", "")
+        log("first js result " + got1[:80])
+        res2 = mcp_call("js", {"title": "second", "code": "let n = 0; for (let i = 0; i < 2000000000; i++) { n += i } return 'done ' + n"})
+        got2 = res2.get("result", {}).get("content", [{}])[0].get("text", "")
+        log("second js result " + got2[:80])
+        reply = "stale two " + got2 if cancelled.is_set() else "stub two " + got1
+    elif "use long js" in text:
         res = mcp_call("js", {"title": "stub", "code": "let n = 0; for (let i = 0; i < 2000000000; i++) { n += i } return 'done ' + n"})
         got = res.get("result", {}).get("content", [{}])[0].get("text", "")
         log("long js result " + got[:80])
@@ -118,6 +126,15 @@ for line in sys.stdin:
             mcp["auth"] = next(h["value"] for h in s.get("headers", []) if h["name"] == "Authorization")
         log("session/new servers=%d" % len(servers))
         out({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": session}})
+    elif method == "session/resume":
+        servers = params.get("mcpServers", [])
+        if servers:
+            s = servers[0]
+            mcp["url"] = s["url"]
+            mcp["auth"] = next(h["value"] for h in s.get("headers", []) if h["name"] == "Authorization")
+        sid = params.get("sessionId", session)
+        log("session/resume %s servers=%d" % (sid, len(servers)))
+        out({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/prompt":
         threading.Thread(target=prompt, args=(rid, params), daemon=True).start()
     else:

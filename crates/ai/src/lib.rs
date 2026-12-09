@@ -556,6 +556,10 @@ pub struct Model {
     /// The agy session this model's turns share, kept across turns (one
     /// per chat, one per subagent). None: every call gets its own session.
     pub agy_lane: Option<String>,
+    /// Persistent HOME for the lane's agy process. When set, agy's session DB
+    /// survives shroom restarts and is resumed via `session/resume` so the
+    /// prompt cache stays warm without replaying `<conversation_so_far>`.
+    pub agy_home: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for Model {
@@ -585,6 +589,7 @@ impl Model {
             agy_tools: Vec::new(),
             agy_handler: None,
             agy_lane: None,
+            agy_home: None,
         }
     }
 
@@ -602,6 +607,7 @@ impl Model {
             agy_tools: Vec::new(),
             agy_handler: None,
             agy_lane: None,
+            agy_home: None,
             ..Self::any(AdapterKind::Anthropic, id)
         }
     }
@@ -650,6 +656,13 @@ impl Model {
         self
     }
 
+    /// Persistent HOME directory for this lane's agy session, enabling
+    /// `session/resume` across shroom restarts and idle evictions.
+    pub fn with_agy_home(mut self, home: std::path::PathBuf) -> Self {
+        self.agy_home = Some(home);
+        self
+    }
+
     pub fn ollama(id: impl Into<String>) -> Self {
         Self::any(AdapterKind::Ollama, id)
     }
@@ -678,6 +691,7 @@ impl Model {
             agy_tools: Vec::new(),
             agy_handler: None,
             agy_lane: None,
+            agy_home: None,
         }
     }
 
@@ -706,6 +720,7 @@ impl Model {
             agy_tools: Vec::new(),
             agy_handler: None,
             agy_lane: None,
+            agy_home: None,
         }
     }
 
@@ -1277,6 +1292,7 @@ impl Accum {
             agy_tools: Vec::new(),
             agy_handler: None,
             agy_lane: None,
+            agy_home: None,
         }
         .cost(self.usage);
         events.push(Event::Done {

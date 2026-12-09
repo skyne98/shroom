@@ -208,9 +208,8 @@ impl Session {
         .map(|_| ())
     }
 
-    /// Initializes agy and opens a session in cwd whose only tools are the
-    /// MCP server mcp (see agy::mcp_server). Returns the session id.
-    pub async fn open(&self, cwd: &Path, mcp: Value) -> Result<String, Error> {
+    /// Initializes the ACP connection.
+    async fn initialize(&self) -> Result<(), Error> {
         self.call(
             "initialize",
             json!({
@@ -219,7 +218,14 @@ impl Session {
                 "clientInfo": {"name": "shroom", "version": env!("CARGO_PKG_VERSION")},
             }),
         )
-        .await?;
+        .await
+        .map(|_| ())
+    }
+
+    /// Initializes agy and opens a session in cwd whose only tools are the
+    /// MCP server mcp (see agy::mcp_server). Returns the session id.
+    pub async fn open(&self, cwd: &Path, mcp: Value) -> Result<String, Error> {
+        self.initialize().await?;
         let result = self
             .call(
                 "session/new",
@@ -231,6 +237,42 @@ impl Session {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| Error::new(Kind::Other, "agy gave no session id"))
+    }
+
+    /// Initializes agy and resumes an existing session in cwd with the current
+    /// MCP server attached, keeping its conversation DB and prompt cache.
+    pub async fn resume(&self, cwd: &Path, session_id: &str, mcp: Value) -> Result<String, Error> {
+        self.initialize().await?;
+        let result = self
+            .call(
+                "session/resume",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": cwd.to_string_lossy().into_owned(),
+                    "mcpServers": [mcp],
+                }),
+            )
+            .await?;
+        Ok(result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_string())
+    }
+
+    /// Kills and reaps agy synchronously (used before exec-restarting shroom
+    /// so no defunct zombie child survives the exec).
+    pub(crate) fn kill_and_reap(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.start_kill();
+            for _ in 0..50 {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     /// Sends one session/prompt with these content blocks and yields shroom

@@ -199,11 +199,17 @@ pub struct Agent {
     /// blocked waiting for shroom itself, so the stream's idle timeout pauses
     /// and restarts fresh once all MCP calls return.
     mcp_active: tokio::sync::watch::Sender<usize>,
+    /// Conversation prefix before the current model call, for periodic
+    /// mid-run checkpoints during long `agy` MCP turns.
+    mcp_base: std::sync::Mutex<Option<Vec<Message>>>,
+    /// When the last mid-run MCP checkpoint was emitted (throttles disk fsyncs).
+    mcp_checkpointed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// One program the provider ran itself over MCP: what it asked for, and what
 /// came back. Written into the history as a normal tool call and result, so
 /// the session keeps it whoever reads it next.
+#[derive(Clone)]
 struct McpCall {
     id: String,
     name: String,
@@ -312,6 +318,59 @@ impl Drop for McpActive<'_> {
     }
 }
 
+/// Minimum interval between mid-run MCP checkpoints (the first call checkpoints
+/// immediately, and final/cancelled turns always persist all calls).
+const MCP_CHECKPOINT_EVERY: Duration = Duration::from_secs(15);
+
+/// Holds the base conversation snapshot for mid-run MCP checkpoints until dropped.
+struct CheckpointBase<'a>(&'a std::sync::Mutex<Option<Vec<Message>>>);
+
+impl<'a> CheckpointBase<'a> {
+    fn new(
+        base: &'a std::sync::Mutex<Option<Vec<Message>>>,
+        last: &std::sync::Mutex<Option<std::time::Instant>>,
+        messages: &[Message],
+    ) -> Self {
+        if let Ok(mut slot) = base.lock() {
+            *slot = Some(messages.to_vec());
+        }
+        if let Ok(mut slot) = last.lock() {
+            *slot = None;
+        }
+        Self(base)
+    }
+}
+
+impl Drop for CheckpointBase<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Appends completed MCP calls to `assistant`, pushes `assistant` and each
+/// tool result (plus any shown images) to `messages`, and returns `assistant`.
+fn append_mcp(messages: &mut Vec<Message>, mut assistant: Message, ran: &[McpCall]) -> Message {
+    for call in ran {
+        assistant.content.push(Content::ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        });
+    }
+    messages.push(assistant.clone());
+    let mut shown = Vec::new();
+    for call in ran {
+        messages.push(Message::tool(call.id.clone(), call.result.clone()));
+        shown.extend(call.images.clone());
+    }
+    if !shown.is_empty() {
+        messages.push(shroom_ai::image::user_message(SHOWN, shown));
+    }
+    assistant
+}
+
 /// One finished model call.
 struct Reply {
     message: Message,
@@ -322,10 +381,16 @@ struct Reply {
 
 impl Agent {
     pub fn new(model: Model) -> Self {
+        let mut system = SYSTEM.replace("{TOOLS}", shroom_js::bundled::prompt());
+        if model.is_agy() {
+            system.push_str(
+                "\nEach js call over MCP times out after 180s; keep individual calls under ~150s (for longer commands, use a shorter {timeout} or poll background jobs with jobs.wait(id, {timeout: 120000})).",
+            );
+        }
         Self {
             provider: std::sync::Arc::new(shroom_ai::Client::new()),
             model,
-            system: SYSTEM.replace("{TOOLS}", shroom_js::bundled::prompt()),
+            system,
             max_tokens: None,
             effort: None,
             cwd: std::sync::Mutex::new(
@@ -348,6 +413,8 @@ impl Agent {
             checkpoints: false,
             mcp: std::sync::Mutex::new(Vec::new()),
             mcp_active: tokio::sync::watch::channel(0).0,
+            mcp_base: std::sync::Mutex::new(None),
+            mcp_checkpointed: std::sync::Mutex::new(None),
         }
     }
 
@@ -488,7 +555,24 @@ impl Agent {
         let mut idle = 0;
         loop {
             turns += 1;
-            let reply = self.call(messages, updates, cancel).await?;
+            let reply = match self.call(messages, updates, cancel).await {
+                Ok(reply) => reply,
+                Err(err) => {
+                    // A stopped or failed agy turn may have already completed
+                    // MCP calls: keep them in the history and sync the lane's
+                    // seen prefix so neither history nor prompt cache is lost.
+                    let ran = self
+                        .mcp
+                        .lock()
+                        .map(|mut calls| std::mem::take(&mut *calls))
+                        .unwrap_or_default();
+                    if !ran.is_empty() {
+                        append_mcp(messages, Message::assistant(Vec::new()), &ran);
+                        shroom_ai::agy::mark_seen(&self.model, messages).await;
+                    }
+                    return Err(err);
+                }
+            };
             usage.input += reply.usage.input;
             usage.output += reply.usage.output;
             usage.cache_read += reply.usage.cache_read;
@@ -498,7 +582,7 @@ impl Agent {
             cost.total += reply.cost.total;
             send(updates, Update::Usage(usage));
 
-            let mut message = reply.message;
+            let message = reply.message;
             let calls: Vec<(String, String, Value)> = message
                 .tool_calls()
                 .map(|(id, name, arguments)| (id.to_string(), name.to_string(), arguments.clone()))
@@ -513,22 +597,7 @@ impl Agent {
                 .lock()
                 .map(|mut calls| std::mem::take(&mut *calls))
                 .unwrap_or_default();
-            for call in &ran {
-                message.content.push(Content::ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                });
-            }
-            messages.push(message.clone());
-            let mut shown = Vec::new();
-            for call in &ran {
-                messages.push(Message::tool(call.id.clone(), call.result.clone()));
-                shown.extend(call.images.clone());
-            }
-            if !shown.is_empty() {
-                messages.push(shroom_ai::image::user_message(SHOWN, shown));
-            }
+            let message = append_mcp(messages, message, &ran);
             if !ran.is_empty() {
                 // The lane's session made these calls itself: it has seen
                 // them, so the next turn sends only what comes after.
@@ -724,6 +793,9 @@ impl Agent {
         self.fit(messages, updates).await;
         // Over the per-request image limits: the oldest become placeholders.
         shroom_ai::image::fit(messages);
+        let _checkpoint_base = self
+            .checkpoints
+            .then(|| CheckpointBase::new(&self.mcp_base, &self.mcp_checkpointed, messages));
         let mut context = self.request(messages);
         let mut attempt = 0;
         let mut overflows = 0;
@@ -1057,6 +1129,26 @@ impl Agent {
                 result: text.clone(),
                 images: ran.images.clone(),
             });
+            if self.checkpoints {
+                let due = self
+                    .mcp_checkpointed
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut last| match *last {
+                        Some(at) if at.elapsed() < MCP_CHECKPOINT_EVERY => false,
+                        _ => {
+                            *last = Some(std::time::Instant::now());
+                            true
+                        }
+                    });
+                if due
+                    && let Some(mut snapshot) =
+                        self.mcp_base.lock().ok().and_then(|base| base.clone())
+                {
+                    append_mcp(&mut snapshot, Message::assistant(Vec::new()), &calls);
+                    send(updates, Update::Checkpoint(snapshot));
+                }
+            }
         }
         ToolResult {
             text,

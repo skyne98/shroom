@@ -15,7 +15,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::agy_mcp::{self, Server, ToolHandler, ToolResult};
 use crate::agy_session::{self, Session};
@@ -526,9 +528,11 @@ mod tests {
 }
 
 /// Streams one turn. A model with a lane (`Model::agy_lane`) keeps one agy
-/// session per lane and model across turns, and sends only what agy has not
-/// seen yet; a model without one gets a session for this call alone. A
-/// fresh session is given the whole conversation (see [`prompt_blocks`]).
+/// session across turns and Gemini model switches (calling `session/set_model`
+/// in place instead of opening a cold session), and sends only what agy has
+/// not seen yet. When `Model::agy_home` is set, agy's HOME and lane state are
+/// persisted so restarts and idle evictions resume the same session via
+/// `session/resume` instead of replaying `<conversation_so_far>`.
 pub fn stream(model: &Model, ctx: &Context) -> EventStream {
     let ctx = ctx.clone();
     let cwd = if model.agy_cwd.as_os_str().is_empty() {
@@ -542,11 +546,8 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
         .clone()
         .unwrap_or_else(|| Arc::new(NoTools));
     let id = model.agy_model_id();
-    // One session per lane and model: switching models opens a new one.
-    let key = model
-        .agy_lane
-        .as_ref()
-        .map(|lane| format!("{lane}{KEY_SEP}{id}"));
+    let key = model.agy_lane.clone();
+    let persistent_home = model.agy_home.clone();
     Box::pin(async_stream::stream! {
         let slot = match &key {
             Some(key) => slot(key),
@@ -556,18 +557,70 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
         // The conversation changed under the lane (compacted, rewritten):
         // agy's copy is stale, so a fresh session gets the new one.
         if slot.as_ref().is_some_and(|lane| lane.unseen(&ctx.messages).is_none()) {
+            if let Some(home) = persistent_home.as_deref() {
+                clear_saved(home);
+            }
             *slot = None;
         }
         if slot.is_none() {
-            match open_lane(&cwd, &id, tools, handler.clone()).await {
-                Ok(lane) => *slot = Some(lane),
-                Err(err) => {
-                    yield Err(err);
-                    return;
+            // Try resuming a persisted agy session first so the server-side
+            // prompt cache stays warm across restarts and idle evictions.
+            let resumed = match persistent_home.as_deref().and_then(|home| {
+                let saved = load_saved(home)?;
+                saved.seen.unseen(&ctx.messages)?;
+                Some((home, saved))
+            }) {
+                Some((home, saved)) => {
+                    resume_lane(
+                        &cwd,
+                        &id,
+                        tools.clone(),
+                        handler.clone(),
+                        home,
+                        &saved.session_id,
+                        saved.seen,
+                    )
+                    .await
+                    .ok()
+                }
+                None => None,
+            };
+            match resumed {
+                Some(lane) => *slot = Some(lane),
+                None => {
+                    if let Some(home) = persistent_home.as_deref() {
+                        clear_saved(home);
+                    }
+                    match open_lane_in(
+                        &cwd,
+                        &id,
+                        tools,
+                        handler.clone(),
+                        persistent_home.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(lane) => *slot = Some(lane),
+                        Err(err) => {
+                            yield Err(err);
+                            return;
+                        }
+                    }
                 }
             }
         }
         let lane = slot.as_mut().expect("lane opened above");
+        // Switching between Gemini models / effort levels stays on the same
+        // agy session via session/set_model instead of spawning a cold one.
+        if lane.model != id {
+            if let Err(err) = lane.session.set_model(&lane.session_id, &id).await {
+                *slot = None;
+                yield Err(err);
+                return;
+            }
+            lane.model = id.clone();
+            lane.persist();
+        }
         // This turn's calls run on this turn's handler: its agent and its
         // cancel token, not the first turn's.
         lane.tools.point_at(handler);
@@ -580,16 +633,30 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
         let blocks = prompt_blocks(&ctx, start);
         // Sent is seen, even if the turn is stopped before agy answers.
         lane.seen = Some(Seen::of(&ctx.messages));
+        lane.persist();
         let mut events = lane.session.clone().prompt(lane.session_id.clone(), blocks);
         while let Some(event) = events.next().await {
             match &event {
                 // A failed turn leaves agy dead or in an unknown state. Drop
                 // the lane before the error leaves: the caller may stop
-                // reading here, and the retry must open a fresh lane.
-                Err(_) => *slot = None,
+                // reading here, and the retry must reopen. If the very first
+                // turn after a resume failed, drop the saved state too so the
+                // retry opens a clean session instead of looping on a bad DB.
+                Err(_) => {
+                    if let Some(dead) = slot.take()
+                        && dead.resumed
+                        && let Some(home) = dead.home.persistent_path()
+                    {
+                        clear_saved(home);
+                    }
+                }
                 Ok(Event::Done { message, .. }) => {
-                    if let Some(Lane { seen: Some(seen), .. }) = slot.as_mut() {
-                        seen.reply = Some(message.clone());
+                    if let Some(lane) = slot.as_mut() {
+                        lane.resumed = false;
+                        if let Some(seen) = lane.seen.as_mut() {
+                            seen.reply = Some(message.clone());
+                        }
+                        lane.persist();
                     }
                 }
                 Ok(_) => {}
@@ -609,23 +676,26 @@ pub async fn mark_seen(model: &Model, messages: &[Message]) {
     let Some(lane) = &model.agy_lane else {
         return;
     };
-    let key = format!("{lane}{KEY_SEP}{}", model.agy_model_id());
-    let Some(slot) = LANES.lock().ok().and_then(|lanes| lanes.get(&key).cloned()) else {
+    let Some(slot) = LANES.lock().ok().and_then(|lanes| lanes.get(lane).cloned()) else {
         return;
     };
     let mut slot = slot.lock().await;
     if let Some(lane) = slot.as_mut() {
         lane.seen = Some(Seen::of(messages));
+        lane.persist();
     }
 }
 
 /// The prompt for one turn: the messages from `start` on, which agy has not
 /// seen. The trailing user messages are the turn itself (text and images);
 /// anything before them (another model's turns, a stopped turn's partial
-/// reply) goes first as a transcript. A fresh session (`start` 0) also gets
-/// shroom's system prompt: agy has its own, which knows nothing of shroom.
+/// reply) goes first as a bounded transcript (newest kept, oldest dropped so
+/// agy never truncates the user's actual request off the end). A fresh
+/// session (`start` 0) also gets shroom's system prompt: agy has its own,
+/// which knows nothing of shroom.
 pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
-    let new = &ctx.messages[start.min(ctx.messages.len())..];
+    let start = start.min(ctx.messages.len());
+    let new = &ctx.messages[start..];
     let (history, turn) = new.split_at(turn_start(new));
     let mut text = String::new();
     if start == 0
@@ -640,13 +710,58 @@ pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
         ));
     }
     // Images are numbered across the conversation, as the other providers see them.
-    let mut number = crate::image::numbered(&ctx.messages[..start.min(ctx.messages.len())]).count();
+    let mut number = crate::image::numbered(&ctx.messages[..start]).count();
     if !history.is_empty() {
-        text.push_str("<conversation_so_far>\n");
+        let turn_bytes: usize = turn
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|content| match content {
+                Content::Text { text } => text.len() + 1,
+                Content::Image(_) => 64,
+                Content::Thinking { .. } | Content::ToolCall { .. } => 0,
+            })
+            .sum();
+        let reserved = text.len() + turn_bytes + 128;
+        let budget = PROMPT_HISTORY_BYTES.min(MAX_USER_INPUT_BYTES.saturating_sub(reserved));
+        // Precompute each history message's starting image index so omitted
+        // earlier messages still advance image numbers accurately.
+        let mut starts = Vec::with_capacity(history.len());
         for message in history {
-            transcript(message, &mut number, &mut text);
+            starts.push(number);
+            number += message
+                .content
+                .iter()
+                .filter(|c| matches!(c, Content::Image(_)))
+                .count();
         }
-        text.push_str("</conversation_so_far>\n\n");
+        let mut kept_rev: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut omitted = 0usize;
+        for (idx, message) in history.iter().enumerate().rev() {
+            let mut img = starts[idx];
+            let mut entry = String::new();
+            transcript(message, &mut img, &mut entry);
+            if entry.is_empty() {
+                continue;
+            }
+            if used + entry.len() <= budget {
+                used += entry.len();
+                kept_rev.push(entry);
+            } else {
+                omitted = idx + 1;
+                break;
+            }
+        }
+        if !kept_rev.is_empty() || omitted > 0 {
+            text.push_str("<conversation_so_far>\n");
+            if omitted > 0 {
+                text.push_str(&format!("…({omitted} earlier messages omitted)…\n"));
+            }
+            for entry in kept_rev.into_iter().rev() {
+                text.push_str(&entry);
+            }
+            text.push_str("</conversation_so_far>\n\n");
+        }
     }
     let mut blocks = Vec::new();
     for message in turn {
@@ -692,8 +807,18 @@ fn turn_start(messages: &[Message]) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-/// Longest piece of one message a transcript keeps.
-const TRANSCRIPT_CHARS: usize = 4000;
+/// Longest piece of one user/assistant text message a transcript keeps.
+const TRANSCRIPT_CHARS: usize = 4_000;
+/// Longest piece of one historical tool call or tool result a transcript keeps.
+const TOOL_TRANSCRIPT_CHARS: usize = 600;
+/// Maximum byte budget for `<conversation_so_far>` when seeding a fresh agy
+/// session: keeps total `step 0` well below agy's ~190 KB `USER_INPUT`
+/// truncation limit and under its ~49 KB compaction `# User Requests` cap.
+const PROMPT_HISTORY_BYTES: usize = 40_000;
+/// Safety ceiling for total text in one agy `USER_INPUT` prompt (agy truncates
+/// from the tail around ~190 KB, which would otherwise chop off the user's
+/// latest request).
+const MAX_USER_INPUT_BYTES: usize = 160_000;
 
 /// One message as a transcript line or two; thinking is left out.
 fn transcript(message: &Message, number: &mut usize, out: &mut String) {
@@ -702,15 +827,23 @@ fn transcript(message: &Message, number: &mut usize, out: &mut String) {
         Role::Assistant => "assistant",
         Role::Tool => "tool result",
     };
+    let text_limit = if message.role == Role::Tool {
+        TOOL_TRANSCRIPT_CHARS
+    } else {
+        TRANSCRIPT_CHARS
+    };
     for content in &message.content {
         let line = match content {
             Content::Text { text } if !text.trim().is_empty() => {
-                format!("{who}: {}", clip(text.trim()))
+                format!("{who}: {}", clip(text.trim(), text_limit))
             }
             Content::ToolCall {
                 name, arguments, ..
             } => {
-                format!("assistant called {name}: {}", clip(&arguments.to_string()))
+                format!(
+                    "assistant called {name}: {}",
+                    clip(&arguments.to_string(), TOOL_TRANSCRIPT_CHARS)
+                )
             }
             Content::Image(image) => {
                 *number += 1;
@@ -723,11 +856,11 @@ fn transcript(message: &Message, number: &mut usize, out: &mut String) {
     }
 }
 
-fn clip(text: &str) -> String {
-    if text.chars().count() <= TRANSCRIPT_CHARS {
+fn clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
         return text.to_string();
     }
-    let head: String = text.chars().take(TRANSCRIPT_CHARS).collect();
+    let head: String = text.chars().take(max_chars).collect();
     format!("{head} …(cut)")
 }
 
@@ -885,17 +1018,16 @@ mod lane_tests {
         {
             let mut lanes = LANES.lock().unwrap();
             for key in ["close-a", "close-a/agent-a1", "close-ab", "close-b"] {
-                lanes.insert(format!("{key}{KEY_SEP}m"), Slot::default());
+                lanes.insert(key.to_string(), Slot::default());
             }
         }
         close("close-a");
         let lanes = LANES.lock().unwrap();
-        let left: Vec<&str> = lanes
+        let mut left: Vec<&str> = lanes
             .keys()
             .filter(|key| key.starts_with("close-"))
-            .map(|key| key.split(KEY_SEP).next().unwrap())
+            .map(String::as_str)
             .collect();
-        let mut left = left;
         left.sort();
         assert_eq!(left, vec!["close-ab", "close-b"]);
     }
@@ -907,6 +1039,103 @@ mod lane_tests {
         let router = Router(std::sync::RwLock::new(None));
         let result = router.call("js", json!({})).await;
         assert!(result.is_error && result.text.contains("no turn"));
+    }
+
+    #[test]
+    fn long_history_keeps_newest_messages_and_never_truncates_the_turn() {
+        let mut messages = Vec::new();
+        for i in 0..80 {
+            messages.push(Message::user(format!(
+                "old-user-{i:03} {}",
+                "a".repeat(800)
+            )));
+            messages.push(Message::assistant(vec![Content::Text {
+                text: format!("old-assistant-{i:03} {}", "b".repeat(800)),
+            }]));
+        }
+        messages.push(Message::user("final critical request"));
+        let ctx = ctx(Some("be shroom"), messages);
+        let blocks = prompt_blocks(&ctx, 0);
+        let text = texts(&blocks).join("\n");
+        assert!(
+            text.len() < MAX_USER_INPUT_BYTES,
+            "stays well below agy's ~190 KB USER_INPUT cap: {} bytes",
+            text.len()
+        );
+        assert!(text.starts_with("<shroom_instructions>\nbe shroom\n</shroom_instructions>"));
+        assert!(
+            text.contains("earlier messages omitted"),
+            "notes omitted prefix: {}",
+            &text[..text.len().min(400)]
+        );
+        assert!(
+            !text.contains("old-user-000"),
+            "oldest messages are dropped first"
+        );
+        assert!(
+            text.contains("old-assistant-079"),
+            "newest history messages are kept"
+        );
+        assert!(
+            text.ends_with("final critical request"),
+            "the user's latest prompt always survives intact"
+        );
+    }
+
+    #[test]
+    fn omitted_history_preserves_image_numbering_and_clips_tools_tightly() {
+        let dir = std::env::temp_dir().join(format!("shroom-agy-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"png").unwrap();
+        let img = crate::Image {
+            path: path.clone(),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            original: None,
+            name: "shot.png".into(),
+            file: None,
+        };
+        let mut messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::Text {
+                    text: format!("first {}", "x".repeat(2000)),
+                },
+                Content::Image(img.clone()),
+            ],
+            tool_call_id: None,
+        }];
+        for i in 0..40 {
+            messages.push(Message::assistant(vec![Content::Text {
+                text: format!("reply-{i:02} {}", "y".repeat(1500)),
+            }]));
+        }
+        messages.push(Message::tool("c1", "z".repeat(3000)));
+        messages.push(Message {
+            role: Role::User,
+            content: vec![
+                Content::Text {
+                    text: "look at this second image".into(),
+                },
+                Content::Image(img),
+            ],
+            tool_call_id: None,
+        });
+        let blocks = prompt_blocks(&ctx(None, messages), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = texts(&blocks).join("\n");
+        assert!(
+            text.contains("[Image #2]"),
+            "omitted image #1 still advances image #2: {text}"
+        );
+        // The tool result was clipped around TOOL_TRANSCRIPT_CHARS, not 3000.
+        assert!(text.contains("…(cut)"), "long tool result clipped");
+        assert!(
+            !text.contains(&"z".repeat(TOOL_TRANSCRIPT_CHARS + 50)),
+            "tool result stayed within TOOL_TRANSCRIPT_CHARS"
+        );
     }
 }
 
@@ -1090,10 +1319,10 @@ impl ToolHandler for NoTools {
 
 /// How much of the conversation a session has been given: the first
 /// `count` messages, which hash to `hash`, and its answer to them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Seen {
     count: usize,
-    hash: u64,
+    hash: String,
     reply: Option<Message>,
 }
 
@@ -1132,13 +1361,47 @@ impl Seen {
     }
 }
 
-fn fingerprint(messages: &[Message]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    serde_json::to_string(messages)
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    hasher.finish()
+/// Stable across restarts and compiler upgrades (SHA-256 hex of serialized messages).
+fn fingerprint(messages: &[Message]) -> String {
+    let json = serde_json::to_string(messages).unwrap_or_default();
+    let digest = Sha256::digest(json.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Persisted state beside a lane's persistent agy HOME, enabling
+/// `session/resume` across shroom restarts and idle evictions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedLane {
+    session_id: String,
+    model: String,
+    seen: Seen,
+}
+
+const LANE_STATE_FILE: &str = "shroom-lane.json";
+
+fn load_saved(home: &Path) -> Option<SavedLane> {
+    let bytes = std::fs::read(home.join(LANE_STATE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_saved(home: &Path, saved: &SavedLane) {
+    let Ok(bytes) = serde_json::to_vec(saved) else {
+        return;
+    };
+    let tmp = home.join("shroom-lane.json.tmp");
+    let dst = home.join(LANE_STATE_FILE);
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+    }
+}
+
+fn clear_saved(home: &Path) {
+    let _ = std::fs::remove_file(home.join(LANE_STATE_FILE));
 }
 
 /// One conversation's agy: the process, its session, and the tool server it
@@ -1146,14 +1409,18 @@ fn fingerprint(messages: &[Message]) -> u64 {
 pub struct Lane {
     session: Arc<Session>,
     session_id: String,
+    /// Model currently selected on this agy session (`session/set_model`).
+    model: String,
     /// Whose calls the server answers: re-pointed at every turn.
     pub tools: Arc<Router>,
     /// What the session has been given; None for a new one.
     seen: Option<Seen>,
+    /// True right after `session/resume`, until one turn succeeds cleanly.
+    resumed: bool,
     /// The last turn, for closing lanes nobody uses.
     used: Instant,
     _server: Server,
-    _home: HomeDir,
+    home: HomeDir,
 }
 
 impl Lane {
@@ -1177,19 +1444,34 @@ impl Lane {
             .as_ref()
             .map_or(Some(0), |seen| seen.unseen(messages))
     }
+
+    /// Saves `session_id`, `model`, and `seen` into a persistent HOME so the
+    /// next shroom process can resume this exact agy session.
+    fn persist(&self) {
+        let (Some(dir), Some(seen)) = (self.home.persistent_path(), &self.seen) else {
+            return;
+        };
+        write_saved(
+            dir,
+            &SavedLane {
+                session_id: self.session_id.clone(),
+                model: self.model.clone(),
+                seen: seen.clone(),
+            },
+        );
+    }
 }
 
 /// One lane, filled on its first turn.
 type Slot = Arc<tokio::sync::Mutex<Option<Lane>>>;
 
-/// Lanes by `<lane><KEY_SEP><model>`.
+/// Lanes by lane name (one session per chat or subagent; switching Gemini
+/// models updates the session in-place via `session/set_model`).
 static LANES: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Default::default);
 
-/// Between the lane name and the model id in a LANES key.
-const KEY_SEP: char = '\u{1f}';
-
 /// A lane unused this long is closed: each holds an agy process (hundreds of
-/// MB). The next turn opens a fresh one and gives it the conversation.
+/// MB). With a persistent home, the next turn resumes the same agy session via
+/// `session/resume`; without one, it opens a fresh session.
 const LANE_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// The slot for key; on the way, lanes idle past LANE_IDLE are closed and
@@ -1223,9 +1505,8 @@ fn slot(key: &str) -> Slot {
     slot
 }
 
-/// Closes `lane` (every model's session in it) and the lanes under it,
-/// named `<lane>/...`. A turn still running keeps its session until it
-/// ends. The next turn on a closed lane opens a fresh session.
+/// Closes `lane` and the lanes under it, named `<lane>/...`. A turn still
+/// running keeps its session until it ends.
 pub fn close(lane: &str) {
     let under = format!("{lane}/");
     let closed: Vec<Slot> = {
@@ -1234,10 +1515,7 @@ pub fn close(lane: &str) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keys: Vec<String> = lanes
             .keys()
-            .filter(|key| {
-                let name = key.split(KEY_SEP).next().unwrap_or_default();
-                name == lane || name.starts_with(&under)
-            })
+            .filter(|key| key.as_str() == lane || key.starts_with(&under))
             .cloned()
             .collect();
         keys.iter().filter_map(|key| lanes.remove(key)).collect()
@@ -1245,7 +1523,44 @@ pub fn close(lane: &str) {
     drop(closed);
 }
 
-/// The open lanes' keys, for tests.
+/// Closes, kills, and reaps every open agy lane (called right before
+/// exec-restarting shroom so no defunct agy zombies or temp homes are left
+/// behind; persistent homes stay on disk ready for `session/resume`).
+pub fn close_all() {
+    let closed: Vec<Slot> = {
+        let mut lanes = LANES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lanes.drain().map(|(_, slot)| slot).collect()
+    };
+    for slot in closed {
+        if let Ok(mut guard) = slot.try_lock()
+            && let Some(lane) = guard.take()
+        {
+            lane.session.kill_and_reap();
+            drop(lane);
+        }
+    }
+}
+
+/// PID of any currently open agy lane, so `/usage` can query an already-running
+/// agy process's quota port without spawning a fresh one.
+pub(crate) fn any_pid() -> Option<u32> {
+    let lanes = LANES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for slot in lanes.values() {
+        if let Ok(guard) = slot.try_lock()
+            && let Some(lane) = guard.as_ref()
+            && lane.pid() != 0
+        {
+            return Some(lane.pid());
+        }
+    }
+    None
+}
+
+/// The open lanes' keys (with current model id), for tests.
 #[doc(hidden)]
 pub fn open_lanes() -> Vec<String> {
     let lanes = LANES
@@ -1253,8 +1568,10 @@ pub fn open_lanes() -> Vec<String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut keys: Vec<String> = lanes
         .iter()
-        .filter(|(_, slot)| slot.try_lock().map_or(true, |lane| lane.is_some()))
-        .map(|(key, _)| key.replace(KEY_SEP, " "))
+        .filter_map(|(key, slot)| match slot.try_lock() {
+            Ok(guard) => guard.as_ref().map(|lane| format!("{key} {}", lane.model)),
+            Err(_) => Some(format!("{key} ")),
+        })
         .collect();
     keys.sort();
     keys
@@ -1267,10 +1584,14 @@ fn scratch() -> PathBuf {
     dir
 }
 
-/// A private HOME for one agy process, removed when the lane drops.
-pub struct HomeDir(PathBuf);
+/// A private HOME for one agy process: `Temp` is removed when the lane drops,
+/// `Persistent` stays on disk so restarts can `session/resume` the same DB.
+pub enum HomeDir {
+    Temp(PathBuf),
+    Persistent(PathBuf),
+}
 
-/// Names a HomeDir: `shroom-agy-<pid>-<nanos>`.
+/// Names a temp HomeDir: `shroom-agy-<pid>-<nanos>`.
 const HOME_PREFIX: &str = "shroom-agy-";
 
 impl HomeDir {
@@ -1284,17 +1605,38 @@ impl HomeDir {
         let path =
             std::env::temp_dir().join(format!("{HOME_PREFIX}{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&path)?;
-        Ok(Self(path))
+        Ok(Self::Temp(path))
+    }
+
+    fn for_lane(persistent: Option<&Path>) -> std::io::Result<Self> {
+        match persistent {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                Ok(Self::Persistent(dir.to_path_buf()))
+            }
+            None => Self::new(),
+        }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        match self {
+            Self::Temp(path) | Self::Persistent(path) => path,
+        }
+    }
+
+    fn persistent_path(&self) -> Option<&Path> {
+        match self {
+            Self::Persistent(path) => Some(path),
+            Self::Temp(_) => None,
+        }
     }
 }
 
 impl Drop for HomeDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Self::Temp(path) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -1333,15 +1675,27 @@ pub fn js_tools(description: &str, schema: Value) -> Vec<Value> {
     agy_mcp::tool_list("js", description, schema)
 }
 
-/// Starts a lane in cwd: stages agy's home, serves the tools through handler,
-/// starts agy, and opens its session with the tool server attached.
+/// Starts a lane in cwd with an ephemeral HOME: stages agy's home, serves the
+/// tools through handler, starts agy, and opens its session with the tool
+/// server attached.
 pub async fn open_lane(
     cwd: &Path,
     model: &str,
     tools: Vec<Value>,
     handler: Arc<dyn ToolHandler>,
 ) -> Result<Lane, Error> {
-    let home = HomeDir::new().map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
+    open_lane_in(cwd, model, tools, handler, None).await
+}
+
+async fn open_lane_in(
+    cwd: &Path,
+    model: &str,
+    tools: Vec<Value>,
+    handler: Arc<dyn ToolHandler>,
+    persistent: Option<&Path>,
+) -> Result<Lane, Error> {
+    let home = HomeDir::for_lane(persistent)
+        .map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
     agy_session::stage_home(home.path())
         .map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
     let router = Arc::new(Router::new(handler));
@@ -1356,11 +1710,48 @@ pub async fn open_lane(
     Ok(Lane {
         session,
         session_id,
+        model: model.to_string(),
         tools: router,
         seen: None,
+        resumed: false,
         used: Instant::now(),
         _server: server,
-        _home: home,
+        home,
+    })
+}
+
+async fn resume_lane(
+    cwd: &Path,
+    model: &str,
+    tools: Vec<Value>,
+    handler: Arc<dyn ToolHandler>,
+    persistent: &Path,
+    session_id: &str,
+    seen: Seen,
+) -> Result<Lane, Error> {
+    let home = HomeDir::for_lane(Some(persistent))
+        .map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
+    agy_session::stage_home(home.path())
+        .map_err(|err| Error::new(Kind::Other, format!("agy home: {err}")))?;
+    let router = Arc::new(Router::new(handler));
+    let server = agy_mcp::serve(tools, router.clone())
+        .await
+        .map_err(|err| Error::new(Kind::Other, format!("tool server: {err}")))?;
+    let session = Arc::new(Session::start(home.path()).await?);
+    let session_id = session
+        .resume(cwd, session_id, mcp_server(&server.url(), &server.token))
+        .await?;
+    session.set_model(&session_id, model).await?;
+    Ok(Lane {
+        session,
+        session_id,
+        model: model.to_string(),
+        tools: router,
+        seen: Some(seen),
+        resumed: true,
+        used: Instant::now(),
+        _server: server,
+        home,
     })
 }
 

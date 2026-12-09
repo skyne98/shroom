@@ -540,3 +540,249 @@ async fn a_slow_mcp_program_does_not_trip_idle_timeout_and_counts_cached_input()
     assert_eq!(run.usage.cache_read, 100);
     assert_eq!(run.usage.output, 8, "outputTokens (5) + thoughtTokens (3)");
 }
+
+/// Switching Gemini models / effort levels stays on the same agy session via
+/// `session/set_model` instead of spawning a cold session and replaying history.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn switching_gemini_models_reuses_the_same_agy_session() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let cancel = CancellationToken::new();
+
+    let (js1, bound1) = JsTool::new(cancel.clone());
+    let model1 = Model::agy("gemini-4-neon-high").with_agy(
+        "switch-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js1),
+    );
+    let agent1 = Arc::new(Agent::new(model1).cache_key("switch-test"));
+    let _ = bound1.set(agent1.clone());
+    let mut messages = vec![user("turn one")];
+    agent1
+        .run(&mut messages, &tx, &cancel)
+        .await
+        .expect("turn 1");
+
+    // Switch to another Gemini model on the same lane.
+    let (js2, bound2) = JsTool::new(cancel.clone());
+    let model2 = Model::agy("gemini-3.8-flash-low").with_agy(
+        "switch-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js2),
+    );
+    let agent2 = Arc::new(Agent::new(model2).cache_key("switch-test"));
+    let _ = bound2.set(agent2.clone());
+    messages.push(user("turn two on flash"));
+    agent2
+        .run(&mut messages, &tx, &cancel)
+        .await
+        .expect("turn 2");
+
+    let answer = reply_text(&messages);
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("switch-test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        log_text.matches("session/new").count(),
+        1,
+        "model switch reused the existing agy session: {log_text:?}"
+    );
+    assert!(
+        log_text.contains("set_model gemini-3.8-flash-low"),
+        "switched model in place: {log_text:?}"
+    );
+    assert!(
+        answer.contains("gemini-3.8-flash-low"),
+        "turn 2 ran on the new model: {answer:?}"
+    );
+    assert!(
+        !log_text.contains("history"),
+        "turn 2 did not replay conversation_so_far: {log_text:?}"
+    );
+}
+
+/// A lane with a persistent `agy_home` survives `close_all()` (simulating a
+/// shroom restart or idle eviction) by calling `session/resume` without
+/// replaying `<conversation_so_far>` or `<shroom_instructions>`.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn persistent_agy_home_resumes_across_close_without_replaying_history() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("agy-home");
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let cancel = CancellationToken::new();
+
+    let (js1, bound1) = JsTool::new(cancel.clone());
+    let model1 = Model::agy("gemini-4-neon-high")
+        .with_agy(
+            "resume-test",
+            dir.clone(),
+            shroom_backend::js_mcp_tools(),
+            Arc::new(js1),
+        )
+        .with_agy_home(home.clone());
+    let agent1 = Arc::new(Agent::new(model1).cache_key("resume-test"));
+    let _ = bound1.set(agent1.clone());
+    let mut messages = vec![user("use js to multiply")];
+    agent1
+        .run(&mut messages, &tx, &cancel)
+        .await
+        .expect("turn 1");
+
+    // Simulate shroom restart: kill and drop every open agy process.
+    shroom_ai::agy::close_all();
+    assert!(
+        home.join("shroom-lane.json").exists(),
+        "persistent home kept saved lane state across close_all"
+    );
+
+    let (js2, bound2) = JsTool::new(cancel.clone());
+    let model2 = Model::agy("gemini-4-neon-high")
+        .with_agy(
+            "resume-test",
+            dir.clone(),
+            shroom_backend::js_mcp_tools(),
+            Arc::new(js2),
+        )
+        .with_agy_home(home.clone());
+    let agent2 = Arc::new(Agent::new(model2).cache_key("resume-test"));
+    let _ = bound2.set(agent2.clone());
+    messages.push(user("after restart"));
+    agent2
+        .run(&mut messages, &tx, &cancel)
+        .await
+        .expect("turn 2");
+
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close_all();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        log_text.matches("session/new").count(),
+        1,
+        "only the first turn opened a new session: {log_text:?}"
+    );
+    assert_eq!(
+        log_text.matches("session/resume stub-session").count(),
+        1,
+        "second turn resumed the persisted session: {log_text:?}"
+    );
+    assert_eq!(
+        log_text.matches("instructions").count(),
+        1,
+        "instructions sent once, not replayed on resume: {log_text:?}"
+    );
+    assert!(
+        !log_text.contains("history"),
+        "resumed turn did not replay conversation_so_far: {log_text:?}"
+    );
+}
+
+/// Stopping a long agy turn mid-run still checkpoints and persists every MCP
+/// tool call that finished before the stop, and syncs the lane so the next
+/// turn sends only the new prompt.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // the process-wide PATH guard
+async fn cancelled_agy_turn_persists_completed_mcp_calls_and_checkpoints() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("shroom-agy-cancel-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stub_on_path(&dir);
+    let log = dir.join("stub.log");
+    unsafe {
+        std::env::set_var("SHROOM_STUB_LOG", &log);
+        std::env::remove_var("SHROOM_STUB_DIE_ONCE");
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+    let cancel1 = CancellationToken::new();
+    let (js1, bound1) = JsTool::new(cancel1.clone());
+    let model1 = Model::agy("gemini-4-neon-high").with_agy(
+        "cancel-mcp-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js1),
+    );
+    let agent1 = Arc::new(
+        Agent::new(model1)
+            .cache_key("cancel-mcp-test")
+            .checkpoints(),
+    );
+    let _ = bound1.set(agent1.clone());
+    let stopper = cancel1.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        stopper.cancel();
+    });
+    let mut messages = vec![user("use two js then long")];
+    let stopped = agent1.run(&mut messages, &tx, &cancel1).await;
+    assert!(stopped.is_err(), "turn was stopped during second js call");
+
+    let mut checkpoints = 0usize;
+    while let Ok(update) = rx.try_recv() {
+        if let Update::Checkpoint(saved) = update
+            && saved
+                .iter()
+                .any(|m| m.role == Role::Tool && m.text().contains("42"))
+        {
+            checkpoints += 1;
+        }
+    }
+    assert!(
+        checkpoints >= 1,
+        "first completed MCP call emitted a checkpoint before cancel"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.role == Role::Tool && m.text().contains("42")),
+        "completed MCP call survived cancellation in messages: {messages:?}"
+    );
+
+    // Next turn on the same lane sends only the new prompt (no replay).
+    let cancel2 = CancellationToken::new();
+    let (js2, bound2) = JsTool::new(cancel2.clone());
+    let model2 = Model::agy("gemini-4-neon-high").with_agy(
+        "cancel-mcp-test",
+        dir.clone(),
+        shroom_backend::js_mcp_tools(),
+        Arc::new(js2),
+    );
+    let agent2 = Arc::new(Agent::new(model2).cache_key("cancel-mcp-test"));
+    let _ = bound2.set(agent2.clone());
+    messages.push(user("continue cleanly"));
+    let next = agent2.run(&mut messages, &tx, &cancel2).await;
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    shroom_ai::agy::close("cancel-mcp-test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(next.is_ok(), "next turn succeeded: {:?}", next.err());
+    assert_eq!(log_text.matches("session/new").count(), 1);
+    assert!(
+        !log_text.contains("history"),
+        "next turn did not replay persisted MCP calls: {log_text:?}"
+    );
+}

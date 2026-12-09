@@ -41,7 +41,9 @@ impl Usage {
             .iter()
             .map(|window| {
                 let reset = match window.resets {
-                    Some(at) if at > now => format!(" · resets in {}", words(at - now)),
+                    Some(at) if at > now => {
+                        format!(" · resets in {} ({})", words(at - now), local_datetime(at))
+                    }
                     Some(_) => " · resets now".into(),
                     None => String::new(),
                 };
@@ -73,7 +75,11 @@ impl Usage {
                 .find(|window| window.resets == Some(at))
                 .map(|window| format!("{} at {:.0}%", window.name, window.used))
                 .unwrap_or_default();
-            return format!("{window} · resets in {}", words(at - now));
+            return format!(
+                "{window} · resets in {} ({})",
+                words(at - now),
+                local_datetime(at)
+            );
         }
         self.lines()
             .first()
@@ -125,8 +131,13 @@ pub async fn fetch_at(
             Ok(parse_openrouter(&body))
         }
         // agy owns the Gemini login: its quota listener answers while a session
-        // is open, so the read opens one (see agy::quota_summary).
+        // is open. Reuse any already-open lane before spawning a throwaway one.
         crate::agy::PROVIDER => {
+            if let Some(pid) = crate::agy::any_pid()
+                && let Ok(buckets) = crate::agy::quota_summary(pid).await
+            {
+                return Ok(crate::agy::plan_usage(&buckets));
+            }
             let cwd = std::env::temp_dir().join("shroom-agy-quota");
             std::fs::create_dir_all(&cwd).map_err(|err| err.to_string())?;
             let tools = crate::agy::js_tools(
@@ -341,6 +352,48 @@ pub fn words(ms: u64) -> String {
     format!("{days} days")
 }
 
+/// Precise local date and time for a unix-ms instant: `2026-12-10 05:18`.
+pub fn local_datetime(ms: u64) -> String {
+    #[cfg(unix)]
+    {
+        let secs = (ms / 1_000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+        if !ptr.is_null() {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min
+            );
+        }
+    }
+    format!("{} UTC", utc_datetime(ms))
+}
+
+/// Civil UTC date and time for a unix-ms instant: `2026-12-10 04:18`.
+fn utc_datetime(ms: u64) -> String {
+    let secs = (ms / 1_000) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -370,6 +423,41 @@ mod tests {
         assert_eq!(words(2 * 3_600_000 + 14 * 60_000), "2h 14m");
         assert_eq!(words(3 * 3_600_000), "3h");
         assert_eq!(words(3 * 86_400_000 + 5 * 3_600_000), "3 days");
+    }
+
+    #[test]
+    fn reset_lines_and_headline_include_precise_date_and_time() {
+        assert_eq!(utc_datetime(1_738_332_180_000), "2025-01-31 14:03");
+        assert_eq!(utc_datetime(1_772_323_200_000), "2026-03-01 00:00");
+        let future = now_ms() + 2 * 3_600_000 + 15 * 60_000;
+        let expected_at = local_datetime(future);
+        assert!(
+            expected_at.len() >= 16
+                && expected_at.as_bytes()[4] == b'-'
+                && expected_at.as_bytes()[13] == b':',
+            "YYYY-MM-DD HH:MM shape: {expected_at}"
+        );
+        let usage = Usage {
+            provider: "google".into(),
+            plan: None,
+            windows: vec![Window {
+                name: "5 hour".into(),
+                used: 42.0,
+                resets: Some(future),
+            }],
+            credit: None,
+            note: None,
+        };
+        let line = &usage.lines()[0];
+        assert!(
+            line.contains("resets in ") && line.contains(&format!("({expected_at})")),
+            "line includes exact date and time: {line}"
+        );
+        let head = usage.headline();
+        assert!(
+            head.contains("resets in ") && head.contains(&format!("({expected_at})")),
+            "headline includes exact date and time: {head}"
+        );
     }
 
     #[test]
