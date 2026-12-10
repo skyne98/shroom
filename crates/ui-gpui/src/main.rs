@@ -1711,11 +1711,31 @@ fn usage_card(card: shroom_ui::chat::Widget, m: Metrics) -> gpui::AnyElement {
     let rows: Vec<_> = card
         .rows
         .into_iter()
-        .map(|row| {
-            div()
-                .text_size(px(12. * z))
-                .text_color(color(M3.on_surface))
-                .child(row)
+        .enumerate()
+        .map(|(index, row)| {
+            if let Some(sub) = row.strip_prefix("  ") {
+                div()
+                    .pl(px(8. * z))
+                    .text_size(px(11. * z))
+                    .text_color(color(M3.on_surface_variant))
+                    .child(sub.to_string())
+            } else if row.starts_with("checked ") {
+                div()
+                    .mt(px(m3::space::S50 * z))
+                    .text_size(px(11. * z))
+                    .text_color(color(M3.on_surface_variant))
+                    .child(row)
+            } else {
+                let el = div()
+                    .text_size(px(12. * z))
+                    .text_color(color(M3.on_surface))
+                    .child(row);
+                if index > 0 {
+                    el.mt(px(m3::space::S50 * z))
+                } else {
+                    el
+                }
+            }
         })
         .collect();
     div()
@@ -1725,9 +1745,10 @@ fn usage_card(card: shroom_ui::chat::Widget, m: Metrics) -> gpui::AnyElement {
         .absolute()
         .top(px((HEADER + PAD) * z))
         .right(px(PAD * z))
+        .max_w(px(340. * z))
         .flex()
         .flex_col()
-        .gap(px(m3::space::S75 * z))
+        .gap(px(2. * z))
         .px(px(14. * z))
         .py(px(10. * z))
         .rounded(px(shape::MEDIUM * z))

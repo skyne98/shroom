@@ -918,7 +918,11 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
     let rows: Vec<Line> = widget
         .rows
         .into_iter()
-        .map(|row| Line::from(Span::styled(row, Style::new().fg(rgb(NIGHT.text)))))
+        .map(|row| {
+            let secondary = row.starts_with("  ") || row.starts_with("checked ");
+            let fg = if secondary { NIGHT.dim } else { NIGHT.text };
+            Line::from(Span::styled(format!(" {row}"), Style::new().fg(rgb(fg))))
+        })
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
     // " × " ends one cell before the corner; the × is its middle, and a

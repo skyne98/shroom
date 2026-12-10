@@ -33,27 +33,24 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// One line per row, for the transcript.
+    /// Rows for the usage card: each window's usage on its own line, with any
+    /// reset time on a compact indented sub-line underneath so the card stays
+    /// narrow and easy to scan.
     pub fn lines(&self) -> Vec<String> {
         let now = now_ms();
-        let mut out: Vec<String> = self
-            .windows
-            .iter()
-            .map(|window| {
-                let reset = match window.resets {
-                    Some(at) if at > now => {
-                        format!(
-                            " · resets in {} ({})",
-                            words(at - now),
-                            local_datetime(at, now)
-                        )
-                    }
-                    Some(_) => " · resets now".into(),
-                    None => String::new(),
-                };
-                format!("{} · {:.0}% used{reset}", window.name, window.used)
-            })
-            .collect();
+        let mut out = Vec::with_capacity(self.windows.len() * 2 + 2);
+        for window in &self.windows {
+            out.push(format!("{} · {:.0}% used", window.name, window.used));
+            match window.resets {
+                Some(at) if at > now => out.push(format!(
+                    "  resets in {} · {}",
+                    words(at - now),
+                    local_datetime(at, now)
+                )),
+                Some(_) => out.push("  resets now".into()),
+                None => {}
+            }
+        }
         if let Some(credit) = &self.credit {
             out.push(credit.clone());
         }
@@ -80,7 +77,7 @@ impl Usage {
                 .map(|window| format!("{} at {:.0}%", window.name, window.used))
                 .unwrap_or_default();
             return format!(
-                "{window} · resets in {} ({})",
+                "{window} · resets in {} · {}",
                 words(at - now),
                 local_datetime(at, now)
             );
@@ -496,14 +493,21 @@ mod tests {
             credit: None,
             note: None,
         };
-        let line = &usage.lines()[0];
+        let lines = usage.lines();
+        assert_eq!(
+            lines.len(),
+            2,
+            "window and reset split into two rows: {lines:?}"
+        );
+        assert_eq!(lines[0], "5 hour · 42% used");
         assert!(
-            line.contains("resets in ") && line.contains(&format!("({expected_at})")),
-            "line includes exact date and time: {line}"
+            lines[1].starts_with("  resets in ") && lines[1].contains(&expected_at),
+            "sub-line includes exact date and time: {:?}",
+            lines[1]
         );
         let head = usage.headline();
         assert!(
-            head.contains("resets in ") && head.contains(&format!("({expected_at})")),
+            head.contains("resets in ") && head.contains(&expected_at),
             "headline includes exact date and time: {head}"
         );
     }
