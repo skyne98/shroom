@@ -308,6 +308,7 @@ pub fn estimate(messages: &[Message]) -> u64 {
                 .len()
                 .max(signature.as_ref().map_or(0, |s| s.len() * 3 / 4)),
             Content::ToolCall { arguments, .. } => arguments.to_string().len(),
+            Content::ReasoningDetail { data } => data.to_string().len(),
             // In characters, so the division below gives its token estimate.
             Content::Image(image) => (image.tokens() * CHARS_PER_TOKEN) as usize,
         })
@@ -506,7 +507,9 @@ fn blocks(messages: &[Message]) -> Vec<String> {
                                 clip(text.trim(), THINKING_CHARS)
                             ));
                         }
-                        Content::Thinking { .. } | Content::Image(_) => {}
+                        Content::Thinking { .. }
+                        | Content::Image(_)
+                        | Content::ReasoningDetail { .. } => {}
                         Content::ToolCall {
                             name, arguments, ..
                         } => out.push_str(&format!(
@@ -734,7 +737,10 @@ async fn complete(
     // The summarizer is a model turn too: it gets the current time on a
     // clone, past the cached prefix, never written back.
     let mut stamped = context.clone();
-    crate::agent::stamp(&mut stamped.messages);
+    stamped.system = Some(match &stamped.system {
+        Some(s) => format!("{}\n\n{}", s, crate::agent::now_line()),
+        None => crate::agent::now_line(),
+    });
     let mut stream = client.stream(model, &stamped);
     loop {
         match tokio::time::timeout(IDLE, stream.next()).await {

@@ -283,6 +283,14 @@ pub enum Content {
     },
     /// A prepared image (see [`image`]); sent with its `[Image #N]` label.
     Image(Image),
+    /// OpenRouter's reasoning_details: the provider's own reasoning blocks
+    /// (signed text, encrypted blocks, summaries) that must go back verbatim
+    /// and in order to keep continuity across tool rounds. Stored as raw JSON
+    /// so nothing is lost; sent as Custom parts with type reasoning.*.
+    #[serde(rename = "reasoningDetail")]
+    ReasoningDetail {
+        data: Value,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1076,6 +1084,10 @@ fn content_parts(content: &Content, model: &Model) -> Vec<ContentPart> {
             vec![ContentPart::ReasoningContent(text.clone())]
         }
         Content::Thinking { .. } => Vec::new(),
+        Content::ReasoningDetail { data } => vec![ContentPart::Custom(genai::chat::CustomPart {
+            data: data.clone(),
+            model_iden: None,
+        })],
         Content::ToolCall {
             id,
             name,
@@ -1135,6 +1147,9 @@ struct Accum {
     signs: bool,
     /// Signed blocks in order: (reasoning, signature).
     signed: Vec<(String, String)>,
+    /// OpenRouter reasoning_details: verbatim provider blocks that must
+    /// go back unchanged to keep continuity across tool rounds.
+    details: Vec<Value>,
     calls: Vec<Call>,
     usage: Usage,
     stop: StopReason,
@@ -1221,21 +1236,29 @@ impl Accum {
                 events
             }
             ChatStreamEvent::End(end) => {
-                if self.signs
-                    && let Some(content) = &end.captured_content
-                {
-                    // Each block: its signature, then its reasoning if any.
-                    for part in content.parts() {
-                        match part {
-                            ContentPart::ThoughtSignature(signature) => {
-                                self.signed.push((String::new(), signature.clone()));
-                            }
-                            ContentPart::ReasoningContent(text) => {
-                                if let Some(last) = self.signed.last_mut() {
-                                    last.0.push_str(text);
+                if let Some(captured) = &end.captured_content {
+                    if self.signs {
+                        // Each block: its signature, then its reasoning if any.
+                        for part in captured.parts() {
+                            match part {
+                                ContentPart::ThoughtSignature(signature) => {
+                                    self.signed.push((String::new(), signature.clone()));
                                 }
+                                ContentPart::ReasoningContent(text) => {
+                                    if let Some(last) = self.signed.last_mut() {
+                                        last.0.push_str(text);
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                    }
+                    // OpenRouter reasoning_details: keep verbatim for passback.
+                    for part in captured.parts() {
+                        if let ContentPart::Custom(custom) = part
+                            && custom.typ().is_some_and(|t| t.starts_with("reasoning."))
+                        {
+                            self.details.push(custom.data.clone());
                         }
                     }
                 }
@@ -1284,6 +1307,9 @@ impl Accum {
                 text: std::mem::take(&mut self.thinking),
                 signature: None,
             });
+        }
+        for data in std::mem::take(&mut self.details) {
+            content.push(Content::ReasoningDetail { data });
         }
         for (position, call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
             let arguments: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);

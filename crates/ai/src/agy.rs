@@ -770,16 +770,20 @@ pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
     let new = &ctx.messages[start..];
     let (history, turn) = new.split_at(turn_start(new));
     let mut text = String::new();
-    if start == 0
-        && let Some(system) = ctx
-            .system
-            .as_deref()
-            .filter(|system| !system.trim().is_empty())
-    {
-        text.push_str(&format!(
-            "<shroom_instructions>\n{}\n</shroom_instructions>\n\n",
-            system.trim()
-        ));
+    if let Some(system) = ctx.system.as_deref().filter(|s| !s.trim().is_empty()) {
+        let stamp = match system.rfind(crate::CURRENT_TIME_PREFIX) {
+            Some(at) => Some(&system[at..]),
+            None => None,
+        };
+        if start == 0 {
+            text.push_str(&format!(
+                "<shroom_instructions>\n{}\n</shroom_instructions>\n\n",
+                system.trim()
+            ));
+        } else if let Some(stamp) = stamp {
+            text.push_str(stamp.trim());
+            text.push_str("\n\n");
+        }
     }
     // Images are numbered across the conversation, as the other providers see them.
     let mut number = crate::image::numbered(&ctx.messages[..start]).count();
@@ -790,7 +794,9 @@ pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
             .map(|content| match content {
                 Content::Text { text } => text.len() + 1,
                 Content::Image(_) => 64,
-                Content::Thinking { .. } | Content::ToolCall { .. } => 0,
+                Content::Thinking { .. }
+                | Content::ToolCall { .. }
+                | Content::ReasoningDetail { .. } => 0,
             })
             .sum();
         let reserved = text.len() + turn_bytes + 128;
@@ -861,7 +867,9 @@ pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
                         )),
                     }
                 }
-                Content::Thinking { .. } | Content::ToolCall { .. } => {}
+                Content::Thinking { .. }
+                | Content::ToolCall { .. }
+                | Content::ReasoningDetail { .. } => {}
             }
         }
     }
@@ -921,7 +929,9 @@ fn transcript(message: &Message, number: &mut usize, out: &mut String) {
                 *number += 1;
                 format!("{who}: {}", image.label(*number))
             }
-            Content::Text { .. } | Content::Thinking { .. } => continue,
+            Content::Text { .. } | Content::Thinking { .. } | Content::ReasoningDetail { .. } => {
+                continue;
+            }
         };
         out.push_str(&line);
         out.push('\n');

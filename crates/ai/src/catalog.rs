@@ -98,7 +98,10 @@ impl Entry {
             }
             (None, None) => return None,
         };
-        model.reasoning_passback = self.passback || self.provider == "deepseek";
+        model.reasoning_passback = self.passback
+            || self.provider == "deepseek"
+            || self.provider == "openrouter"
+            || !self.efforts.is_empty();
         model.opencode = self.provider.starts_with("opencode");
         model.vision = self.vision;
         model.price = self.price;

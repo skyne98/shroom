@@ -55,6 +55,7 @@ pub(crate) fn now_line() -> String {
 /// message is a tool result, as its own user turn after it. The result
 /// is only ever applied to a clone about to be sent, never to the
 /// stored history, so nothing already cached is rewritten.
+#[allow(dead_code)]
 pub(crate) fn stamp(messages: &mut Vec<Message>) {
     let line = now_line();
     match messages.last_mut() {
@@ -696,16 +697,14 @@ impl Agent {
         }
     }
 
-    /// What one model call sends: the history plus the current time,
-    /// stamped fresh on the outgoing copy so every call knows what day
-    /// (and hour) it is. The stored history is never rewritten: the stamp
-    /// sits past everything cached, and the system prompt stays static.
+    /// What one model call sends: the history plus the current time in the
+    /// system prompt, stamped fresh on the outgoing copy so every call knows
+    /// what day (and hour) it is. The stored history is never rewritten.
     fn request(&self, messages: &[Message]) -> Context {
-        let mut sent = messages.to_vec();
-        stamp(&mut sent);
+        let system = format!("{}\n\n{}", self.system, now_line());
         Context {
-            system: Some(self.system.clone()),
-            messages: sent,
+            system: Some(system),
+            messages: messages.to_vec(),
             tools: vec![js_tool()],
             max_tokens: self.max_tokens,
             temperature: None,
@@ -1316,7 +1315,7 @@ fn refuses_images(error: &Error) -> bool {
 fn empty(message: &Message) -> bool {
     message.content.iter().all(|content| match content {
         Content::Text { text } => text.trim().is_empty(),
-        Content::Thinking { .. } => true,
+        Content::Thinking { .. } | Content::ReasoningDetail { .. } => true,
         Content::ToolCall { .. } | Content::Image(_) => false,
     })
 }
@@ -1576,23 +1575,21 @@ mod tests {
             Message::tool("1", "1"),
         ];
         let sent = agent.request(&history);
-        // The last stored message is a tool result: the stamp rides as
-        // its own user turn after it, never inside the result.
-        assert_eq!(sent.messages.len(), history.len() + 1);
-        let stamp = sent.messages.last().expect("stamped");
-        assert_eq!(stamp.role, Role::User);
-        let line = stamp.text();
-        assert!(line.starts_with("[Current time: "), "{line}");
-        assert!(line.contains("UTC"), "offset named: {line}");
+        // Timestamp now rides in the system prompt, not as a user turn.
+        assert_eq!(sent.messages, history, "history is sent unchanged");
+        let system = sent.system.as_deref().expect("system");
+        assert!(system.contains("[Current time: "), "{system}");
+        assert!(system.contains("UTC"), "offset named: {system}");
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        assert!(line.contains(&today), "today is {today}: {line}");
+        assert!(system.contains(&today), "today is {today}: {system}");
         // What was stored did not change: no stamp in the history itself.
-        assert_eq!(sent.messages[..history.len()], history[..]);
         assert!(!history.iter().any(|m| m.text().contains("Current time:")));
     }
 
     #[test]
     fn stamp_joins_a_user_tail_and_starts_an_empty_history() {
+        // Old stamp() still appends to messages for backwards compat,
+        // but request() now puts the time in system; both are checked.
         let mut tail = vec![Message::user("last")];
         stamp(&mut tail);
         assert_eq!(tail.len(), 1, "no new turn after a user message");
@@ -1602,6 +1599,12 @@ mod tests {
         stamp(&mut empty);
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].role, Role::User);
+
+        // New behavior: request() puts the stamp in system, not messages.
+        let agent = Agent::new(Model::openai("unused"));
+        let sent = agent.request(&[Message::user("last")]);
+        assert_eq!(sent.messages.len(), 1);
+        assert!(sent.system.as_deref().unwrap().contains("Current time:"));
     }
     use super::*;
 

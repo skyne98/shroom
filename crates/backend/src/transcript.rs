@@ -96,6 +96,10 @@ pub enum Block {
     Image {
         image: Image,
     },
+    /// OpenRouter reasoning_details: verbatim provider blocks.
+    ReasoningDetail {
+        data: Value,
+    },
     /// A summary that replaced everything before it.
     Compaction {
         content: String,
@@ -196,6 +200,9 @@ pub fn records(messages: &[Message]) -> Vec<Record> {
                         Content::Image(image) => Block::Image {
                             image: image.clone(),
                         },
+                        Content::ReasoningDetail { data } => {
+                            Block::ReasoningDetail { data: data.clone() }
+                        }
                     })
                     .collect();
                 records.push(Record::AssistantMessage {
@@ -267,6 +274,9 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                             arguments: input.clone(),
                         }),
                         Block::Image { image } => Some(Content::Image(image.clone())),
+                        Block::ReasoningDetail { data } => {
+                            Some(Content::ReasoningDetail { data: data.clone() })
+                        }
                         // What shroom has no block for is kept as its text, so
                         // an answer read from another app still reads.
                         Block::Compaction { content } => Some(Content::Text {
