@@ -118,9 +118,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run = agent.run(&mut messages, &tx, &Default::default()).await?;
     drop(tx);
     printer.await?;
+    let kinds: Vec<&str> = run
+        .message
+        .content
+        .iter()
+        .map(|content| match content {
+            shroom_ai::Content::Text { .. } => "text",
+            shroom_ai::Content::Thinking {
+                signature: Some(_), ..
+            } => "thinking(signed)",
+            shroom_ai::Content::Thinking { .. } => "thinking",
+            shroom_ai::Content::ToolCall { .. } => "tool_call",
+            shroom_ai::Content::Image(_) => "image",
+            shroom_ai::Content::ReasoningDetail { .. } => "reasoning_detail",
+        })
+        .collect();
     println!(
-        "\x1b[0m\n---\nstop={:?} turns={} usage={:?}",
-        run.stop, run.turns, run.usage
+        "\x1b[0m\n---\nstop={:?} turns={} usage={:?}\ncontent: {}",
+        run.stop,
+        run.turns,
+        run.usage,
+        kinds.join(", ")
     );
     Ok(())
 }

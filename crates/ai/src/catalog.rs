@@ -98,10 +98,13 @@ impl Entry {
             }
             (None, None) => return None,
         };
-        model.reasoning_passback = self.passback
-            || self.provider == "deepseek"
-            || self.provider == "openrouter"
-            || !self.efforts.is_empty();
+        // OpenRouter documents `reasoning_content` as an alias of `reasoning`;
+        // DeepSeek and the Kimi-style interleaved field need it. OpenAI proper
+        // takes no such message field, so a reasoning model alone is not enough.
+        let gateway = self.provider == "openrouter" || self.provider.starts_with("opencode");
+        model.reasoning_passback = self.passback || self.provider == "deepseek" || gateway;
+        // `reasoning_details` is an OpenRouter (and OpenCode gateway) field.
+        model.details_passback = gateway;
         model.opencode = self.provider.starts_with("opencode");
         model.vision = self.vision;
         model.price = self.price;
@@ -554,5 +557,51 @@ mod tests {
             "no modalities listed: assume it sees"
         );
         assert_eq!(catalog.available().len(), 3);
+    }
+
+    #[test]
+    fn only_gateways_that_document_the_fields_get_reasoning_back() {
+        // OpenRouter: the plaintext alias and reasoning_details are both its
+        // own documented fields. DeepSeek: the plaintext field, not details.
+        // OpenAI proper: neither — it takes no reasoning on a message.
+        let json = r#"
+        {
+          "openrouter": { "id": "openrouter", "name": "OpenRouter",
+            "env": ["OPENROUTER_API_KEY"],
+            "api": "https://openrouter.ai/api/v1",
+            "models": { "meta/muse-ember-1.1": { "id": "meta/muse-ember-1.1",
+              "name": "Muse Ember", "tool_call": true, "reasoning": true } } },
+          "deepseek": { "id": "deepseek", "name": "DeepSeek",
+            "env": ["DEEPSEEK_API_KEY"],
+            "api": "https://api.deepseek.com",
+            "models": { "deepseek-flash": { "id": "deepseek-flash",
+              "name": "Flash", "tool_call": true, "reasoning": true,
+              "interleaved": { "field": "reasoning_content" } } } },
+          "openai": { "id": "openai", "name": "OpenAI",
+            "env": ["OPENAI_API_KEY"],
+            "models": { "gpt-5": { "id": "gpt-5",
+              "name": "GPT-5", "tool_call": true, "reasoning": true } } }
+        }"#;
+        let catalog = Catalog::parse(json).unwrap();
+        let router = catalog
+            .find("openrouter/meta/muse-ember-1.1")
+            .unwrap()
+            .model()
+            .unwrap();
+        assert!(router.reasoning_passback, "openrouter takes the alias");
+        assert!(router.details_passback, "and its own details field");
+        let deep = catalog
+            .find("deepseek/deepseek-flash")
+            .unwrap()
+            .model()
+            .unwrap();
+        assert!(deep.reasoning_passback, "deepseek requires it");
+        assert!(!deep.details_passback, "deepseek takes no details");
+        let openai = catalog.find("openai/gpt-5").unwrap().model().unwrap();
+        assert!(
+            !openai.reasoning_passback,
+            "a reasoning model is not a gateway: OpenAI takes no reasoning field"
+        );
+        assert!(!openai.details_passback);
     }
 }

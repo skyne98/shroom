@@ -72,6 +72,53 @@ fn thinking_signatures_survive_and_prompts_keep_their_images() {
 }
 
 #[test]
+fn reasoning_details_survive_a_save_and_a_reload() {
+    // OpenRouter's blocks are the provider's own reasoning (signed, encrypted,
+    // summarized). They are useless to a reader but must be kept byte for byte:
+    // the gateway refuses a turn whose details changed, and the model loses its
+    // plan across tool calls without them.
+    let encrypted = json!({
+        "type": "reasoning.encrypted",
+        "data": "eyJlbmNyeXB0ZWQiOiB0cnVlfQ==",
+        "id": "reasoning-encrypted-1",
+        "index": 1
+    });
+    let summary = json!({
+        "type": "reasoning.summary",
+        "summary": "broke the problem into parts",
+        "index": 0
+    });
+    let messages = vec![
+        Message::user("go"),
+        Message::assistant(vec![
+            Content::ReasoningDetail {
+                data: summary.clone(),
+            },
+            Content::Text {
+                text: "done".into(),
+            },
+            Content::ReasoningDetail {
+                data: encrypted.clone(),
+            },
+        ]),
+    ];
+    let records = transcript::parse(&transcript::write(&messages));
+    assert_eq!(transcript::messages(&records), messages);
+    // And in the order the provider gave them.
+    let Some(Record::AssistantMessage { content, .. }) = records.get(1) else {
+        panic!("assistant record")
+    };
+    let details: Vec<&serde_json::Value> = content
+        .iter()
+        .filter_map(|block| match block {
+            Block::ReasoningDetail { data } => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(details, vec![&summary, &encrypted]);
+}
+
+#[test]
 fn another_apps_log_reads_back_here() {
     // Written by mycelium-agents (M7): exact field names, kinds and blocks.
     let log = concat!(

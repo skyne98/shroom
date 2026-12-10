@@ -556,10 +556,16 @@ pub struct Model {
     /// OpenAI's own API: it takes `prompt_cache_key` (compatible servers
     /// may reject unknown fields, so they never get it).
     cache_key: bool,
-    /// Send earlier turns' reasoning back. DeepSeek thinking mode requires it
-    /// once tools are in the request and ignores it otherwise; Anthropic and
-    /// OpenAI must not get unsigned reasoning, so it is off for them.
+    /// Send earlier turns' reasoning back as `reasoning_content`, which
+    /// OpenRouter documents as an alias of `reasoning`. DeepSeek thinking mode
+    /// requires it once tools are in the request and ignores it otherwise;
+    /// Anthropic and OpenAI proper take no such field, so it stays off there.
     pub(crate) reasoning_passback: bool,
+    /// Send OpenRouter's `reasoning_details` blocks back (signed, encrypted
+    /// and summary reasoning). Only gateways that document the field get it:
+    /// OpenAI proper rejects unknown message fields, and Anthropic refuses
+    /// reasoning it did not sign.
+    pub(crate) details_passback: bool,
     /// Send signed thinking blocks back (Anthropic). Within a tool-use turn
     /// the API needs them, and without them the model loses its reasoning
     /// after every tool call and plans again from scratch.
@@ -608,6 +614,7 @@ impl Model {
             price: None,
             cache_key: matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp),
             reasoning_passback: false,
+            details_passback: false,
             signed_thinking: adapter == AdapterKind::Anthropic,
             opencode: false,
             vision: true,
@@ -698,6 +705,7 @@ impl Model {
     pub fn deepseek(id: impl Into<String>) -> Self {
         Self {
             reasoning_passback: true,
+            details_passback: true,
             ..Self::any(AdapterKind::DeepSeek, id)
         }
     }
@@ -709,6 +717,7 @@ impl Model {
             spec: target.into(),
             price: None,
             reasoning_passback: false,
+            details_passback: false,
             signed_thinking,
             opencode: false,
             vision: true,
@@ -738,6 +747,7 @@ impl Model {
             spec: target.into(),
             price: None,
             reasoning_passback: false,
+            details_passback: false,
             signed_thinking: false,
             opencode: false,
             vision: true,
@@ -1148,10 +1158,16 @@ fn content_parts(content: &Content, model: &Model) -> Vec<ContentPart> {
             vec![ContentPart::ReasoningContent(text.clone())]
         }
         Content::Thinking { .. } => Vec::new(),
-        Content::ReasoningDetail { data } => vec![ContentPart::Custom(genai::chat::CustomPart {
-            data: data.clone(),
-            model_iden: None,
-        })],
+        // OpenRouter's blocks go back only to a gateway that documents the
+        // field; OpenAI proper rejects unknown message fields, and Anthropic
+        // refuses reasoning it did not sign.
+        Content::ReasoningDetail { data } if model.details_passback => {
+            vec![ContentPart::Custom(genai::chat::CustomPart {
+                data: data.clone(),
+                model_iden: None,
+            })]
+        }
+        Content::ReasoningDetail { .. } => Vec::new(),
         Content::ToolCall {
             id,
             name,
@@ -1447,6 +1463,7 @@ impl Accum {
             spec: ModelSpec::from_name(""),
             price,
             reasoning_passback: false,
+            details_passback: false,
             signed_thinking: false,
             opencode: false,
             vision: true,
@@ -1765,6 +1782,7 @@ mod tests {
         // And they go back to the provider as the assistant's details.
         let model = Model {
             reasoning_passback: true,
+            details_passback: true,
             ..Model::openai("m")
         };
         let parts = content_parts(
@@ -1796,6 +1814,7 @@ mod tests {
         let reasoning = |passback| {
             let model = Model {
                 reasoning_passback: passback,
+                details_passback: passback,
                 ..Model::openai("m")
             };
             request(&ctx, &model).messages[0]
@@ -1808,6 +1827,32 @@ mod tests {
         assert!(
             !reasoning(false),
             "other providers never see unsigned reasoning"
+        );
+    }
+
+    #[test]
+    fn details_go_back_only_to_a_gateway_that_takes_them() {
+        let detail = Content::ReasoningDetail {
+            data: serde_json::json!({
+                "type": "reasoning.encrypted",
+                "data": "opaque-bytes",
+                "index": 1
+            }),
+        };
+        let parts = |details: bool| {
+            let model = Model {
+                details_passback: details,
+                ..Model::openai("m")
+            };
+            content_parts(&detail, &model)
+        };
+        assert!(
+            matches!(&parts(true)[0], ContentPart::Custom(custom) if custom.typ() == Some("reasoning.encrypted")),
+            "the gateway gets the block back verbatim"
+        );
+        assert!(
+            parts(false).is_empty(),
+            "OpenAI and Anthropic must not receive it"
         );
     }
 
