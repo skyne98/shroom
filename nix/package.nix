@@ -1,6 +1,6 @@
-# shroom: the terminal app (`shroom`, also `shroom-tui`) and the desktop app
-# (`shroom-gpui`, with a launcher entry). `nix build` / `nix run` from the
-# flake, or `callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; }`.
+# shroom: the terminal app (`shroom`/`shm`, also `shroom-tui`) and the
+# desktop app (`shroom-gpui`, with a launcher entry). `nix build` / `nix run`
+# from the flake, or `callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; }`.
 #
 # Two derivations: the dependencies (built from Cargo.toml + Cargo.lock alone,
 # with every crate of the workspace stubbed out), then shroom on top of them.
@@ -178,6 +178,7 @@ craneLib.buildPackage (
 
     postInstall = ''
       ln -s shroom-tui $out/bin/shroom
+      ln -s shroom-tui $out/bin/shm
       for size in 32 48 64 128 256; do
         install -Dm644 ${./icons}/shroom-$size.png \
           "$out/share/icons/hicolor/$size"x"$size/apps/shroom.png"
@@ -200,6 +201,7 @@ craneLib.buildPackage (
     doInstallCheck = true;
     installCheckPhase = ''
       $out/bin/shroom --version | grep -Fx "shroom 0.1.0"
+      $out/bin/shm --version | grep -Fx "shroom 0.1.0"
       $out/bin/shroom-gpui --version | grep -Fx "shroom 0.1.0"
       $out/bin/shroom tools | grep -q "^  rg "
       $out/bin/shroom rg --version | grep -q "^ripgrep "
