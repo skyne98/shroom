@@ -1629,18 +1629,22 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
 }
 
 /// Laid-out stored transcript, rebuilt only when it or the width changes.
-/// A cheap fingerprint of a body's head and tail: an append keeps the
-/// head (and grows the tail), so matching marks family the two bodies;
-/// a wholesale same-length replace changes them.
+/// A fingerprint of the whole body: hashing the cached body's bytes
+/// inside a grown body proves the new one still starts with it, so the
+/// cached layout is a true prefix the tail can splice onto; anything
+/// else (a wholesale replace, a truncate) lays out whole.
 fn body_mark(body: &str) -> u64 {
-    let head: u64 = body.bytes().take(32).fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    let tail: u64 = body.bytes().rev().take(32).fold(
-        0x84222325cbf29ce4u64.wrapping_sub(1469598103934665603),
-        |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3),
-    );
-    head ^ tail.rotate_left(23)
+    let bytes = body.as_bytes();
+    let mut h = 0xcbf29ce484222325u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h ^ word).wrapping_mul(0x100000001b3);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    h ^ (bytes.len() as u64).wrapping_mul(0x9e3779b97f4a7c15)
 }
 
 struct Cache {
@@ -1650,10 +1654,16 @@ struct Cache {
     has_code: bool,
     /// What the layout below was laid from, for splicing a grown tail onto
     /// it instead of re-laying the whole transcript: the session, its
-    /// body's length and head fingerprint, and the fold state's version.
+    /// body's length and fingerprint, and the fold state's version.
+    /// parsed_lines counts lines as the transcript parser sees them
+    /// (clock and separator lines dropped), the space anchor keys live
+    /// in; legacy is that parser's mode for the body, which an append
+    /// can flip by adding the first marked prompt.
     doc: DocId,
     body_len: usize,
     head_mark: u64,
+    parsed_lines: usize,
+    legacy: bool,
     fold_version: u64,
     details: bool,
 }
@@ -6921,59 +6931,87 @@ impl Chat {
                 .selected()
                 .map_or("", |doc| doc.body.as_str());
             let mark_now = body_mark(body);
-            // A grown transcript (the common case: tokens streaming in, a
-            // new turn landed) only re-lays its last prompt group: splice
-            // the tail onto the cached layout instead of re-laying every
-            // turn. Anything else -- a resize, a fold change, a truncate,
+            let parsed = crate::transcript(&view.transcript);
+            let legacy = !view
+                .transcript
+                .iter()
+                .any(|line| line.starts_with(crate::USER));
+            // A grown transcript (the common case: a turn landing, the
+            // next prompt posted) only re-lays from its last prompt
+            // group: splice the tail onto the cached layout instead of
+            // re-laying every turn. Anything else -- a resize, a fold
+            // change, a body that no longer starts with the cached one,
             // another session -- lays out whole.
             let spliced = self.cache.as_mut().and_then(|cache| {
                 if cache.doc != viewed_doc
                     || cache.width != width
                     || cache.fold_version != self.fold_version
                     || cache.details != self.settings.details
+                    || cache.legacy != legacy
                     || body.len() < cache.body_len
-                    || (body.len() == cache.body_len && mark_now != cache.head_mark)
+                    || !body.is_char_boundary(cache.body_len)
+                    || body_mark(&body[..cache.body_len]) != cache.head_mark
                 {
                     return None;
                 }
-                // Last prompt group start in the raw lines.
-                let boundary = view
-                    .transcript
+                // Last prompt group start in parsed lines. Anchor keys
+                // are parsed indexes (the parser drops clock and
+                // separator lines), so the splice point must be found
+                // in the same space: in raw-line space the boundary
+                // sits past every cached anchor of the previous turn,
+                // and splicing at the last of them deletes its answer
+                // when a new prompt is posted.
+                let boundary = parsed
                     .iter()
-                    .rposition(|line| line.starts_with(crate::USER))?;
+                    .rposition(|line| line.role == crate::Role::User)?;
                 let boundary = (0..=boundary)
                     .rev()
-                    .find(|&at| at == 0 || !view.transcript[at - 1].starts_with(crate::USER))?;
-                let top = cache
-                    .laid
-                    .anchors
-                    .iter()
-                    .filter(|(key, _)| *key <= boundary)
-                    .max_by_key(|(key, _)| *key)
-                    .map(|(_, row)| *row)
-                    .unwrap_or(0);
+                    .find(|&at| at == 0 || parsed[at - 1].role != crate::Role::User)?;
+                // Where the group's rows start in the cache: its own
+                // anchor when it was already there (its answer
+                // landing) -- never a later anchor of the cached part
+                // of it, which the tail re-lays anyway. A group past
+                // the cached lines is new (a prompt just posted):
+                // splice at the very end, keeping the turn above it.
+                let top = if boundary < cache.parsed_lines {
+                    cache
+                        .laid
+                        .anchors
+                        .iter()
+                        .find(|(key, _)| *key == boundary)
+                        .map(|(_, row)| *row)?
+                } else {
+                    cache.laid.rows.len()
+                };
                 let tail_fold = layout::Fold {
                     base: boundary,
                     ..fold
                 };
-                let tail = layout::tail_rows(&view.transcript[boundary..], width, copy, tail_fold);
-                let kept = tail.rows.len();
+                let tail = layout::tail_rows(&parsed[boundary..], width, copy, tail_fold);
                 let drop = cache.laid.rows.len().saturating_sub(top);
                 cache.laid.splice(top, drop, Vec::new());
+                if boundary >= cache.parsed_lines && !cache.laid.rows.is_empty() {
+                    // lines_rows puts one blank row before each block
+                    // of a layout that already has rows; the tail laid
+                    // on its own has none before its first block.
+                    cache.laid.rows.push(Row::new());
+                }
                 cache.laid.extend(tail);
                 let has_code = cache.has_code
-                    || view.transcript[boundary..]
+                    || parsed[boundary..]
                         .iter()
-                        .any(|line| line.trim_start().starts_with("```"));
-                Some((kept, has_code))
+                        .any(|line| line.text.trim_start().starts_with("```"));
+                Some((parsed.len(), has_code))
             });
             match spliced {
-                Some((_, has_code)) => {
+                Some((parsed_lines, has_code)) => {
                     let cache = self.cache.as_mut().expect("spliced in place");
                     cache.version = self.version;
                     cache.doc = viewed_doc;
                     cache.body_len = body.len();
                     cache.head_mark = mark_now;
+                    cache.parsed_lines = parsed_lines;
+                    cache.legacy = legacy;
                     cache.has_code = has_code;
                 }
                 None => {
@@ -6988,6 +7026,8 @@ impl Chat {
                         doc: viewed_doc,
                         body_len: body.len(),
                         head_mark: mark_now,
+                        parsed_lines: parsed.len(),
+                        legacy,
                         fold_version: self.fold_version,
                         details: self.settings.details,
                     });
@@ -8779,6 +8819,67 @@ mod tests {
             .iter()
             .map(|r| r.iter().map(|run| run.text.as_str()).collect())
             .collect()
+    }
+
+    /// Each append lands differently: a prompt posted, its answer
+    /// landing under it, the next prompt posted. The spliced cached
+    /// layout must end up exactly the layout of the whole body -- in
+    /// particular the previous answer must survive posting the next
+    /// prompt (it used to splice at the previous turn last anchor,
+    /// in raw-line space, and drop everything from there).
+    #[test]
+    fn posting_a_new_prompt_keeps_the_previous_answer() {
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_reduced_motion(true);
+        let stamp = |prompt: &str| {
+            format!(
+                "{}{}",
+                crate::clock_line(std::time::SystemTime::now()),
+                crate::user_turn(prompt)
+            )
+        };
+        let first_prompt = stamp("first question");
+        let first_answer = "The previous answer lives here.\n\n".to_string();
+        let second_prompt = stamp("second question");
+        let second_answer = "The second answer lands here.\n\n".to_string();
+        let shows = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+        // The prompt alone, then its answer landing under it.
+        chat.dispatch(shroom_core::Action::Append(first_prompt.clone()));
+        chat.frame(80, 24);
+        chat.dispatch(shroom_core::Action::Append(first_answer.clone()));
+        let landed = screen_text(&chat.frame(80, 24));
+        assert!(
+            shows(&landed, "previous answer lives") && shows(&landed, "first question"),
+            "the landed answer splices under its prompt: {landed:#?}"
+        );
+        // The next prompt posted on top of it.
+        chat.dispatch(shroom_core::Action::Append(second_prompt.clone()));
+        let after = screen_text(&chat.frame(80, 24));
+        assert!(
+            shows(&after, "previous answer lives"),
+            "the previous answer survives posting the next prompt: {after:#?}"
+        );
+        assert!(
+            shows(&after, "second question"),
+            "the new prompt is on screen too: {after:#?}"
+        );
+        chat.dispatch(shroom_core::Action::Append(second_answer.clone()));
+        let both = screen_text(&chat.frame(80, 24));
+        assert!(
+            shows(&both, "previous answer lives") && shows(&both, "second answer lands"),
+            "both answers on screen at the end: {both:#?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // And the spliced result is the whole-body layout, row for row:
+        // a fresh chat given the same body in one append frames alike.
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(format!(
+            "{first_prompt}{first_answer}{second_prompt}{second_answer}"
+        )));
+        let whole = screen_text(&chat.frame(80, 24));
+        assert_eq!(both, whole, "spliced appends lay out like the whole body");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -799,11 +799,14 @@ fn parallel_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold) 
 }
 
 /// The last blocks of a transcript (from a prompt group start), laid out
-/// on their own: with `fold.base` set to the slice's first line index the
-/// keys match the whole-transcript layout, so the result can be spliced
-/// onto a cached prefix instead of re-laying every turn on each append.
-pub fn tail_rows(body: &[String], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
-    lines_rows(&transcript(body), width, copy, fold, false)
+/// on their own: with `fold.base` set to the parsed slice's first line
+/// index the keys match the whole-transcript layout, so the result can
+/// be spliced onto a cached prefix instead of re-laying every turn on
+/// each append. The caller parses: the slice must start at a parsed
+/// prompt-group boundary, which raw lines cannot say (clock and
+/// separator lines parse away).
+pub fn tail_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
+    lines_rows(parsed, width, copy, fold, false)
 }
 
 /// The run in flight (`text` as `serialize` writes it): laid out exactly
