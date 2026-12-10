@@ -384,7 +384,7 @@ impl Agent {
         let mut system = SYSTEM.replace("{TOOLS}", shroom_js::bundled::prompt());
         if model.is_agy() {
             system.push_str(
-                "\nEach js call over MCP times out after 180s; keep individual calls under ~150s (for longer commands, use a shorter {timeout} or poll background jobs with jobs.wait(id, {timeout: 120000})).",
+                "\nEach js call over MCP times out after 180s; keep individual calls under ~150s (for longer commands, use a shorter {timeout} or poll background jobs with jobs.wait(id, {timeout: 120000})).\nTo visually inspect an image, PDF, audio, or video file, call the built-in `read_file` tool directly with its absolute path (agy offloads MCP tool images to disk instead of passing their pixels to your vision context). Keep using `js` for all text files, edits, and shell commands.",
             );
         }
         Self {
@@ -1105,16 +1105,22 @@ impl Agent {
             send(updates, Update::Shown(ran.images.clone()));
         }
         // Numbered within this result: agy's conversation keeps its own.
-        let mut text = ran.text_with_labels(1);
-        let mut images = Vec::new();
+        // Keep standard labels in shroom's saved history (`history_text`), but
+        // for agy's MCP reply omit the raw base64 blobs (agy offloads MCP image
+        // blocks to disk without feeding pixels to Gemini) and tell the model
+        // the exact path to inspect via `read_file`.
+        let history_text = ran.text_with_labels(1);
+        let mut mcp_text = ran.text.clone();
         for (offset, image) in ran.images.iter().enumerate() {
-            match image.base64() {
-                Ok(data) => images.push((image.mime.clone(), data)),
-                Err(why) => text.push_str(&format!(
-                    "\n{}",
-                    image.placeholder(offset + 1, &format!("it could not be read ({why})"))
-                )),
-            }
+            let view_path = if std::path::Path::new(&image.name).is_absolute() {
+                image.name.as_str()
+            } else {
+                image.path.to_str().unwrap_or(&image.name)
+            };
+            mcp_text.push_str(&format!(
+                "\n{} (not shown inline by agy; call read_file with Path: \"{view_path}\" to view its pixels directly)",
+                image.label(offset + 1)
+            ));
         }
         // agy keeps the conversation and runs the tool itself, so this call
         // and its result exist nowhere else: the run writes them into the
@@ -1126,7 +1132,7 @@ impl Agent {
                 id: mcp_id(),
                 name: "js".into(),
                 arguments: arguments.clone(),
-                result: text.clone(),
+                result: history_text,
                 images: ran.images.clone(),
             });
             if self.checkpoints {
@@ -1151,9 +1157,9 @@ impl Agent {
             }
         }
         ToolResult {
-            text,
+            text: mcp_text,
             is_error: ran.error,
-            images,
+            images: Vec::new(),
         }
     }
 
@@ -1692,5 +1698,55 @@ mod tests {
             "and the cargo one"
         );
         assert!(!agent.system.contains("{TOOLS}"));
+        assert!(!agent.system.contains("call the built-in `read_file`"));
+        let agy_agent = Agent::new(Model::agy("gemini-4-neon-high"));
+        assert!(
+            agy_agent.system.contains("call the built-in `read_file`"),
+            "agy prompt directs media reads to read_file"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_js_directs_images_to_read_file_and_notifies_ui() {
+        let dir = std::env::temp_dir().join(format!("shroom-agy-img-js-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("sample.png");
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(4, 4))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(&img_path, png).unwrap();
+
+        let agent = Agent::new(Model::agy("gemini-4-neon-high"))
+            .cwd(&dir)
+            .images(dir.join("store"));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let args = json!({"title": "Read sample image", "code": "return await read('sample.png')"});
+        let result = agent.js(&args, &tx, &cancel).await;
+        drop(tx);
+        let mut shown = 0usize;
+        while let Ok(update) = rx.try_recv() {
+            if let Update::Shown(images) = update {
+                shown += images.len();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!result.is_error, "{}", result.text);
+        assert_eq!(shown, 1, "UI still receives the thumbnail");
+        assert!(
+            result.images.is_empty(),
+            "do not send base64 image blocks that agy offloads without showing"
+        );
+        assert!(
+            result.text.contains("read_file") && result.text.contains("sample.png"),
+            "tells agy the exact path for read_file: {}",
+            result.text
+        );
     }
 }

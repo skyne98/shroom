@@ -47,15 +47,69 @@ pub fn reply(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-/// The reply to a session/request_permission: allow shroom's own MCP tools,
-/// refuse everything else (the option whose kind is a reject, else cancelled).
+/// Media file extensions allowed through agy's built-in `read_file` tool so
+/// models can visually inspect images, PDFs, audio, and video directly (agy
+/// offloads MCP tool image responses to disk instead of passing their pixels
+/// into the model's vision context).
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "tif", "tiff", "heic", "heif", "pdf",
+    "mp4", "mov", "webm", "mp3", "wav", "ogg", "flac", "m4a",
+];
+
+/// Whether `path` has a media extension supported by agy's built-in `read_file`.
+pub fn is_media_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            MEDIA_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+/// Whether a `session/request_permission` payload is allowed: shroom's own
+/// MCP tools, plus `read_file` when targeting media files.
+fn allow_permission(params: &Value) -> bool {
+    let Some(call) = params.get("toolCall") else {
+        return false;
+    };
+    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+    if allow_tool(name) {
+        return true;
+    }
+    if name != "read_file" {
+        return false;
+    }
+    let mut paths = Vec::new();
+    for field in ["rawInput", "args"] {
+        if let Some(obj) = call.get(field) {
+            for key in ["Path", "path"] {
+                if let Some(p) = obj.get(key).and_then(Value::as_str) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    if let Some(locations) = call.get("locations").and_then(Value::as_array) {
+        for loc in locations {
+            if let Some(p) = loc.get("path").and_then(Value::as_str) {
+                paths.push(p);
+            }
+        }
+    }
+    paths.iter().all(|path| is_media_path(path))
+}
+
+/// The reply to a session/request_permission: allow shroom's own MCP tools
+/// (and `read_file` for media files), refuse everything else (the option whose
+/// kind is a reject, else cancelled).
 pub fn permission_reply(id: &Value, params: &Value) -> Value {
-    let name = params
-        .get("toolCall")
-        .and_then(|call| call.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let want = if allow_tool(name) { "allow" } else { "reject" };
+    let want = if allow_permission(params) {
+        "allow"
+    } else {
+        "reject"
+    };
     let option = params
         .get("options")
         .and_then(Value::as_array)
@@ -348,23 +402,41 @@ pub const GATE_FILE: &str = "shroom-gate.sh";
 
 /// agy's PreToolUse hook. agy sends the call as JSON on stdin. The gate allows
 /// it only when the input has exactly one "name" key (toolCall.name) and that
-/// name is one of shroom's MCP tools. Anything else, or input it cannot read,
-/// is refused. Each decision is appended to gate.log beside the script.
+/// name is one of shroom's MCP tools, or `read_file` targeting a media file
+/// (image/PDF/audio/video, because agy offloads MCP image results to disk
+/// instead of passing their pixels to the model). Anything else, or input it
+/// cannot read, is refused. Each decision is appended to gate.log beside the
+/// script.
 pub const GATE_SCRIPT: &str = r##"#!/bin/sh
 input=$(cat)
-keys=$(printf '%s' "$input" | grep -o '"name"[[:space:]]*:' | wc -l | tr -d ' ')
-name=$(printf '%s' "$input" | tr -d '\n' | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+flat=$(printf '%s' "$input" | tr -d '\n\r')
+keys=$(printf '%s' "$flat" | grep -o '"name"[[:space:]]*:' | wc -l | tr -d ' ')
+name=$(printf '%s' "$flat" | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
 decision=deny
+reason='shroom: built-in tools are off; use the js tool'
 if [ "$keys" = 1 ]; then
   case "$name" in
     mcp_shroom_*) decision=allow ;;
+    read_file)
+      pkeys=$(printf '%s' "$flat" | grep -o '"[Pp]ath"[[:space:]]*:' | wc -l | tr -d ' ')
+      if [ "$pkeys" = 1 ]; then
+        path=$(printf '%s' "$flat" | grep -o '"[Pp]ath"[[:space:]]*:[[:space:]]*"[^"\\]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/' | tr '[:upper:]' '[:lower:]')
+        case "$path" in
+          *.png|*.jpg|*.jpeg|*.webp|*.gif|*.bmp|*.avif|*.tif|*.tiff|*.heic|*.heif|*.pdf|*.mp4|*.mov|*.webm|*.mp3|*.wav|*.ogg|*.flac|*.m4a)
+            decision=allow ;;
+        esac
+      fi
+      if [ "$decision" != allow ]; then
+        reason='shroom: read_file is allowed only for image/media files; use the js tool read() for text files'
+      fi
+      ;;
   esac
 fi
 printf '%s %s\n' "$decision" "$name" >> "$(dirname "$0")/gate.log"
 if [ "$decision" = allow ]; then
   printf '%s\n' '{"decision":"allow"}'
 else
-  printf '%s\n' '{"decision":"deny","reason":"shroom: built-in tools are off; use the js tool"}'
+  printf '{"decision":"deny","reason":"%s"}\n' "$reason"
 fi
 "##;
 
@@ -1242,16 +1314,51 @@ mod gate_tests {
     }
 
     #[test]
-    fn permission_allows_shroom_tools_only() {
+    fn gate_allows_read_file_for_media_only() {
+        let png = r#"{"transcriptPath":"/tmp/t.jsonl","artifactDirectoryPath":"/tmp/a","toolCall":{"name":"read_file","args":{"Path":"/home/fox/img/cat photo.png"}},"stepIdx":5}"#;
+        assert_eq!(run_gate(png), r#"{"decision":"allow"}"#);
+        let upper = r#"{"toolCall":{"name":"read_file","args":{"Path":"/tmp/SHOT.JPG"}}}"#;
+        assert_eq!(run_gate(upper), r#"{"decision":"allow"}"#);
+        let pdf = r#"{"toolCall":{"name":"read_file","args":{"Path":"/tmp/spec.pdf"}}}"#;
+        assert_eq!(run_gate(pdf), r#"{"decision":"allow"}"#);
+        let code = r#"{"toolCall":{"name":"read_file","args":{"Path":"/home/fox/src/main.rs"}}}"#;
+        let denied = run_gate(code);
+        assert!(denied.contains(r#""deny""#), "{denied}");
+        assert!(denied.contains("image/media"), "{denied}");
+        let no_ext = r#"{"toolCall":{"name":"read_file","args":{"Path":"/etc/passwd"}}}"#;
+        assert!(run_gate(no_ext).contains(r#""deny""#));
+        let smuggled_path = r#"{"toolCall":{"name":"read_file","args":{"Path":"/etc/passwd","path":"/tmp/ok.png"}}}"#;
+        assert!(run_gate(smuggled_path).contains(r#""deny""#));
+        let missing_path = r#"{"toolCall":{"name":"read_file","args":{}}}"#;
+        assert!(run_gate(missing_path).contains(r#""deny""#));
+    }
+
+    #[test]
+    fn permission_allows_shroom_tools_and_media_read_file() {
         let options = json!([{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]);
         let shroom = json!({"toolCall": {"name": "mcp_shroom_js"}, "options": options.clone()});
         assert_eq!(
             permission_reply(&json!(1), &shroom)["result"]["outcome"]["optionId"],
             "yes"
         );
+        let media = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "/tmp/a.png"}}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(2), &media)["result"]["outcome"]["optionId"],
+            "yes"
+        );
+        let loc_media = json!({"toolCall": {"name": "read_file", "locations": [{"path": "/tmp/b.JPG"}]}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(3), &loc_media)["result"]["outcome"]["optionId"],
+            "yes"
+        );
+        let code = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "/tmp/a.rs"}}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(4), &code)["result"]["outcome"]["optionId"],
+            "no"
+        );
         let builtin = json!({"toolCall": {"name": "run_command"}, "options": options});
         assert_eq!(
-            permission_reply(&json!(2), &builtin)["result"]["outcome"]["optionId"],
+            permission_reply(&json!(5), &builtin)["result"]["outcome"]["optionId"],
             "no"
         );
     }
