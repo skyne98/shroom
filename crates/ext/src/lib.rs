@@ -497,24 +497,33 @@ impl Ext {
     /// The lines the plugins show above the message box for a session, each
     /// with the command it opens on a click (the plugin's first command;
     /// None when it offers none, so the line is one a click only reads).
+    /// Asked plugin by plugin, not through `ask`: a plugin with no line
+    /// of its own replies nothing, and zipping the surviving replies
+    /// against every plugin would hand its neighbour's lines the wrong
+    /// command to open (the tasks tally opened the goal card).
     pub fn panel(&mut self, ctx: &str) -> Vec<(String, Option<String>)> {
         self.refresh();
-        let replies = self.ask(PANEL_HOOK, ctx.as_bytes());
-        self.plugins
-            .iter()
-            .zip(replies)
-            .filter_map(|(loaded, reply)| {
-                let lines = sonic_rs::from_slice::<Lines>(&reply).ok()?;
-                let opens = loaded.commands.first().map(|command| command.name.clone());
-                Some(
-                    lines
-                        .lines
-                        .into_iter()
-                        .map(move |line| (line, opens.clone())),
-                )
-            })
-            .flatten()
-            .collect()
+        let mut lines = Vec::new();
+        for loaded in &mut self.plugins {
+            if !loaded.plugin.function_exists(PANEL_HOOK) {
+                continue;
+            }
+            let Ok(reply) = loaded
+                .plugin
+                .call::<&[u8], Vec<u8>>(PANEL_HOOK, ctx.as_bytes())
+            else {
+                continue;
+            };
+            if reply.is_empty() || reply == b"null" {
+                continue;
+            }
+            let Ok(panel) = sonic_rs::from_slice::<Lines>(&reply) else {
+                continue;
+            };
+            let opens = loaded.commands.first().map(|command| command.name.clone());
+            lines.extend(panel.lines.into_iter().map(|line| (line, opens.clone())));
+        }
+        lines
     }
 
     pub fn is_empty(&self) -> bool {
@@ -752,6 +761,81 @@ mod tests {
         assert_eq!(dialog.title, "demo");
         assert_eq!(dialog.lines, vec!["hello from a plugin".to_string()]);
         assert!(ext.command("nope", "").is_none(), "nobody's command");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A plugin declaring one command and answering `shroom_panel` with
+    /// `panel` (None: it exports the hook but replies nothing, the way
+    /// the goal plugin does while it has no goal to show).
+    fn panel_plugin(name: &str, panel: Option<&str>) -> Vec<u8> {
+        let quoted = |text: &str| {
+            let debug = format!("{:?}", text);
+            format!("{}\\00\"", &debug[..debug.len() - 1])
+        };
+        let commands = format!("[{{\"name\":\"{name}\",\"about\":\"x\"}}]");
+        let panel_fn = if panel.is_some() {
+            "(func (export \"shroom_panel\") (result i32) (call $say (i32.const 3072)))"
+        } else {
+            "(func (export \"shroom_panel\") (result i32) (i32.const 0))"
+        };
+        let wat = format!(
+            r#"(module
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (memory 2)
+  (data (i32.const 1024) {})
+  (data (i32.const 3072) {})
+  (func $say (param $from i32) (result i32)
+    (local $out i64) (local $i i32) (local $len i32)
+    (block $end
+      (loop $scan
+        (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $from) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (local.set $len (local.get $i))
+    (local.set $out (call $alloc (i64.extend_i32_u (local.get $len))))
+    (local.set $i (i32.const 0))
+    (block $copied
+      (loop $copy
+        (br_if $copied (i32.ge_u (local.get $i) (local.get $len)))
+        (call $store_u8
+          (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
+          (i32.load8_u (i32.add (local.get $from) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (call $output_set (local.get $out) (i64.extend_i32_u (local.get $len)))
+    (i32.const 0))
+  (func (export "shroom_commands") (result i32) (call $say (i32.const 1024)))
+  {}
+)"#,
+            quoted(&commands),
+            quoted(panel.unwrap_or("")),
+            panel_fn
+        );
+        wat::parse_str(&wat).unwrap()
+    }
+
+    /// A panel line opens the command of the plugin that wrote it, even
+    /// when an earlier plugin (goal before tasks, by file name) has no
+    /// panel line of its own: the replies must stay paired with their
+    /// plugins, or the tasks tally opens the goal card.
+    #[test]
+    fn a_panel_line_opens_its_own_plugins_command() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        std::fs::write(dir.join("a.wasm"), panel_plugin("goal", None)).unwrap();
+        std::fs::write(
+            dir.join("b.wasm"),
+            panel_plugin("tasks", Some("{\"lines\":[\"doing thing\"]}")),
+        )
+        .unwrap();
+        let mut ext = Ext::load_dir(&dir);
+        assert_eq!(
+            ext.panel("{}"),
+            vec![("doing thing".to_string(), Some("tasks".to_string()))],
+            "the line carries its own plugin's command"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
