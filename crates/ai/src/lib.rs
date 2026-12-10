@@ -1154,6 +1154,61 @@ struct Accum {
     usage: Usage,
     stop: StopReason,
 }
+fn append_detail(details: &mut Vec<Value>, detail: Value) {
+    // Pi's appendOpenAIReasoningDetail: merge same-index text/summary
+    let same_index = |a: &Value, b: &Value| {
+        let a_idx = a.get("index").and_then(|v| v.as_i64());
+        let b_idx = b.get("index").and_then(|v| v.as_i64());
+        a_idx.is_none() || b_idx.is_none() || a_idx == b_idx
+    };
+    if let Some(last) = details.last_mut() {
+        let last_type = last.get("type").and_then(|v| v.as_str());
+        let new_type = detail.get("type").and_then(|v| v.as_str());
+        if same_index(last, &detail) {
+            if last_type == Some("reasoning.text") && new_type == Some("reasoning.text") {
+                if let Some(new_text) = detail.get("text").and_then(|v| v.as_str()) {
+                    let merged = match last.get("text").and_then(|v| v.as_str()) {
+                        Some(s) => format!("{}{}", s, new_text),
+                        None => new_text.to_string(),
+                    };
+                    last["text"] = Value::String(merged);
+                }
+                if last.get("signature").is_none() {
+                    if let Some(sig) = detail.get("signature").cloned() {
+                        last["signature"] = sig;
+                    }
+                }
+                for key in ["id", "format", "index"] {
+                    if last.get(key).is_none() {
+                        if let Some(v) = detail.get(key).cloned() {
+                            last[key] = v;
+                        }
+                    }
+                }
+                return;
+            }
+            if last_type == Some("reasoning.summary") && new_type == Some("reasoning.summary") {
+                if let Some(new_sum) = detail.get("summary").and_then(|v| v.as_str()) {
+                    let merged = match last.get("summary").and_then(|v| v.as_str()) {
+                        Some(s) => format!("{}{}", s, new_sum),
+                        None => new_sum.to_string(),
+                    };
+                    last["summary"] = Value::String(merged);
+                }
+                for key in ["id", "format", "index"] {
+                    if last.get(key).is_none() {
+                        if let Some(v) = detail.get(key).cloned() {
+                            last[key] = v;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+    details.push(detail);
+}
+
 
 impl Accum {
     fn on(&mut self, event: ChatStreamEvent) -> Vec<Event> {
@@ -1253,12 +1308,13 @@ impl Accum {
                             }
                         }
                     }
-                    // OpenRouter reasoning_details: keep verbatim for passback.
+                    // OpenRouter reasoning_details: keep verbatim for passback,
+                    // merging same-index text/summary like pi does (appendOpenAIReasoningDetail).
                     for part in captured.parts() {
                         if let ContentPart::Custom(custom) = part
                             && custom.typ().is_some_and(|t| t.starts_with("reasoning."))
                         {
-                            self.details.push(custom.data.clone());
+                            append_detail(&mut self.details, custom.data.clone());
                         }
                     }
                 }
