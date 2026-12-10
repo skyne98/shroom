@@ -73,8 +73,11 @@ fn main() {
                 }
             }
             "panel" => {
-                for line in ext.panel(&ctx(a, "")) {
-                    println!("| {line}");
+                for (line, opens) in ext.panel(&ctx(a, "")) {
+                    match opens {
+                        Some(name) => println!("| {line}  (click: /{name})"),
+                        None => println!("| {line}"),
+                    }
                 }
             }
             "remind" => {

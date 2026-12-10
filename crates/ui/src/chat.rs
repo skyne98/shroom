@@ -1653,6 +1653,9 @@ enum Hit {
     /// A running job's dock row: a click opens its log, or on the × at its
     /// end, stops it.
     Job(String),
+    /// A plugin panel row (the tasks tally above the box): a click runs the
+    /// plugin command it carries, like typing a slash command.
+    Panel(String),
     /// Column ranges that act like pressing a key (status hints).
     Zones(Vec<Zone>),
     /// Prompt row, index into `Chat::input_map`.
@@ -1663,6 +1666,15 @@ enum Hit {
 
 /// A clickable column range and the key it presses.
 type Zone = (Range<usize>, Key, Mods);
+
+/// What a dock row's click does: a job row opens its log, a plugin panel
+/// row opens the plugin's card; anything else is read-only.
+#[derive(Clone, Debug)]
+enum DockLink {
+    None,
+    Job(String),
+    Panel(String),
+}
 
 /// The job log dialog: whose job, and how far up from its newest line the
 /// view is scrolled (0 follows it as it prints).
@@ -1905,7 +1917,7 @@ pub struct Chat {
     auto_runs: HashMap<DocId, usize>,
     /// The plugins' panel as last asked: for which session, when, what.
     /// Frames redraw often; plugins are asked a few times a second.
-    panel: std::sync::Mutex<Option<(DocId, std::time::Instant, Vec<String>)>>,
+    panel: std::sync::Mutex<Option<(DocId, std::time::Instant, Vec<(String, Option<String>)>)>>,
     /// A card a plugin's command put on screen, closed with esc.
     dialog: Option<shroom_core::Dialog>,
     dialog_scroll: usize,
@@ -2606,6 +2618,7 @@ impl Chat {
             | Hit::Output(_)
             | Hit::Unqueue(_)
             | Hit::Job(_)
+            | Hit::Panel(_)
             | Hit::Starter(_),
         ) = self.hits.get(row).and_then(Option::as_ref)
         {
@@ -3037,6 +3050,13 @@ impl Chat {
                         id,
                         scroll: 0,
                     });
+                }
+                return Outcome::Redraw;
+            }
+            Some(Hit::Panel(name)) => {
+                self.plugin_commands = self.client.commands();
+                if let Some(index) = self.plugin_commands.iter().position(|c| c.name == name) {
+                    self.run_plugin(index, "");
                 }
                 return Outcome::Redraw;
             }
@@ -3540,13 +3560,13 @@ impl Chat {
             .unwrap_or_default()
     }
 
-    fn dock(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
+    fn dock(&self, doc: DocId, width: usize) -> Vec<(Row, DockLink)> {
         // The plugins' panel, then background jobs (what the session is
         // running), then the agents.
-        let mut rows: Vec<(Row, Option<String>)> = self
+        let mut rows: Vec<(Row, DockLink)> = self
             .panel_rows(doc, width)
             .into_iter()
-            .map(|row| (row, None))
+            .map(|(row, opens)| (row, opens.map_or(DockLink::None, DockLink::Panel)))
             .collect();
         rows.extend(self.job_rows(doc, width));
         let mut agents = Vec::new();
@@ -3580,21 +3600,24 @@ impl Chat {
         if !rows.is_empty() && !agents.is_empty() {
             agents.insert(0, Row::new());
         }
-        rows.extend(agents.into_iter().map(|row| (row, None)));
+        rows.extend(agents.into_iter().map(|row| (row, DockLink::None)));
         // Air between the transcript and the dock.
         if !rows.is_empty() {
-            rows.insert(0, (Row::new(), None));
+            rows.insert(0, (Row::new(), DockLink::None));
         }
         rows
     }
 
     /// The session's running background jobs, as dock rows, each with the id
     /// of the job it stands for (so a click can act on it).
-    fn job_rows(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
+    fn job_rows(&self, doc: DocId, width: usize) -> Vec<(Row, DockLink)> {
         let Some(jobs) = self.jobs(doc) else {
             return Vec::new();
         };
         layout::job_rows(&jobs.running(), width)
+            .into_iter()
+            .map(|(row, id)| (row, id.map_or(DockLink::None, DockLink::Job)))
+            .collect()
     }
 
     /// Running subagents of `doc` as live rows: each with its current
@@ -4931,7 +4954,8 @@ impl Chat {
 
     /// The panel plugins keep above the message box for `doc`: one row a
     /// line, its leading mark in the accent, what follows a " · " dimmed.
-    fn panel_rows(&self, doc: DocId, width: usize) -> Vec<Row> {
+    /// Each row carries the command a click on it runs (None: read-only).
+    fn panel_rows(&self, doc: DocId, width: usize) -> Vec<(Row, Option<String>)> {
         let mut cache = self.panel.lock().unwrap_or_else(|err| err.into_inner());
         let fresh = cache.as_ref().is_some_and(|(at_doc, at, _)| {
             *at_doc == doc && at.elapsed() < std::time::Duration::from_millis(250)
@@ -4946,7 +4970,7 @@ impl Chat {
         };
         lines
             .iter()
-            .map(|line| {
+            .map(|(line, opens)| {
                 let line = layout::clip(line, width);
                 let (head, tail) = match line.find(" · ") {
                     Some(at) => (&line[..at], &line[at..]),
@@ -4963,7 +4987,7 @@ impl Chat {
                 if !tail.is_empty() {
                     row.push(run(tail.to_string(), DIM));
                 }
-                row
+                (row, opens.clone())
             })
             .collect()
     }
@@ -7266,7 +7290,7 @@ impl Chat {
                         layout::hover_copy(row, copy.cols.clone());
                     }
                 }
-                Some(Hit::Unqueue(_) | Hit::Job(_) | Hit::Starter(_)) => {
+                Some(Hit::Unqueue(_) | Hit::Job(_) | Hit::Panel(_) | Hit::Starter(_)) => {
                     if let Some(row) = self.hovered.and_then(|row| screen.get_mut(row)) {
                         layout::hover_row(row);
                     }
@@ -7280,14 +7304,15 @@ impl Chat {
         let dock_at = screen.len();
         // A job's row carries the × that stops it at its end, shown while the
         // pointer is on the row (red: on the ×).
-        for (index, (mut row, job)) in dock.into_iter().take(dock_shown).enumerate() {
+        for (index, (mut row, link)) in dock.into_iter().take(dock_shown).enumerate() {
             let pointer = self.hovered == Some(dock_at + index);
-            match job {
-                Some(id) => {
+            match link {
+                DockLink::Job(id) => {
                     layout::cross(&mut row, cols, pointer, pointer && self.crossed());
                     hits.push(Some(Hit::Job(id)));
                 }
-                None => hits.push(None),
+                DockLink::Panel(name) => hits.push(Some(Hit::Panel(name))),
+                DockLink::None => hits.push(None),
             }
             screen.push(row);
         }
@@ -7387,6 +7412,7 @@ impl Chat {
                     | Hit::Output(_)
                     | Hit::Unqueue(_)
                     | Hit::Job(_)
+                    | Hit::Panel(_)
                     | Hit::Starter(_),
                 ) => {
                     vec![(0..cols, Cursor::Pointer)]
@@ -8090,6 +8116,9 @@ impl Chat {
                     } else {
                         "click shows its log"
                     });
+                }
+                Some(Hit::Panel(_)) if self.pointer == self.hovered => {
+                    items.push("click opens the panel");
                 }
                 _ => {}
             }
@@ -11919,6 +11948,78 @@ mod key_tests {
         // esc closes it.
         chat.key(Key::Esc, NONE);
         assert!(chat.dialog.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Same plugin plus a panel line (`shroom_panel`): the tally above the
+    /// box. Clicking it must open the plugin's card, like typing its command.
+    const PANEL_COMMANDS: &str = r#"
+
+(module
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (memory 2)
+  (data (i32.const 1024) "[{\"name\":\"demo\",\"about\":\"Open a card\"}]\00")
+  (data (i32.const 2048) "{\"title\":\"demo\",\"lines\":[\"hello from a plugin\"]}\00")
+  (data (i32.const 3072) "{\"lines\":[\"1/3 done\"]}\00")
+  (func $say (param $from i32) (result i32)
+    (local $out i64) (local $i i32) (local $len i32)
+    (block $end
+      (loop $scan
+        (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $from) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (local.set $len (local.get $i))
+    (local.set $out (call $alloc (i64.extend_i32_u (local.get $len))))
+    (local.set $i (i32.const 0))
+    (block $copied
+      (loop $copy
+        (br_if $copied (i32.ge_u (local.get $i) (local.get $len)))
+        (call $store_u8
+          (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
+          (i32.load8_u (i32.add (local.get $from) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (call $output_set (local.get $out) (i64.extend_i32_u (local.get $len)))
+    (i32.const 0))
+  (func (export "shroom_commands") (result i32) (call $say (i32.const 1024)))
+  (func (export "shroom_command") (result i32) (call $say (i32.const 2048)))
+  (func (export "shroom_panel") (result i32) (call $say (i32.const 3072)))
+)
+
+"#;
+
+    #[test]
+    fn clicking_a_panel_row_opens_the_plugins_card() {
+        let dir = std::env::temp_dir().join(format!("shroom-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        std::fs::write(
+            dir.join("extensions/demo.wasm"),
+            wat::parse_str(PANEL_COMMANDS).unwrap(),
+        )
+        .unwrap();
+        let mut chat = Chat::open_in(dir.clone());
+        let frame = chat.frame(80, 24);
+        let shown: Vec<String> = frame
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        assert!(
+            shown.iter().any(|row| row.contains("1/3 done")),
+            "the panel line is on screen: {shown:?}"
+        );
+        let row = frame.dock.start + 1;
+        assert!(
+            matches!(chat.hits.get(row), Some(Some(super::Hit::Panel(name))) if name == "demo"),
+            "the panel row is clickable"
+        );
+        chat.click(row, chat.margin + 2, 1, NONE);
+        let dialog = chat.dialog.as_ref().expect("the card opens");
+        assert_eq!(dialog.title, "demo");
+        assert_eq!(dialog.lines, vec!["hello from a plugin".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

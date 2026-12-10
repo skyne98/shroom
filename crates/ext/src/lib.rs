@@ -494,12 +494,26 @@ impl Ext {
             .find(|next| !next.prompt.trim().is_empty())
     }
 
-    /// The lines the plugins show above the message box for a session.
-    pub fn panel(&mut self, ctx: &str) -> Vec<String> {
-        self.ask(PANEL_HOOK, ctx.as_bytes())
+    /// The lines the plugins show above the message box for a session, each
+    /// with the command it opens on a click (the plugin's first command;
+    /// None when it offers none, so the line is one a click only reads).
+    pub fn panel(&mut self, ctx: &str) -> Vec<(String, Option<String>)> {
+        self.refresh();
+        let replies = self.ask(PANEL_HOOK, ctx.as_bytes());
+        self.plugins
             .iter()
-            .filter_map(|reply| sonic_rs::from_slice::<Lines>(reply).ok())
-            .flat_map(|lines| lines.lines)
+            .zip(replies)
+            .filter_map(|(loaded, reply)| {
+                let lines = sonic_rs::from_slice::<Lines>(&reply).ok()?;
+                let opens = loaded.commands.first().map(|command| command.name.clone());
+                Some(
+                    lines
+                        .lines
+                        .into_iter()
+                        .map(move |line| (line, opens.clone())),
+                )
+            })
+            .flatten()
             .collect()
     }
 
