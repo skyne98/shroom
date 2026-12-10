@@ -1585,9 +1585,15 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
     match err.kind {
         Kind::Auth => {
             let _ = key;
-            format!(
-                "{provider} rejected the API key · ctrl+k enters a new key · ctrl+l other model"
-            )
+            if detail.to_lowercase().contains("expired") {
+                format!(
+                    "{provider} says this API key has expired · create a new one in the provider console and ctrl+k enters it · ctrl+l other model"
+                )
+            } else {
+                format!(
+                    "{provider} rejected the API key · ctrl+k enters a new key · ctrl+l other model"
+                )
+            }
         }
         Kind::Billing => {
             format!("{provider} account is out of credit · top up, or ctrl+l other model")

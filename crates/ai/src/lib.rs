@@ -147,7 +147,17 @@ pub fn classify(status: Option<u16>, text: &str) -> Error {
         "input token count",
         "reduce the length",
     ]);
+    // A 403 that names a region or a forbidden country is not a key
+    // problem: retrying with a new key cannot fix it, and blaming the key
+    // sends the user chasing the wrong setting. Other 403s still mean the
+    // credentials were refused.
+    let region_blocked = has(&[
+        "regionerror",
+        "not available in your country",
+        "not available in your region",
+    ]);
     let kind = match status {
+        Some(403) if region_blocked => Kind::Request,
         Some(401 | 403) => Kind::Auth,
         Some(402) => Kind::Billing,
         Some(429) if has(&["quota", "insufficient", "billing", "balance", "credit"]) => {
@@ -1524,6 +1534,13 @@ mod tests {
         assert_eq!(kind(429, "You exceeded your current quota"), Kind::Billing);
         assert_eq!(kind(529, "overloaded"), Kind::Overloaded);
         assert_eq!(kind(401, "bad key"), Kind::Auth);
+        // OpenCode Go region-blocks some models with a 403: that is not a
+        // key failure, so it must not read as "enter a new key".
+        assert_eq!(
+            kind(403, "This model is not available in your country"),
+            Kind::Request
+        );
+        assert_eq!(kind(403, "forbidden"), Kind::Auth);
         assert_eq!(kind(400, "maximum context length"), Kind::Overflow);
         assert_eq!(
             kind(400, "prompt is too long: 210000 tokens > 200000 maximum"),
