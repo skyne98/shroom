@@ -616,7 +616,7 @@ pub struct Picture {
 }
 
 impl Laid {
-    fn extend(&mut self, other: Laid) {
+    pub fn extend(&mut self, other: Laid) {
         let offset = self.rows.len();
         self.copies.extend(other.copies.into_iter().map(|mut copy| {
             copy.row += offset;
@@ -723,6 +723,86 @@ impl Laid {
 /// (thinking, tool programs, markdown text), one blank row between turns.
 /// `copy` labels code headers when the client has a mouse.
 pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
+    let parsed = transcript(body);
+    // A long session lays out in parallel: blocks are independent given
+    // their line bases, and the merge is offset arithmetic. Small ones
+    // stay on the one thread (spawning would cost more than it saves).
+    if parsed.len() >= 2000 {
+        parallel_rows(&parsed, width, copy, fold)
+    } else {
+        lines_rows(&parsed, width, copy, fold, false)
+    }
+}
+
+/// `lines_rows` over prompt-group chunks on every core, merged in order.
+/// A chunk starts at a prompt line (or the very first line), so no block
+/// straddles a boundary; the blank row between blocks becomes one row
+/// pushed before each chunk after the first, exactly as the serial loop
+/// pushes it before every block of a non-empty layout.
+fn parallel_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    if workers <= 1 {
+        return lines_rows(parsed, width, copy, fold, false);
+    }
+    let mut starts: Vec<usize> = vec![0];
+    for (i, line) in parsed.iter().enumerate() {
+        if i > 0 && line.role == Role::User && parsed[i - 1].role != Role::User {
+            starts.push(i);
+        }
+    }
+    let chunks = workers.min(starts.len());
+    if chunks <= 1 {
+        return lines_rows(parsed, width, copy, fold, false);
+    }
+    let per = starts.len().div_ceil(chunks);
+    let bounds: Vec<(usize, usize)> = starts
+        .chunks(per)
+        .map(|group| {
+            (
+                group[0],
+                group.last().copied().map_or(parsed.len(), |s| {
+                    starts
+                        .iter()
+                        .filter(|&&at| at > s)
+                        .min()
+                        .copied()
+                        .unwrap_or(parsed.len())
+                }),
+            )
+        })
+        .collect();
+    let parts: Vec<Laid> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bounds
+            .iter()
+            .map(|&(lo, hi)| {
+                let base = fold.base + lo;
+                scope.spawn(move || {
+                    lines_rows(&parsed[lo..hi], width, copy, Fold { base, ..fold }, false)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut laid = Laid::default();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 && !laid.rows.is_empty() {
+            laid.rows.push(Row::new());
+        }
+        laid.extend(part);
+    }
+    laid
+}
+
+/// The last blocks of a transcript (from a prompt group start), laid out
+/// on their own: with `fold.base` set to the slice's first line index the
+/// keys match the whole-transcript layout, so the result can be spliced
+/// onto a cached prefix instead of re-laying every turn on each append.
+pub fn tail_rows(body: &[String], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
     lines_rows(&transcript(body), width, copy, fold, false)
 }
 
@@ -2424,6 +2504,35 @@ pub fn slice(row: &[Run], cols: Range<usize>) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parallel layout is the serial one, chunk boundaries and all:
+    /// same rows, same index bookkeeping, whatever the fold state.
+    #[test]
+    fn parallel_layout_matches_serial_layout() {
+        let mut text = String::new();
+        for i in 0..800 {
+            text.push_str(&crate::user_turn(&format!("prompt {i}")));
+            text.push_str(&format!("{}work {i}\t1 call · 0.1s\n", crate::PROGRAM));
+            text.push_str(&format!("{}✓\tsh\techo {i}\texit 0", crate::CALL));
+            text.push_str(&format!(
+                "answer {i} with **bold** and a fence:\n\n```rust\nfn f{i}() {{}}\n```\n"
+            ));
+        }
+        let body: Vec<String> = text.lines().map(str::to_string).collect();
+        let parsed = crate::transcript(&body);
+        assert!(parsed.len() >= 2000, "big enough to really chunk");
+        let serial = lines_rows(&parsed, 80, Some("copy"), Fold::default(), false);
+        let parallel = parallel_rows(&parsed, 80, Some("copy"), Fold::default());
+        assert_eq!(parallel.rows, serial.rows);
+        assert_eq!(parallel.copies, serial.copies);
+        assert_eq!(parallel.images, serial.images);
+        assert_eq!(parallel.folds, serial.folds);
+        assert_eq!(parallel.spans, serial.spans);
+        assert_eq!(parallel.outputs, serial.outputs);
+        assert_eq!(parallel.panels, serial.panels);
+        assert_eq!(parallel.times, serial.times);
+        assert_eq!(parallel.anchors, serial.anchors);
+    }
 
     fn texts(rows: &[Row]) -> Vec<String> {
         rows.iter()

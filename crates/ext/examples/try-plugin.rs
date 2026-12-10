@@ -31,7 +31,7 @@ fn main() {
 
     let mut view = View {
         title: "demo".into(),
-        transcript: vec!["a line of chat".into()],
+        transcript: vec!["a line of chat".into()].into(),
         ..View::default()
     };
     for n in 1..=3 {
@@ -49,7 +49,8 @@ fn main() {
     let mut long = View {
         transcript: (0..2000)
             .map(|n| format!("line {n} of a long session"))
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         ..View::default()
     };
     let bytes = sonic_rs::to_vec(&long).map(|json| json.len()).unwrap_or(0);

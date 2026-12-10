@@ -1629,11 +1629,33 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
 }
 
 /// Laid-out stored transcript, rebuilt only when it or the width changes.
+/// A cheap fingerprint of a body's head and tail: an append keeps the
+/// head (and grows the tail), so matching marks family the two bodies;
+/// a wholesale same-length replace changes them.
+fn body_mark(body: &str) -> u64 {
+    let head: u64 = body.bytes().take(32).fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    let tail: u64 = body.bytes().rev().take(32).fold(
+        0x84222325cbf29ce4u64.wrapping_sub(1469598103934665603),
+        |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3),
+    );
+    head ^ tail.rotate_left(23)
+}
+
 struct Cache {
     version: u64,
     width: usize,
     laid: Laid,
     has_code: bool,
+    /// What the layout below was laid from, for splicing a grown tail onto
+    /// it instead of re-laying the whole transcript: the session, its
+    /// body's length and head fingerprint, and the fold state's version.
+    doc: DocId,
+    body_len: usize,
+    head_mark: u64,
+    fold_version: u64,
+    details: bool,
 }
 
 /// What a click on a screen row does.
@@ -1984,7 +2006,14 @@ pub struct Chat {
     clock: Clock,
     /// Bumped on every transcript change so layout runs once per change.
     version: u64,
+    /// Bumped whenever the fold state (open steps, open outputs, the
+    /// details switch) changes: a cached layout is only reusable when
+    /// this matches, spliced or not.
+    fold_version: u64,
     cache: Option<Cache>,
+    /// Layouts of sessions switched away from, kept so coming back lays
+    /// out nothing (bounded; eviction just means a re-layout later).
+    stash: HashMap<DocId, Cache>,
     /// Rows scrolled up from the bottom; limits as of the last frame.
     scroll: usize,
     /// Scrolling is a step, not a glide (a terminal has no pixels to spare).
@@ -2036,6 +2065,12 @@ pub struct Chat {
     /// and the rows below the stored ones (the answer in flight).
     shown_from: (usize, usize),
     tail_rows: Vec<Row>,
+    /// The in-flight answer's layout, keyed by a hash of its serialized
+    /// text: between token batches (a tool running, a pause) the text is
+    /// unchanged and re-laying it every frame would just spin. A changed
+    /// text lays out fresh; a fold in flight bypasses the cache entirely
+    /// (its rows are spliced in place).
+    live_cache: Option<(u64, usize, u64, Laid)>,
     /// A model call failed transiently: (what, when the retry starts).
     retrying: Option<(String, std::time::Instant)>,
     /// The last failed run, kept so Enter on an empty box continues it.
@@ -2176,7 +2211,9 @@ impl Chat {
             picker: Picker::default(),
             clock: Clock::default(),
             version: 0,
+            fold_version: 0,
             cache: None,
+            stash: HashMap::new(),
             scroll: 0,
             max_scroll: 0,
             viewport: 0,
@@ -2198,6 +2235,7 @@ impl Chat {
             controls: motion::Controls::default(),
             shown_from: (0, 0),
             tail_rows: Vec::new(),
+            live_cache: None,
             retrying: None,
             failed: None,
             scrubbing: false,
@@ -2288,10 +2326,18 @@ impl Chat {
             && self.editor.text().trim().is_empty()
     }
 
+    /// Drop the viewed session's layout (and its stashed twin): the next
+    /// frame lays it out again, spliced from what it can reuse.
+    fn invalidate_layout(&mut self) {
+        self.cache = None;
+        self.stash.remove(&self.viewed_doc());
+    }
+
     /// Pointer clients (gpui) call this once; enables click targets.
     pub fn with_mouse(mut self) -> Self {
         self.mouse = true;
         self.cache = None;
+        self.stash.clear();
         self
     }
 
@@ -3230,7 +3276,7 @@ impl Chat {
         changed |= self.mesh_poll();
         // A preview finished: lay the transcript out again with it.
         if crate::thumbs::take_ready() {
-            self.cache = None;
+            self.invalidate_layout();
             changed = true;
         }
         while let Ok((number, prepared)) = self.preparing.try_recv() {
@@ -4154,6 +4200,7 @@ impl Chat {
         if !open.remove(&key) {
             open.insert(key);
         }
+        self.fold_version += 1;
         // The row clicked may be the gist under the call: pin the call's row.
         let head = self
             .hits
@@ -4167,7 +4214,7 @@ impl Chat {
             row: if head { row - 1 } else { row },
             scroll: None,
         });
-        self.cache = None;
+        self.invalidate_layout();
         self.picked = None;
     }
 
@@ -4190,6 +4237,7 @@ impl Chat {
         // and is laid out again on every frame of the answer).
         if open {
             self.unfolded.entry(doc).or_default().insert(key, true);
+            self.fold_version += 1;
         }
         self.folding = Some(Folding { key, open });
         self.motions.enter(Anim::Fold, 0.0, 1.0, Ease::RESIZE);
@@ -4197,7 +4245,7 @@ impl Chat {
             // Reduced motion, or no frames coming: over before it started.
             self.settle_fold();
         }
-        self.cache = None;
+        self.invalidate_layout();
         // Rows below the fold move: the selection would land on others.
         self.picked = None;
     }
@@ -4219,6 +4267,7 @@ impl Chat {
             // The cache at the end of a frame puts that layout back, so the
             // version is what makes the next frame lay it out again.
             self.version += 1;
+            self.fold_version += 1;
         }
     }
 
@@ -4227,6 +4276,12 @@ impl Chat {
     /// still there under its header. Swaps it into `laid` and returns the
     /// whole one, to be put back after the frame.
     fn folding_view(&mut self, laid: &mut Laid) -> Option<Laid> {
+        // The whole layout is cloned to be put back uncut after the frame;
+        // only a fold in flight mutates it, so only then pay for the copy
+        // (on a long session that clone was most of every frame).
+        if self.folding.is_none() {
+            return None;
+        }
         let full = laid.clone();
         self.fold_rows(laid).then_some(full)
     }
@@ -4299,6 +4354,7 @@ impl Chat {
             }
         }
         self.settings.details = !self.settings.details;
+        self.fold_version += 1;
         // The switch wins: steps opened or closed by hand follow it again.
         self.unfolded.clear();
         self.notice = Some(if self.settings.details {
@@ -4307,7 +4363,7 @@ impl Chat {
             "✓ finished work folded · ctrl+o shows it".into()
         });
         self.settings.save(&self.settings_path);
-        self.cache = None;
+        self.invalidate_layout();
     }
 
     pub fn key(&mut self, key: Key, mods: Mods) -> Outcome {
@@ -6014,7 +6070,7 @@ impl Chat {
         if let Some(doc) = moved {
             self.dispatch(Action::Select(doc));
         }
-        self.cache = None;
+        self.invalidate_layout();
         self.stale_panel();
         self.notice = Some(format!("moved to {}", home_short(cwd)));
     }
@@ -6830,30 +6886,113 @@ impl Chat {
         // the text (code panels and the prompt band reach the edge).
         let width = cols - 2;
         let viewed_doc = self.client.app().selected().map_or(0, |doc| doc.id);
+        // Another session's layout is parked, this one's adopted: coming
+        // back to a session lays out nothing if it was framed before.
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.doc != viewed_doc)
+        {
+            let parked = self.cache.take().expect("checked above");
+            if self.stash.len() >= 8 {
+                if let Some(evict) = self.stash.keys().next().copied() {
+                    self.stash.remove(&evict);
+                }
+            }
+            self.stash.insert(parked.doc, parked);
+        }
+        if self.cache.is_none() {
+            self.cache = self.stash.remove(&viewed_doc);
+        }
         let fresh = self
             .cache
             .as_ref()
             .is_some_and(|cache| cache.version == self.version && cache.width == width);
         if !fresh {
-            self.cache = Some(Cache {
-                version: self.version,
-                width,
-                laid: layout::transcript_rows(
-                    &view.transcript,
-                    width,
-                    copy,
-                    layout::Fold {
-                        all: self.settings.details,
-                        open: self.unfolded.get(&viewed_doc),
-                        outputs: self.outputs.get(&viewed_doc),
-                        base: 0,
-                    },
-                ),
-                has_code: view
+            let fold = layout::Fold {
+                all: self.settings.details,
+                open: self.unfolded.get(&viewed_doc),
+                outputs: self.outputs.get(&viewed_doc),
+                base: 0,
+            };
+            let body = self
+                .client
+                .app()
+                .selected()
+                .map_or("", |doc| doc.body.as_str());
+            let mark_now = body_mark(body);
+            // A grown transcript (the common case: tokens streaming in, a
+            // new turn landed) only re-lays its last prompt group: splice
+            // the tail onto the cached layout instead of re-laying every
+            // turn. Anything else -- a resize, a fold change, a truncate,
+            // another session -- lays out whole.
+            let spliced = self.cache.as_mut().and_then(|cache| {
+                if cache.doc != viewed_doc
+                    || cache.width != width
+                    || cache.fold_version != self.fold_version
+                    || cache.details != self.settings.details
+                    || body.len() < cache.body_len
+                    || (body.len() == cache.body_len && mark_now != cache.head_mark)
+                {
+                    return None;
+                }
+                // Last prompt group start in the raw lines.
+                let boundary = view
                     .transcript
                     .iter()
-                    .any(|line| line.trim_start().starts_with("```")),
+                    .rposition(|line| line.starts_with(crate::USER))?;
+                let boundary = (0..=boundary)
+                    .rev()
+                    .find(|&at| at == 0 || !view.transcript[at - 1].starts_with(crate::USER))?;
+                let top = cache
+                    .laid
+                    .anchors
+                    .iter()
+                    .filter(|(key, _)| *key <= boundary)
+                    .max_by_key(|(key, _)| *key)
+                    .map(|(_, row)| *row)
+                    .unwrap_or(0);
+                let tail_fold = layout::Fold {
+                    base: boundary,
+                    ..fold
+                };
+                let tail = layout::tail_rows(&view.transcript[boundary..], width, copy, tail_fold);
+                let kept = tail.rows.len();
+                let drop = cache.laid.rows.len().saturating_sub(top);
+                cache.laid.splice(top, drop, Vec::new());
+                cache.laid.extend(tail);
+                let has_code = cache.has_code
+                    || view.transcript[boundary..]
+                        .iter()
+                        .any(|line| line.trim_start().starts_with("```"));
+                Some((kept, has_code))
             });
+            match spliced {
+                Some((_, has_code)) => {
+                    let cache = self.cache.as_mut().expect("spliced in place");
+                    cache.version = self.version;
+                    cache.doc = viewed_doc;
+                    cache.body_len = body.len();
+                    cache.head_mark = mark_now;
+                    cache.has_code = has_code;
+                }
+                None => {
+                    self.cache = Some(Cache {
+                        version: self.version,
+                        width,
+                        laid: layout::transcript_rows(&view.transcript, width, copy, fold),
+                        has_code: view
+                            .transcript
+                            .iter()
+                            .any(|line| line.trim_start().starts_with("```")),
+                        doc: viewed_doc,
+                        body_len: body.len(),
+                        head_mark: mark_now,
+                        fold_version: self.fold_version,
+                        details: self.settings.details,
+                    });
+                }
+            }
         }
         // Out of self for the frame, so animation state can change meanwhile.
         let Some(mut cache) = self.cache.take() else {
@@ -6946,7 +7085,26 @@ impl Chat {
                 // click on one of its steps cannot open a stored step.
                 base: view.transcript.len(),
             };
-            tail = layout::live_rows(&serialize(&self.live), width, copy, fold);
+            let text = serialize(&self.live);
+            // The stored line count is in the mark too: folded-step keys
+            // in the live layout are based after it.
+            let mark = text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            }) ^ (view.transcript.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            tail = if self.folding.is_none()
+                && let Some((cached_mark, cached_width, cached_fold, laid)) = &self.live_cache
+                && *cached_mark == mark
+                && *cached_width == width
+                && *cached_fold == self.fold_version
+            {
+                laid.clone()
+            } else {
+                let laid = layout::live_rows(&text, width, copy, fold);
+                if self.folding.is_none() {
+                    self.live_cache = Some((mark, width, self.fold_version, laid.clone()));
+                }
+                laid
+            };
             // Its steps fold and open like the stored ones, on the same
             // animation: only one layout holds the step, so only one shows it.
             self.fold_rows(&mut tail);

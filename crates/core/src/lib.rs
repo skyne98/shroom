@@ -118,8 +118,10 @@ pub struct View {
     pub rows: Vec<Row>,
     pub status: String,
     pub prompt: Option<String>,
-    /// Body of the selected document, one entry per line.
-    pub transcript: Vec<String>,
+    /// Body of the selected document, one entry per line. Shared: a frame
+    /// asks for the view every tick, and cloning a whole session's lines
+    /// per frame was a visible tax on long sessions.
+    pub transcript: std::sync::Arc<Vec<String>>,
 }
 
 /// Extension seam: the client runtime passes every action and every view
@@ -189,6 +191,12 @@ pub struct App {
     next_id: DocId,
     selected: Option<DocId>,
     status: String,
+    /// The selected body split into lines, as last asked for: keyed by the
+    /// document and its body's length + address, so an append (grows the
+    /// length) or a truncate (shrinks it) re-splits, while the steady
+    /// frames between them clone the cached lines instead of re-splitting
+    /// a whole session every frame.
+    split: std::cell::RefCell<Option<(DocId, usize, usize, std::sync::Arc<Vec<String>>)>>,
 }
 
 impl App {
@@ -317,6 +325,27 @@ impl App {
         Vec::new()
     }
 
+    /// The selected document's body, one entry per line (cached; see
+    /// [`App::split`]). Shared behind an Arc: steady frames clone the
+    /// pointer, not the session.
+    fn split_lines(&self) -> std::sync::Arc<Vec<String>> {
+        let Some(doc) = self.selected() else {
+            return std::sync::Arc::new(Vec::new());
+        };
+        let key = (doc.id, doc.body.len(), doc.body.as_ptr() as usize);
+        let mut split = self.split.borrow_mut();
+        let stale = !matches!(&*split, Some((id, len, ptr, _)) if (*id, *len, *ptr) == key);
+        if stale {
+            *split = Some((
+                key.0,
+                key.1,
+                key.2,
+                std::sync::Arc::new(doc.body.lines().map(str::to_string).collect()),
+            ));
+        }
+        split.as_ref().expect("just filled").3.clone()
+    }
+
     pub fn view(&self) -> View {
         View {
             title: "shroom".into(),
@@ -336,10 +365,7 @@ impl App {
                 .collect(),
             status: self.status.clone(),
             prompt: None,
-            transcript: self
-                .selected()
-                .map(|doc| doc.body.lines().map(str::to_string).collect())
-                .unwrap_or_default(),
+            transcript: self.split_lines(),
         }
     }
 }
@@ -366,7 +392,7 @@ mod tests {
         assert_eq!(app.view().rows.len(), 2);
 
         app.dispatch(Action::Append("hello\nworld\n".into()));
-        assert_eq!(app.view().transcript, vec!["hello", "world"]);
+        assert_eq!(app.view().transcript.as_slice(), ["hello", "world"]);
         assert!(
             matches!(app.dispatch(Action::Truncate(6)).as_slice(), [Effect::Save(d)] if d.body == "hello\n")
         );
