@@ -847,9 +847,14 @@ impl Client {
         if model.opencode {
             options = options.with_extra_headers(opencode_headers(ctx.cache_key.as_deref()));
         }
-        if let Some(trace) = Trace::from_env() {
-            options = options.with_raw_frame_sink(trace);
-        }
+        // One sink, two jobs: the optional wire trace, and the reasoning
+        // details genai's streaming adapter drops.
+        let details: Details = std::sync::Arc::default();
+        let tap = DetailTap {
+            details: details.clone(),
+            trace: Trace::from_env(),
+        };
+        options = options.with_raw_frame_sink_arc(std::sync::Arc::new(tap));
 
         Box::pin(async_stream::stream! {
             // The subscription token may need a refresh: fetched per call.
@@ -884,6 +889,16 @@ impl Client {
                         return;
                     }
                 }
+            }
+            // The wire carried the provider's own reasoning blocks; keep them
+            // so the next call can send them back (and the log keeps them).
+            let tapped = std::mem::take(
+                &mut *details
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            for data in tapped {
+                append_detail(&mut accum.details, data);
             }
             for event in accum.finish(price) {
                 yield Ok(event);
@@ -946,6 +961,55 @@ impl genai::chat::ChatFrameSink for Trace {
             "stream": ctx.stream_id,
             "error": err.to_string(),
         }));
+    }
+}
+
+/// Captures OpenRouter `reasoning_details` off the wire.
+///
+/// genai's streaming adapter keeps the plaintext `reasoning` but drops
+/// `reasoning_details`, and only the non-streaming path keeps them. A streamed
+/// turn loses the provider's signed/encrypted reasoning with them, so the model
+/// plans again after every tool call. The frames carry them; this reads them
+/// and merges each fragment the way pi does (same index appends).
+type Details = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+struct DetailTap {
+    details: Details,
+    trace: Option<Trace>,
+}
+
+impl genai::chat::ChatFrameSink for DetailTap {
+    fn on_frame(&self, ctx: &genai::chat::FrameCtx, frame: genai::chat::RawFrameRef<'_>) {
+        // Parse first: forwarding moves the frame.
+        if let Ok(json) = serde_json::from_str::<Value>(frame.data) {
+            for at in [
+                "/choices/0/delta/reasoning_details",
+                "/choices/0/message/reasoning_details",
+            ] {
+                let Some(list) = json.pointer(at).and_then(Value::as_array) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let mut details = self
+                    .details
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for detail in list.iter().filter(|detail| detail.is_object()) {
+                    append_detail(&mut details, detail.clone());
+                }
+            }
+        }
+        if let Some(trace) = &self.trace {
+            trace.on_frame(ctx, frame);
+        }
+    }
+
+    fn on_error(&self, ctx: &genai::chat::FrameCtx, err: &genai::Error) {
+        if let Some(trace) = &self.trace {
+            trace.on_error(ctx, err);
+        }
     }
 }
 
@@ -1208,7 +1272,6 @@ fn append_detail(details: &mut Vec<Value>, detail: Value) {
     }
     details.push(detail);
 }
-
 
 impl Accum {
     fn on(&mut self, event: ChatStreamEvent) -> Vec<Event> {
@@ -1651,6 +1714,70 @@ mod tests {
         );
     }
     use genai::chat::{StreamChunk, StreamEnd, ToolChunk};
+
+    #[test]
+    fn streamed_reasoning_details_are_captured_and_merged_like_pi() {
+        use genai::chat::{ChatFrameSink, FrameCtx, RawFrameRef};
+        let details: Details = std::sync::Arc::default();
+        let tap = DetailTap {
+            details: details.clone(),
+            trace: None,
+        };
+        let ctx = FrameCtx {
+            stream_id: 1,
+            model_iden: genai::ModelIden::new(AdapterKind::OpenAI, "m"),
+        };
+        fn frame<'a>(index: u32, data: &'a str) -> RawFrameRef<'a> {
+            RawFrameRef {
+                index,
+                event: None,
+                data,
+                elapsed_us: 0,
+            }
+        }
+        // OpenRouter streams one reasoning block over several frames: the
+        // same index appends, a new index starts a new block.
+        tap.on_frame(
+            &ctx,
+            frame(0, r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"Read the ","signature":"sig-1"}]}}]}"#),
+        );
+        tap.on_frame(
+            &ctx,
+            frame(1, r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"file first.","format":"anthropic-claude-v1"}]}}]}"#),
+        );
+        tap.on_frame(
+            &ctx,
+            frame(2, r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":1,"data":"opaque-bytes"}]}}]}"#),
+        );
+        let got = details.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "one block per index: {got:?}");
+        assert_eq!(got[0]["type"], serde_json::json!("reasoning.text"));
+        assert_eq!(got[0]["text"], serde_json::json!("Read the file first."));
+        assert_eq!(got[0]["signature"], serde_json::json!("sig-1"));
+        assert_eq!(
+            got[0]["format"],
+            serde_json::json!("anthropic-claude-v1"),
+            "a later frame fills the missing field"
+        );
+        assert_eq!(got[1]["type"], serde_json::json!("reasoning.encrypted"));
+        assert_eq!(got[1]["data"], serde_json::json!("opaque-bytes"));
+
+        // And they go back to the provider as the assistant's details.
+        let model = Model {
+            reasoning_passback: true,
+            ..Model::openai("m")
+        };
+        let parts = content_parts(
+            &Content::ReasoningDetail {
+                data: got[0].clone(),
+            },
+            &model,
+        );
+        assert!(
+            matches!(&parts[0], ContentPart::Custom(custom) if custom.typ() == Some("reasoning.text")),
+            "{parts:?}"
+        );
+    }
 
     #[test]
     fn reasoning_goes_back_only_when_asked() {
