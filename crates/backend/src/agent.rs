@@ -29,6 +29,41 @@ use crate::provider::Provider;
 /// cached token costs a fiftieth of a fresh one.
 const RESULT_CHARS: usize = 6_000;
 
+/// The current local time as one line: weekday, date, time to the
+/// second, zone abbreviation and UTC offset.
+pub(crate) fn now_line() -> String {
+    let now = chrono::Local::now();
+    // %Z is the zone abbreviation where the platform knows one (CET);
+    // where it does not it repeats the offset, which (UTC…) already says.
+    let zone = now.format("%Z").to_string();
+    let named = zone.chars().any(|c| c.is_alphabetic());
+    format!(
+        "{}{}{} (UTC{})]",
+        shroom_ai::CURRENT_TIME_PREFIX,
+        now.format("%A, %Y-%m-%d %H:%M:%S"),
+        if named {
+            format!(" {zone}")
+        } else {
+            String::new()
+        },
+        now.format("%z"),
+    )
+}
+
+/// Append the current time to a conversation on its way out: into the
+/// last message (no new turn, no broken alternation), or, when the last
+/// message is a tool result, as its own user turn after it. The result
+/// is only ever applied to a clone about to be sent, never to the
+/// stored history, so nothing already cached is rewritten.
+pub(crate) fn stamp(messages: &mut Vec<Message>) {
+    let line = now_line();
+    match messages.last_mut() {
+        Some(last) if last.role == Role::Tool => messages.push(Message::user(line)),
+        Some(last) => last.content.push(Content::Text { text: line }),
+        None => messages.push(Message::user(line)),
+    }
+}
+
 /// Tries per model call for transient failures (rate limit, overload, network).
 const MAX_ATTEMPTS: u32 = 6;
 /// Tries when the model answers with nothing at all.
@@ -661,11 +696,16 @@ impl Agent {
         }
     }
 
-    /// What one model call sends.
+    /// What one model call sends: the history plus the current time,
+    /// stamped fresh on the outgoing copy so every call knows what day
+    /// (and hour) it is. The stored history is never rewritten: the stamp
+    /// sits past everything cached, and the system prompt stays static.
     fn request(&self, messages: &[Message]) -> Context {
+        let mut sent = messages.to_vec();
+        stamp(&mut sent);
         Context {
             system: Some(self.system.clone()),
-            messages: messages.to_vec(),
+            messages: sent,
             tools: vec![js_tool()],
             max_tokens: self.max_tokens,
             temperature: None,
@@ -1521,6 +1561,48 @@ impl shroom_ai::agy_mcp::ToolHandler for JsTool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn every_request_carries_the_current_time_and_history_is_untouched() {
+        let agent = Agent::new(Model::openai("unused"));
+        let history = vec![
+            Message::user("go"),
+            Message::assistant(vec![Content::ToolCall {
+                id: "1".into(),
+                name: "js".into(),
+                arguments: json!({"code": "return 1"}),
+            }]),
+            Message::tool("1", "1"),
+        ];
+        let sent = agent.request(&history);
+        // The last stored message is a tool result: the stamp rides as
+        // its own user turn after it, never inside the result.
+        assert_eq!(sent.messages.len(), history.len() + 1);
+        let stamp = sent.messages.last().expect("stamped");
+        assert_eq!(stamp.role, Role::User);
+        let line = stamp.text();
+        assert!(line.starts_with("[Current time: "), "{line}");
+        assert!(line.contains("UTC"), "offset named: {line}");
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(line.contains(&today), "today is {today}: {line}");
+        // What was stored did not change: no stamp in the history itself.
+        assert_eq!(sent.messages[..history.len()], history[..]);
+        assert!(!history.iter().any(|m| m.text().contains("Current time:")));
+    }
+
+    #[test]
+    fn stamp_joins_a_user_tail_and_starts_an_empty_history() {
+        let mut tail = vec![Message::user("last")];
+        stamp(&mut tail);
+        assert_eq!(tail.len(), 1, "no new turn after a user message");
+        assert!(tail[0].text().contains("Current time:"));
+
+        let mut empty: Vec<Message> = Vec::new();
+        stamp(&mut empty);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].role, Role::User);
+    }
     use super::*;
 
     #[test]

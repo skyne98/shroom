@@ -3,8 +3,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use shroom_ai::{Kind, Message, Role};
 use shroom_backend::{Agent, CancellationToken, Update};
@@ -129,4 +129,45 @@ async fn writing_a_file_resets_the_streak() {
     );
     assert!(dir.join("n9.txt").exists());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_model_call_knows_the_current_time() {
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = bodies.clone();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let url = common::serve(Arc::new(move |body: &str| {
+        recorded.lock().unwrap().push(body.to_string());
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        if n < 3 {
+            common::js("return 1")
+        } else {
+            common::text("done")
+        }
+    }))
+    .await;
+    let agent = Agent::new(common::model(&url));
+    let mut messages = vec![Message::user("go")];
+    agent
+        .run(&mut messages, &channel(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4, "three tool rounds and the final answer");
+    for body in bodies.iter() {
+        assert!(
+            body.contains("Current time:"),
+            "unstamped request: {body:.200}"
+        );
+        assert!(
+            body.contains(&format!("{}", chrono::Local::now().format("%Y-%m-%d"))),
+            "today missing from request"
+        );
+    }
+    // The stamp is outgoing-only: the stored history never carries it.
+    assert!(
+        !messages.iter().any(|m| m.text().contains("Current time:")),
+        "history was rewritten with a stamp"
+    );
 }

@@ -1058,6 +1058,55 @@ mod lane_tests {
     }
 
     #[test]
+    fn a_turn_stamp_never_breaks_what_a_session_was_given() {
+        // Every outgoing call carries a fresh [Current time: …] stamp;
+        // restamping must not look like the conversation changed.
+        let stamp = |at: &str| Content::Text {
+            text: format!("{}{at}]", crate::CURRENT_TIME_PREFIX),
+        };
+        let asked = vec![Message::user("hi")];
+        let mut seen = Seen::of(&asked);
+        seen.reply = Some(Message::assistant(vec![Content::Text {
+            text: "hello".into(),
+        }]));
+        // Stamp joined into the user tail, then changed: same identity.
+        let mut restamped = asked.clone();
+        restamped[0]
+            .content
+            .push(stamp("Monday, 2026-01-05 09:00:00 UTC+0000"));
+        let restamped_seen = Seen::of(&restamped);
+        assert_eq!(
+            (restamped_seen.count, &restamped_seen.hash),
+            (seen.count, &seen.hash),
+            "the stamp is not identity"
+        );
+        assert_eq!(seen.unseen(&restamped), Some(1));
+        // Stamp as its own turn after a tool result: also not identity.
+        let tool_tail = vec![
+            asked[0].clone(),
+            Message::assistant(vec![Content::ToolCall {
+                id: "1".into(),
+                name: "js".into(),
+                arguments: serde_json::json!({"code": "return 1"}),
+            }]),
+            Message::tool("1", "1"),
+            Message::user(format!(
+                "{}Tuesday, 2026-01-06 09:00:00 UTC+0000]",
+                crate::CURRENT_TIME_PREFIX
+            )),
+        ];
+        let plain_tail = &tool_tail[..3];
+        assert_eq!(
+            Seen::of(&tool_tail).count,
+            Seen::of(plain_tail).count,
+            "a stamp turn does not widen what was given"
+        );
+        // And unstamping leaves real content byte-identical.
+        assert_eq!(unstamped(&restamped), asked);
+        assert_eq!(unstamped(plain_tail), plain_tail.to_vec());
+    }
+
+    #[test]
     fn home_names_give_their_pid() {
         assert_eq!(home_pid("shroom-agy-123-456"), Some(123));
         assert_eq!(home_pid("shroom-agy-scratch"), None);
@@ -1435,15 +1484,19 @@ struct Seen {
 
 impl Seen {
     fn of(messages: &[Message]) -> Self {
+        let messages = unstamped(messages);
         Self {
             count: messages.len(),
-            hash: fingerprint(messages),
+            hash: fingerprint(&messages),
             reply: None,
         }
     }
 
-    /// See [`Lane::unseen`].
+    /// See [`Lane::unseen`]. The result indexes the messages as given:
+    /// unstamping only ever shortens the tail, so every index into the
+    /// stripped prefix is the same index into the original list.
     fn unseen(&self, messages: &[Message]) -> Option<usize> {
+        let messages = unstamped(messages);
         if messages.len() < self.count || fingerprint(&messages[..self.count]) != self.hash {
             return None;
         }
@@ -1466,6 +1519,31 @@ impl Seen {
             && reply.content.len() <= message.content.len()
             && message.content[..reply.content.len()] == reply.content[..]
     }
+}
+
+/// The conversation without its trailing current-time stamp: the stamp
+/// is volatile (a fresh one per call), so it must not change a lane's
+/// identity — neither the hash below nor the seen count. Only the tail
+/// can carry one (backend `stamp` puts it last), so only the tail is
+/// peeled: stamp blocks off the last message, stamp-only messages off
+/// the end.
+fn unstamped(messages: &[Message]) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    loop {
+        let stamp_tail = matches!(
+            out.last().and_then(|last| last.content.last()),
+            Some(Content::Text { text }) if crate::is_time_stamp(text)
+        );
+        if !stamp_tail {
+            break;
+        }
+        let last = out.last_mut().expect("checked above");
+        last.content.pop();
+        if last.content.is_empty() {
+            out.pop();
+        }
+    }
+    out
 }
 
 /// Stable across restarts and compiler upgrades (SHA-256 hex of serialized messages).

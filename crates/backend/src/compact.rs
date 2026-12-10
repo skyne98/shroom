@@ -731,7 +731,11 @@ async fn complete(
     model: &Model,
     context: &Context,
 ) -> Result<String, Error> {
-    let mut stream = client.stream(model, context);
+    // The summarizer is a model turn too: it gets the current time on a
+    // clone, past the cached prefix, never written back.
+    let mut stamped = context.clone();
+    crate::agent::stamp(&mut stamped.messages);
+    let mut stream = client.stream(model, &stamped);
     loop {
         match tokio::time::timeout(IDLE, stream.next()).await {
             Err(_) => return Err(Error::new(Kind::Stalled, "summarizer went silent")),

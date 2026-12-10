@@ -14,7 +14,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 tokio-util = "0.7"
+# Turn timestamps: local time, weekday and UTC offset for the model.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }

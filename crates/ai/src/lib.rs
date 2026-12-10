@@ -361,6 +361,16 @@ impl Tool {
     }
 }
 
+/// How a turn's current-time stamp opens (`[Current time: Friday, …]`).
+/// The backend stamps each outgoing call with it; lanes that fingerprint
+/// conversations (agy) strip it back off before hashing.
+pub const CURRENT_TIME_PREFIX: &str = "[Current time: ";
+
+/// Whether a text block is a current-time stamp.
+pub fn is_time_stamp(text: &str) -> bool {
+    text.starts_with(CURRENT_TIME_PREFIX)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub system: Option<String>,
