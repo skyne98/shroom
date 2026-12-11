@@ -11,8 +11,12 @@
 //! functions below are the only way out. Each finished call is reported as a
 //! [`Call`] for the UI's tool log.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use rquickjs::prelude::Async;
@@ -51,17 +55,19 @@ Calls you never await still finish before the program ends; their failures are r
 Each tool also takes one object, e.g. edit({path, old, new}) or sh({cmd, timeout}).
 Every call takes {timeout: ms} in its last options object (default 5000). A call still running then throws (catch it
 to go on) and keeps running in the background as a job; the error names its id. Give slow work a timeout up front:
-sh('cargo build', {timeout: 300000}).
+sh('cargo build', {timeout: 55000}) (a program runs at most a minute).
 jobs.wait(id | [ids], {timeout?}) -> {id, call, status, secs, value | error | out, err}  until it ends; timeout ms
-                                             (default 300000); status running|done|failed|stopped; while it runs,
+                                             (default 30000); status running|done|failed|stopped; while it runs,
                                              an sh job shows its output so far, and waiting: its last line when it
                                              seems stuck at a prompt (wait returns then). Jobs outlive the program
                                              and turn
-sh(cmd, {interactive: true}) -> {id, status, out, err}  a session (ssh, a REPL, a prompt): a job from the start
-                                             with stdin kept open; answers once its output goes quiet. No terminal:
-                                             use ssh -T, python3 -iu, or script -qfc 'cmd' /dev/null for programs that
-                                             need one
-jobs.send(id, text, {wait?, close?}) -> {id, status, out, err, code?}  write text to its stdin (end lines with \\n),
+sh(cmd, {interactive: true}) -> {id, status, out, err}  a session on its own terminal (a pty, 100x30): ssh, a
+                                             REPL, a password prompt, a TUI app (vim, htop). A job from the start,
+                                             with its terminal kept open; answers once its output goes quiet. Drive
+                                             it with jobs.send/jobs.read ('\\n' ends a line, '\\u0003' is Ctrl-C).
+                                             Escape sequences are taken out of what you see, so a full-screen app
+                                             reads as the text it paints
+jobs.send(id, text, {wait?, close?}) -> {id, status, out, err, code?}  write text to its stdin/terminal (end lines with \\n),
                                              then the output since the last send/read, once it goes quiet (wait ms,
                                              default 10000); close: true ends its input (EOF)
 jobs.read(id, {wait?}) -> same               the output since the last send/read, without sending
@@ -117,6 +123,9 @@ pub struct Limits {
     /// interrupt check reads it at every step. Dropping the future alone
     /// cannot stop a CPU loop: the engine keeps running on its thread.
     pub stop: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// How long one whole program may run before it is stopped: a minute by
+    /// default. Work that outlives that goes on as a background job instead
+    /// of holding the program open.
     pub timeout: Duration,
     pub memory: usize,
     /// `write` and `edit` refuse (`sh` still runs: this guards mistakes,
@@ -134,7 +143,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             stop: None,
-            timeout: Duration::from_secs(600),
+            timeout: Duration::from_secs(60),
             memory: 256 << 20,
             read_only: false,
             confine: false,
@@ -328,6 +337,21 @@ fn stopped(limits: &Limits) -> bool {
 
 /// [`run_with`] with the app's own tool set instead of the built-ins (or
 /// with none: `None` leaves the program only the host's functions).
+///
+/// The program runs on a blocking-pool thread, not on the caller's async
+/// worker: QuickJS has no thread of its own, so its synchronous segments run
+/// on whatever thread polls it, and a spinning program would otherwise hold a
+/// Tokio worker hostage for its whole timeout. The caller's runtime stays the
+/// home of everything the program spawns (tool calls adopted as background
+/// jobs, subagent drives): the blocking thread enters the caller's handle, so
+/// `tokio::spawn` there still lands on the caller's runtime, which outlives
+/// the program as jobs must. Dropping this future abandons the program: the
+/// blocking thread drops the inner future (aborting an in-flight call that is
+/// not a job), exactly as dropping it inline used to. A CPU loop cannot be
+/// dropped mid-poll either way; the engine's interrupt handler (the timeout
+/// and [`Limits::stop`]) is what stops those, now from its own thread.
+/// Without a runtime (polled by a foreign executor) there is no pool thread
+/// to borrow and no handle to enter, so the program runs inline as before.
 pub async fn run_with_tools(
     code: &str,
     cwd: &Path,
@@ -336,9 +360,155 @@ pub async fn run_with_tools(
     host: Option<Arc<dyn Host>>,
     tools: Option<Arc<dyn Tools>>,
 ) -> Outcome {
+    let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+        return run_inner(code.to_owned(), cwd.to_path_buf(), limits, log, host, tools).await;
+    };
+    let started = Instant::now();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (abandon_tx, abandon_rx) = tokio::sync::oneshot::channel();
+    let code = code.to_owned();
+    let cwd = cwd.to_path_buf();
+    let _join = tokio::task::spawn_blocking(move || {
+        let _entered = handle.enter();
+        let driven = Driven::new(run_inner(code, cwd, limits, log, host, tools), abandon_rx);
+        if let Some(outcome) = block_on_thread(driven) {
+            let _ = done_tx.send(outcome);
+        }
+    });
+    Wait {
+        done: Some(done_rx),
+        abandon: Some(abandon_tx),
+        started,
+    }
+    .await
+}
+
+/// The caller's side of an off-thread run. Dropping it (the caller stopped
+/// awaiting: cancel won a `select!`, an outer timeout fired) abandons the
+/// program on its blocking thread.
+struct Wait {
+    done: Option<tokio::sync::oneshot::Receiver<Outcome>>,
+    abandon: Option<tokio::sync::oneshot::Sender<()>>,
+    started: Instant,
+}
+
+impl Future for Wait {
+    type Output = Outcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
+        let this = self.get_mut();
+        let Some(mut rx) = this.done.take() else {
+            return Poll::Pending;
+        };
+        match Pin::new(&mut rx).poll(cx) {
+            Poll::Ready(Ok(outcome)) => Poll::Ready(outcome),
+            Poll::Ready(Err(_)) => Poll::Ready(Outcome {
+                text: "error: the program crashed (a bug in shroom)".into(),
+                error: Some("the program crashed (a bug in shroom)".into()),
+                calls: 0,
+                elapsed: this.started.elapsed(),
+                images: Vec::new(),
+                cwd: None,
+            }),
+            Poll::Pending => {
+                this.done = Some(rx);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Some(abandon) = self.abandon.take() {
+            let _ = abandon.send(());
+        }
+    }
+}
+
+/// The blocking thread's side: the program future, abandoned when the caller
+/// drops its side. Polling `abandon` first means a drop noticed between
+/// polls stops the program with the inner future dropped — its in-flight
+/// tool call aborted unless it became a job — rather than letting it run on
+/// into side effects nobody is listening for.
+struct Driven<F> {
+    inner: Pin<Box<F>>,
+    abandon: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<F> Driven<F> {
+    fn new(inner: F, abandon: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            abandon,
+        }
+    }
+}
+
+impl<F: Future<Output = Outcome>> Future for Driven<F> {
+    type Output = Option<Outcome>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outcome>> {
+        let this = self.get_mut();
+        if Pin::new(&mut this.abandon).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        match this.inner.as_mut().poll(cx) {
+            Poll::Ready(outcome) => Poll::Ready(Some(outcome)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Drive `future` to completion on the current (blocking-pool) thread,
+/// parking between polls. The waker unparks this thread; its flag is swapped
+/// out before parking, and `unpark` before `park` leaves a token `park`
+/// consumes at once, so a wake racing the check cannot be lost.
+fn block_on_thread<F: Future>(future: F) -> F::Output {
+    struct ThreadNotify {
+        thread: std::thread::Thread,
+        notified: AtomicBool,
+    }
+
+    impl Wake for ThreadNotify {
+        fn wake(self: Arc<Self>) {
+            if !self.notified.swap(true, Ordering::SeqCst) {
+                self.thread.unpark();
+            }
+        }
+    }
+
+    let notify = Arc::new(ThreadNotify {
+        thread: std::thread::current(),
+        notified: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(future);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => loop {
+                if notify.notified.swap(false, Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::park();
+            },
+        }
+    }
+}
+
+async fn run_inner(
+    code: String,
+    cwd: PathBuf,
+    limits: Limits,
+    log: UnboundedSender<Call>,
+    host: Option<Arc<dyn Host>>,
+    tools: Option<Arc<dyn Tools>>,
+) -> Outcome {
     let start = Instant::now();
     let env = Arc::new(Env {
-        cwd: std::sync::Mutex::new(cwd.to_path_buf()),
+        cwd: std::sync::Mutex::new(cwd.clone()),
         log,
         read_only: limits.read_only,
         confine: limits.confine,
@@ -351,7 +521,7 @@ pub async fn run_with_tools(
     let secs = limits.timeout.as_secs();
     let result = tokio::time::timeout(
         limits.timeout,
-        execute(code, env.clone(), calls.clone(), &limits, tools.clone()),
+        execute(&code, env.clone(), calls.clone(), &limits, tools.clone()),
     )
     .await;
     let (out, error) = match result {
@@ -797,7 +967,7 @@ fn refused(env: &Env, name: &str, file: &str) -> Option<String> {
 /// A call waits this long by default before it moves to the background.
 const CALL_WAIT: Duration = Duration::from_secs(5);
 /// `jobs.wait` gives up after this long by default.
-const JOB_WAIT: Duration = Duration::from_secs(300);
+const JOB_WAIT: Duration = Duration::from_secs(30);
 /// jobs.send/read wait at most this long for the answer to go quiet.
 const SEND_WAIT: Duration = Duration::from_secs(10);
 /// Jobs kept per conversation; the oldest finished ones go first.
@@ -837,7 +1007,7 @@ async fn in_time(
             .get(1)
             .is_some_and(|o| o["interactive"].as_bool() == Some(true));
     let live = Live::default();
-    let mut task = tokio::spawn(perform(
+    let mut task = env.jobs.spawn(perform(
         env.clone(),
         name.to_string(),
         args,
@@ -1067,14 +1237,19 @@ fn moved(id: &str, wait: Duration, live: &Live, notified: bool) -> String {
 #[derive(Clone, Default)]
 struct Live(Arc<Pipes>);
 
+/// What a job's input is written to: a pipe, or its terminal's master end.
+type StdinBox = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+
 #[derive(Default)]
 struct Pipes {
     out: std::sync::Mutex<Option<(Buffer, Buffer)>>,
-    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    stdin: tokio::sync::Mutex<Option<StdinBox>>,
     /// Bytes of stdout and stderr already returned by send/read.
     seen: std::sync::Mutex<(usize, usize)>,
     /// Its process group (bash's pid).
     pid: std::sync::Mutex<Option<u32>>,
+    /// Its input is a terminal's master end, which cannot half-close.
+    terminal: std::sync::atomic::AtomicBool,
 }
 
 impl Live {
@@ -1124,12 +1299,9 @@ impl Live {
             .map_or(true, |stdin| stdin.is_some())
     }
 
-    /// Output the model has not been handed yet.
-    fn unseen(&self) -> bool {
-        match (self.buffers(), self.0.seen.lock()) {
-            (Some((out, err)), Ok(seen)) => (out.len(), err.len()) != *seen,
-            _ => false,
-        }
+    /// Output the model has been handed so far, per stream.
+    fn seen(&self) -> (usize, usize) {
+        self.0.seen.lock().map(|seen| *seen).unwrap_or_default()
     }
 
     /// The last line of stdout or stderr, if it looks like a prompt.
@@ -1157,6 +1329,17 @@ impl Live {
                 "its input is closed: only sh(cmd, {interactive: true}) keeps it open".into(),
             );
         };
+        // A terminal cannot half-close: ^D is its EOF in canonical mode.
+        // The master stays open so the last output still arrives; sh()
+        // clears the input when the command exits. (A full-screen app in
+        // raw mode just sees a keypress; jobs.stop ends those.)
+        let eof = close && self.0.terminal.load(std::sync::atomic::Ordering::Relaxed);
+        let mut payload = String::new();
+        if eof {
+            payload.push_str(text);
+            payload.push('\x04');
+        }
+        let text = if eof { &payload } else { text };
         if !text.is_empty() {
             let write = async {
                 pipe.write_all(text.as_bytes()).await?;
@@ -1173,7 +1356,7 @@ impl Live {
                 }
             }
         }
-        if close {
+        if close && !eof {
             *stdin = None;
         }
         Ok(())
@@ -1189,6 +1372,8 @@ pub struct Jobs {
     notes: Arc<Notes>,
     /// STALL in ms (tests shorten it).
     stall: std::sync::atomic::AtomicU64,
+    /// The runtime job tasks run on (see handle); built on first job.
+    runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 /// Notifications not delivered yet, and who to wake for them.
@@ -1223,6 +1408,7 @@ impl Default for Jobs {
             list: Default::default(),
             notes: Default::default(),
             stall: (STALL.as_millis() as u64).into(),
+            runtime: Default::default(),
         }
     }
 }
@@ -1353,6 +1539,12 @@ impl Job {
     async fn watch_prompts(&self, stall: Duration) {
         let mut ended = self.ended.subscribe();
         let (mut last, mut since, mut checked) = (0, Instant::now(), 0);
+        // The prompt last sent a note as, and what the model had read by
+        // then: the same prompt at the same reading is not news again.
+        // (Unseen output used to be the test, but a spawn answer already
+        // hands the prompt over, seen -- the job would then sit at it
+        // forever in silence once the model moved on.)
+        let mut noted: Option<(String, (usize, usize))> = None;
         loop {
             let tick = tokio::time::timeout(Duration::from_millis(250), ended.wait_for(|e| *e));
             if tick.await.is_ok() {
@@ -1373,7 +1565,12 @@ impl Job {
                 continue;
             };
             self.asking.send_replace(Some(line.clone()));
-            if self.watchers.load(std::sync::atomic::Ordering::SeqCst) == 0 && self.live.unseen() {
+            let seen = self.live.seen();
+            let told = noted
+                .as_ref()
+                .is_some_and(|(at, read)| at == &line && read == &seen);
+            if self.watchers.load(std::sync::atomic::Ordering::SeqCst) == 0 && !told {
+                noted = Some((line.clone(), seen));
                 self.notes.push(Note::Waiting(self.id.clone(), line));
             }
         }
@@ -1492,6 +1689,12 @@ impl Drop for Jobs {
                 job.abort.abort();
             }
         }
+        // Background threads: a job still unwinding must not stall the drop.
+        if let Ok(mut slot) = self.runtime.lock()
+            && let Some(runtime) = slot.take()
+        {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -1595,7 +1798,40 @@ impl Jobs {
         true
     }
 
-    /// Keep `task` running as a new job; its id.
+    /// The runtime job tasks run on. The caller's may not outlive them (a
+    /// per-turn runtime, as some lanes make per program): a job adopted
+    /// there is killed when it drops, yet its monitor dies with it, so the
+    /// job would sit running forever -- a ghost in the dock that no wait
+    /// ever returns from. Ours lives as long as the Jobs and dies with it.
+    fn handle(&self) -> tokio::runtime::Handle {
+        if let Ok(slot) = self.runtime.lock()
+            && let Some(runtime) = slot.as_ref()
+        {
+            return runtime.handle().clone();
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("shroom-jobs")
+            .enable_all()
+            .build()
+            .expect("the jobs runtime starts");
+        let handle = runtime.handle().clone();
+        if let Ok(mut slot) = self.runtime.lock() {
+            *slot = Some(runtime);
+        }
+        handle
+    }
+
+    /// Spawn work on the jobs runtime (see handle).
+    fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle().spawn(future)
+    }
+
+    /// Keep task running as a new job; its id.
     fn adopt(
         &self,
         call: String,
@@ -1623,7 +1859,7 @@ impl Jobs {
         });
         let stall = Duration::from_millis(self.stall.load(std::sync::atomic::Ordering::Relaxed));
         let watcher = job.clone();
-        tokio::spawn(async move { watcher.watch_prompts(stall).await });
+        self.spawn(async move { watcher.watch_prompts(stall).await });
         if let Ok(mut list) = self.list.lock() {
             if list.len() >= MAX_JOBS
                 && let Some(old) = list.iter().position(|job| job.status() != "running")
@@ -1632,7 +1868,7 @@ impl Jobs {
             }
             list.push(job.clone());
         }
-        tokio::spawn(async move {
+        self.spawn(async move {
             let took = job.started.elapsed();
             let state = match task.await {
                 Ok(Ok((value, _))) => JobState::Ended(json!({ "value": value }), took),
@@ -2272,35 +2508,91 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     let input = opts.and_then(|o| o["input"].as_str()).map(String::from);
     let interactive = opts.is_some_and(|o| o["interactive"].as_bool() == Some(true));
     let start = Instant::now();
-    let mut child = tokio::process::Command::new("bash")
+    let mut command = tokio::process::Command::new("bash");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
-        // No stdin unless asked: rg/grep without a path read a piped one.
-        .stdin(if input.is_some() || interactive {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // Own process group: a timeout or a stopped run kills everything the
-        // command started, not just bash.
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| err.to_string())?;
+        .kill_on_drop(true);
+    // An interactive session gets a terminal (a pty): TUIs, REPLs and ssh
+    // refuse pipes, and some would draw on /dev/tty instead -- the user's
+    // own screen, outside the job entirely. The slave end is bash's
+    // stdin/out/err; ours is the master. setsid + TIOCSCTTY make it the
+    // controlling terminal (setsid also makes bash its group leader, so
+    // group signals still work; process_group(0) must not fight setsid).
+    // Where that fails, the session falls back to pipes.
+    let mut master: Option<tokio::fs::File> = None;
+    if interactive
+        && let Some((end, slave)) = pty_pair()
+        && let (Ok(stdin), Ok(stdout), Ok(stderr)) =
+            (slave.try_clone(), slave.try_clone(), slave.try_clone())
+    {
+        command
+            .stdin(std::process::Stdio::from(stdin))
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr));
+        if std::env::var_os("TERM").is_none() {
+            command.env("TERM", "xterm-256color");
+        }
+        // SAFETY of the closure's contract is tokio's: it runs in the child
+        // between fork and exec, using only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        master = Some(end);
+    }
+    if master.is_none() {
+        command
+            // No stdin unless asked: rg/grep without a path read a piped one.
+            .stdin(if input.is_some() || interactive {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Own process group: a timeout or a stopped run kills everything
+            // the command started, not just bash.
+            .process_group(0);
+    }
+    let mut child = command.spawn().map_err(|err| err.to_string())?;
     let group = Group(child.id());
     if let Ok(mut pid) = live.0.pid.lock() {
         *pid = child.id();
     }
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err("no pipes".into());
-    };
     let (out_buf, err_buf) = (Buffer::default(), Buffer::default());
     live.set(&out_buf, &err_buf);
-    if let Some(stdin) = child.stdin.take() {
-        *live.0.stdin.lock().await = Some(stdin);
+    let mut readers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let writer: Option<StdinBox> = if let Some(end) = master {
+        live.0
+            .terminal
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Our end of the terminal: one clone to read, the end to write.
+        match end.try_clone().await {
+            Ok(read) => {
+                readers.push(tokio::spawn(drain(read, out_buf.clone())));
+                Some(Box::new(end))
+            }
+            Err(_) => None,
+        }
+    } else {
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err("no pipes".into());
+        };
+        readers.push(tokio::spawn(drain(stdout, out_buf.clone())));
+        readers.push(tokio::spawn(drain(stderr, err_buf.clone())));
+        child.stdin.take().map(|stdin| Box::new(stdin) as StdinBox)
+    };
+    if let Some(write) = writer {
+        *live.0.stdin.lock().await = Some(write);
         // Written on its own task: a command that reads slowly must not
         // stop its output from being drained.
         let live = live.clone();
@@ -2310,8 +2602,6 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
                 .await;
         });
     }
-    let out_task = tokio::spawn(drain(stdout, out_buf.clone()));
-    let err_task = tokio::spawn(drain(stderr, err_buf.clone()));
     // No limit here: a call that outlives its timeout goes on as a job, and
     // jobs.stop (or the run being dropped) kills the group.
     let status = child.wait().await.map_err(|err| err.to_string())?;
@@ -2320,11 +2610,19 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     // arrived and stop reading.
     let grace = Duration::from_millis(200);
     let finished = tokio::time::timeout(grace, async {
-        let _ = out_task.await;
-        let _ = err_task.await;
+        while readers.iter().any(|reader| !reader.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
     .await
     .is_ok();
+    // Stop reading for good: a detached reader would keep feeling a
+    // grandchild's output into this job's buffers long after it ended.
+    if !finished {
+        for reader in &readers {
+            reader.abort();
+        }
+    }
     // Notes about the output go to err, so out stays exactly what the
     // command printed (scripts parse it).
     let (out, mut err) = (out_buf.text(), err_buf.text());
@@ -2381,7 +2679,7 @@ impl Buffer {
             .lock()
             .map(|bytes| bytes.get(from..).unwrap_or_default().to_vec())
             .unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
+        strip_ansi(&String::from_utf8_lossy(&bytes))
     }
 
     /// The last `chars` so far, leaving them in place.
@@ -2398,7 +2696,7 @@ impl Buffer {
             .rev()
             .nth(chars.saturating_sub(1))
             .map_or(0, |(at, _)| at);
-        text[start..].to_string()
+        strip_ansi(&text[start..])
     }
 
     fn overflowed(&self) -> bool {
@@ -2408,8 +2706,56 @@ impl Buffer {
     /// All of it; kept, so a job can still hand out what was not read.
     fn text(&self) -> String {
         let bytes = self.0.lock().map(|bytes| bytes.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
+        strip_ansi(&String::from_utf8_lossy(&bytes))
     }
+}
+
+/// A pty pair: our end (master) and the child's (slave), 100x30. Echo and
+/// output post-processing off: the model sends the input itself, so the
+/// terminal repeating it would only double the output, and lines stay
+/// plain \n. Line discipline stays on, so Ctrl-C (^C) interrupts and
+/// editing works, and full-screen apps set their own modes.
+/// None where pty allocation fails; the caller falls back to pipes.
+fn pty_pair() -> Option<(tokio::fs::File, std::fs::File)> {
+    use std::os::unix::io::FromRawFd;
+    let mut master = -1;
+    let mut slave = -1;
+    let winsize = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes the two fds and nothing else; null termios
+    // means sane defaults.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &winsize,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: on success both fds are ours, freshly opened.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut termios) } == 0 {
+        termios.c_lflag &= !libc::ECHO;
+        termios.c_oflag &= !libc::OPOST;
+        // SAFETY: termios was filled by tcgetattr on this very fd.
+        unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios) };
+    }
+    use std::os::unix::io::AsRawFd;
+    Some((tokio::fs::File::from_std(master), slave))
 }
 
 /// Copy a pipe into `buffer` chunk by chunk until EOF.
@@ -2449,6 +2795,61 @@ fn signal_group(pgid: u32, signal: &str) {
         .args([&format!("-{signal}"), "--", &format!("-{pgid}")])
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+/// Terminal escape sequences taken out of text: colors, cursor moves and
+/// screen repaints are control, not content, and a model cannot read them.
+/// Everything else passes through untouched.
+fn strip_ansi(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut clean = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != 0x1b {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != 0x1b {
+                end += 1;
+            }
+            clean.push_str(&text[at..end]);
+            at = end;
+            continue;
+        }
+        match bytes.get(at + 1) {
+            // CSI: parameters/intermediates up to a final byte.
+            Some(b'[') => {
+                let mut end = at + 2;
+                while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                    end += 1;
+                }
+                at = (end + 1).min(bytes.len());
+            }
+            // OSC and the other string sequences: to BEL or ESC backslash.
+            Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+                let mut end = at + 2;
+                while end < bytes.len() {
+                    if bytes[end] == 0x07 {
+                        end += 1;
+                        break;
+                    }
+                    if bytes[end] == 0x1b && bytes.get(end + 1) == Some(&b'\\') {
+                        end += 2;
+                        break;
+                    }
+                    end += 1;
+                }
+                at = end.min(bytes.len());
+            }
+            // Charset selection takes one more byte.
+            Some(b'(' | b')' | b'*' | b'+') => at = (at + 3).min(bytes.len()),
+            // Any other escape is two bytes.
+            Some(_) => at += 2,
+            None => break,
+        }
+    }
+    clean
 }
 
 /// The last `chars` characters of `text`.
@@ -3093,6 +3494,11 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn the_default_program_limit_is_one_minute() {
+        assert_eq!(Limits::default().timeout, Duration::from_secs(60));
+    }
+
     #[tokio::test]
     async fn sandbox_and_limits() {
         let dir = temp();
@@ -3143,6 +3549,102 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn programs_run_off_the_async_thread() {
+        let dir = temp();
+        // The interrupt handler runs on the thread executing the program:
+        // it must be a blocking-pool thread, never the thread polling here.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let stop = move || {
+            let mut seen = recorded.lock().unwrap();
+            if seen.len() < 10 {
+                seen.push(std::thread::current().id());
+            }
+            false
+        };
+        let caller = std::thread::current().id();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            "while (true) {}",
+            &dir,
+            Limits {
+                timeout: Duration::from_millis(300),
+                stop: Some(Arc::new(stop)),
+                ..Limits::default()
+            },
+            tx,
+        )
+        .await;
+        assert!(outcome.error.is_some(), "{}", outcome.text);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the interrupt handler never ran");
+        assert!(
+            seen.iter().all(|id| *id != caller),
+            "program ran on the async thread: {seen:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The VM future is not `Send` (it holds the QuickJS context), so tests
+    // cannot `tokio::spawn` a run: poll it once by hand, like production's
+    // select!/block_on drivers do inline.
+    fn poll_once<F: Future<Output = Outcome>>(program: &mut Pin<Box<F>>) {
+        let waker = Waker::noop();
+        assert!(
+            program
+                .as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending(),
+            "the program finished before it started"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_abandons_the_program() {
+        let dir = temp();
+        let marker = dir.join("ran.txt");
+        let code = format!("await sh('sleep 2; touch {}')", marker.display());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut program = Box::pin(run(&code, &dir, Limits::default(), tx));
+        poll_once(&mut program);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Dropping the caller future abandons the run: the blocking thread
+        // drops the inner future and aborts the in-flight call (with its
+        // process group), instead of the shell carrying on to the touch.
+        drop(program);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!marker.exists(), "the abandoned program kept running");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_token_still_stops_a_spinning_program() {
+        let dir = temp();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let stop = move || flag.load(Ordering::Relaxed);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut program = Box::pin(run(
+            "while (true) {}",
+            &dir,
+            Limits {
+                stop: Some(Arc::new(stop)),
+                ..Limits::default()
+            },
+            tx,
+        ));
+        poll_once(&mut program);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stopped.store(true, Ordering::Relaxed);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut program)
+            .await
+            .expect("the spinning program was not stopped");
+        assert_eq!(outcome.error.as_deref(), Some("stopped by the user"));
+        drop(program);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3736,6 +4238,242 @@ mod tests {
             "d
 "
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_escapes_are_taken_out() {
+        assert_eq!(strip_ansi("\u{1b}[1;31mred\u{1b}[0m plain"), "red plain");
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{07}body"), "body");
+        assert_eq!(strip_ansi("\u{1b}(Babc"), "abc");
+        assert_eq!(strip_ansi("\u{1b}[?25lshown"), "shown");
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+        assert_eq!(strip_ansi("dangling\u{1b}"), "dangling");
+        assert_eq!(strip_ansi("dangling\u{1b}["), "dangling");
+    }
+
+    #[test]
+    fn a_prompt_behind_escapes_still_asks() {
+        let live = Live::default();
+        let out = Buffer::default();
+        out.0
+            .lock()
+            .unwrap()
+            .extend_from_slice("\u{1b}[31mOverwrite? [y/N] \u{1b}[0m".as_bytes());
+        live.set(&out, &Buffer::default());
+        assert_eq!(live.prompt().as_deref(), Some("Overwrite? [y/N]"));
+    }
+
+    #[tokio::test]
+    async fn interactive_sessions_run_on_a_terminal() {
+        let dir = temp();
+        let (outcome, _) = script(
+            "const s = await sh('[ -t 0 ] && [ -t 1 ] && echo tty || echo notty; tty; stty size; echo term=$TERM', {interactive: true}); await jobs.stop(s.id); return s.out",
+            &dir,
+        )
+        .await;
+        assert_eq!(outcome.error, None, "{}", outcome.text);
+        assert!(outcome.text.contains("tty"), "{}", outcome.text);
+        assert!(outcome.text.contains("/dev/pts/"), "{}", outcome.text);
+        assert!(outcome.text.contains("30 100"), "{}", outcome.text);
+        assert!(outcome.text.contains("term="), "{}", outcome.text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_interrupts_a_terminal_session() {
+        let dir = temp();
+        let (outcome, _) = script(
+            "const s = await sh('echo start; sleep 30; echo after', {interactive: true});
+             await jobs.send(s.id, '\\u0003');
+             const w = await jobs.wait(s.id, {timeout: 5000});
+             return [s.out, w.status, w.value && w.value.out]",
+            &dir,
+        )
+        .await;
+        assert_eq!(outcome.error, None, "{}", outcome.text);
+        let got: Value = serde_json::from_str(&outcome.text).unwrap();
+        assert_eq!(got[0], "start", "{}", outcome.text);
+        assert_ne!(got[1], "running", "Ctrl-C ends it: {}", outcome.text);
+        assert!(
+            got[2].as_str().unwrap().contains("start"),
+            "{}",
+            outcome.text
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_can_drive_a_tui_app() {
+        let dir = temp();
+        // A raw-mode, escape-speaking little menu app: what a TUI does.
+        std::fs::write(
+            dir.join("app.py"),
+            r##"import sys, termios
+print("\033[31mmenu-one\033[0m", flush=True)
+print("1) start   q) quit", flush=True)
+print("> ", end="", flush=True)
+raw = termios.tcgetattr(0)
+task = termios.tcgetattr(0)
+task[3] &= ~termios.ICANON & ~termios.ECHO
+termios.tcsetattr(0, termios.TCSANOW, task)
+ch = sys.stdin.buffer.read(1).decode()
+termios.tcsetattr(0, termios.TCSANOW, raw)
+print(f"\r\nyou pressed {ch!r} tty={sys.stdin.isatty()}", flush=True)
+"##,
+        )
+        .unwrap();
+        let (probe, _) = script(
+            "return (await sh('command -v python3 >/dev/null && echo yes || echo no')).out.trim()",
+            &dir,
+        )
+        .await;
+        if probe.text != "yes" {
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let (outcome, _) = script(
+            "const s = await sh('python3 app.py', {interactive: true});
+             const p = await jobs.send(s.id, 'q', {timeout: 5000});
+             const w = await jobs.wait(s.id, {timeout: 5000});
+             return [s.out, p.out, w.status, w.value && w.value.out]",
+            &dir,
+        )
+        .await;
+        assert_eq!(outcome.error, None, "{}", outcome.text);
+        assert!(outcome.text.contains("menu-one"), "{}", outcome.text);
+        assert!(outcome.text.contains("1) start"), "{}", outcome.text);
+        assert!(outcome.text.contains("you pressed 'q'"), "{}", outcome.text);
+        assert!(outcome.text.contains("tty=True"), "{}", outcome.text);
+        assert!(
+            !outcome.text.contains("u001b"),
+            "escapes taken out: {}",
+            outcome.text
+        );
+        assert!(outcome.text.contains(r#""done""#), "{}", outcome.text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_outlives_the_runtime_it_started_on() {
+        let dir = temp();
+        let jobs = Arc::new(Jobs::default());
+        // A per-turn runtime, as some lanes make per program: block_on, the
+        // program adopts a job, the runtime drops. The job must keep
+        // running on the jobs runtime and end properly -- not sit running
+        // forever with nobody left to notice.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = runtime.block_on(run_with(
+            "let e; try { await sh('echo begun; sleep 1; echo end', {timeout: 200}) } catch (x) { e = x.message } return e",
+            &dir,
+            Limits {
+                timeout: Duration::from_secs(5),
+                jobs: jobs.clone(),
+                ..Limits::default()
+            },
+            tx,
+            None,
+        ));
+        assert!(started.text.contains("job j1"), "{}", started.text);
+        drop(runtime);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut notes = String::new();
+        while Instant::now() < deadline {
+            notes.push_str(&jobs.pending().join("\n"));
+            if notes.contains("finished after") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(notes.contains("finished after"), "notes: {notes}");
+        assert!(notes.contains("begun\nend"), "notes: {notes}");
+        assert!(
+            jobs.running().is_empty(),
+            "the job must not ghost as running"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_after_a_command_ends_is_not_read_into_its_job() {
+        let dir = temp();
+        let jobs = Arc::new(Jobs::default());
+        let limits = || Limits {
+            timeout: Duration::from_secs(5),
+            jobs: jobs.clone(),
+            ..Limits::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // bash exits at once; its background sleeper keeps the pipe open
+        // and writes after the job has ended. The job's own output ends
+        // with the command.
+        let first = run_with(
+            "let e; try { await sh('(sleep 1; echo late) & echo early', {timeout: 100}) } catch (x) { e = x.message } return e",
+            &dir,
+            limits(),
+            tx.clone(),
+            None,
+        )
+        .await;
+        assert!(first.text.contains("job j1"), "{}", first.text);
+        let second = run_with(
+            "const w = await jobs.wait('j1'); await sh('sleep 2'); return [w.status, w.value && w.value.out]",
+            &dir,
+            limits(),
+            tx,
+            None,
+        )
+        .await;
+        assert_eq!(second.error, None, "{}", second.text);
+        assert!(second.text.contains("early"), "{}", second.text);
+        let log = jobs.log("j1", 4000).expect("the job");
+        assert!(log.out.contains("early"), "log: {}", log.out);
+        assert!(!log.out.contains("late"), "log: {}", log.out);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seen_prompt_still_sends_its_waiting_note() {
+        let dir = temp();
+        let jobs = Arc::new(Jobs::default());
+        jobs.stall(Duration::from_millis(400));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let limits = || Limits {
+            timeout: Duration::from_secs(5),
+            jobs: jobs.clone(),
+            ..Limits::default()
+        };
+        // The spawn answer hands the prompt over (seen); the job then sits
+        // at it while the program is long gone. A waiting note must still
+        // come -- the model has been told once, but nothing is driving it.
+        let first = run_with(
+            "return (await sh('printf \"Overwrite? [y/N] \"; read a; echo went:$a', {interactive: true})).out",
+            &dir,
+            limits(),
+            tx,
+            None,
+        )
+        .await;
+        assert!(first.text.contains("[y/N]"), "{}", first.text);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut notes = String::new();
+        while Instant::now() < deadline {
+            notes.push_str(&jobs.pending().join("\n"));
+            if notes.contains("[y/N]") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(notes.contains("<id>j1</id>"), "notes: {notes}");
+        assert!(notes.contains("[y/N]"), "notes: {notes}");
+        // Once only: the same prompt at the same reading is not re-sent.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(jobs.pending().is_empty(), "no second note");
+        jobs.stop("j1");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

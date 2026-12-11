@@ -100,7 +100,7 @@ one command elsewhere. Inside one shell line, cd in the command is just the shel
 Make every call count. One program should do all work whose inputs you already know:
 - independent reads/searches together: await Promise.all([read(a), read(b), sh('rg -n foo src')])
 - dependent work in order with await; a thrown error stops the program
-- edit, then verify in the same program: const t = await sh('cargo test -q', {timeout: 600000}); if (t.code) return t.out
+- edit, then verify in the same program: const t = await sh('cargo test -q', {timeout: 55000}); if (t.code) return t.out
 - return or console.log only what you need to see next, not whole files you won't use
 - keep commands fast: never scan whole disks or home directories (du/find over ~ or /);
   bound them (du -sh -d1 dir, find dir -maxdepth 2) and pass {timeout} for anything slow

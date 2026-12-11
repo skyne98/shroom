@@ -7428,6 +7428,7 @@ name = "shroom-js"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "rquickjs",
  "serde_json",
  "tokio",

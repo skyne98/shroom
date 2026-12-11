@@ -26,8 +26,8 @@ pub const MAX_RUNNING: usize = 4;
 /// Tool rounds per subagent run before it has to report.
 const CHILD_TURNS: usize = 16;
 /// `wait` gives up after this long by default (the program's own limit is
-/// 10 minutes).
-const WAIT: Duration = Duration::from_secs(300);
+/// 1 minute).
+const WAIT: Duration = Duration::from_secs(30);
 /// Report characters returned to the parent.
 const REPORT: usize = 8_000;
 
@@ -38,7 +38,7 @@ agents.spawn(task, {title, write?, isolation?, model?}) -> id  start one in the 
   isolation: 'worktree' gives it its own git worktree (branch shroom/<session>-<id>, made from the last commit; uncommitted changes are not in it).
   It may change files there while others do too. Removed when it changed nothing; otherwise wait() reports {worktree, branch}: review, then git merge <branch>.
 agents.send(id, message) -> status              steer it between its turns; wakes a finished one, which keeps its history
-agents.wait(id | [ids], {timeout?}) -> {id, status, report, turns, cost}  until it finishes; timeout ms (default 300000)
+agents.wait(id | [ids], {timeout?}) -> {id, status, report, turns, cost}  until it finishes; timeout ms (default 30000)
 agents.list() -> [{id, task, status, turns}]    this session's subagents, including ones from earlier turns
 agents.stop(id)
 They are read-only unless {write: true} (one writer in this checkout at a time; isolated ones don't count), at most 4 run at once, and cannot spawn their own.
