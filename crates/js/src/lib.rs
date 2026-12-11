@@ -2134,9 +2134,14 @@ fn refuse_cut(file: &str, text: &str) -> Result<(), String> {
 }
 
 /// Replace `target`'s contents in one step: written to a temporary file
-/// beside it, synced, then renamed over it, so a full disk or a crash leaves
-/// the old file whole. A symlink is written through (the file it points at
-/// changes, the link stays) and the old file's permissions are kept.
+/// beside it, then renamed over it, so a full disk or a crash leaves the old
+/// file whole. A symlink is written through (the file it points at changes,
+/// the link stays) and the old file's permissions are kept.
+///
+/// No `sync_all`: that asks the disk to prove the data landed, and here it
+/// runs inside the tool's host call. Behind a saturated write queue (a nix
+/// build) it held a single `write()` for hours and the whole turn with it.
+/// pi does not sync either. The rename still keeps the file whole.
 fn save(target: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     static TEMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2157,7 +2162,6 @@ fn save(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
         if let Ok(meta) = std::fs::metadata(&target) {
             std::fs::set_permissions(&temp, meta.permissions())?;
         }

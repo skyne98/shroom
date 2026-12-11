@@ -1900,6 +1900,9 @@ pub struct Chat {
     /// Where the conversations and the runs in flight are kept (the files
     /// next to the sessions today; a stream under the same trait later).
     store: Arc<dyn Store>,
+    /// The store's writer thread, started on its first write (see
+    /// [`spawn_writer`]).
+    writes: std::sync::OnceLock<Sender<Save>>,
     /// The mesh, when this app shares its sessions with others: the same
     /// session, open in another app, live.
     mesh: Option<Sharing>,
@@ -2172,6 +2175,7 @@ impl Chat {
             account_shown: false,
             data_dir: dir.clone(),
             store: Arc::new(SessionFiles::new(project.join("conversations"))),
+            writes: std::sync::OnceLock::new(),
             project,
             usage: Usage::default(),
             catalog: Catalog::default(),
@@ -2323,6 +2327,7 @@ impl Chat {
     /// plugins write their state down so the new binary starts from it.
     pub fn flush(&mut self) {
         self.client.flush();
+        self.flush_writes();
     }
 
     /// Nothing is running and nothing is half-typed: the moment a client may
@@ -3783,7 +3788,7 @@ impl Chat {
             self.append_to(doc, &format!("{clock}{body}\n"));
         }
         // The answer is in the session now: nothing left to recover.
-        self.store.remove(doc, Slot::Live);
+        let _ = self.writes().send(Save::Remove(doc, Slot::Live));
         let limit = self.compactor.limit(
             &self.settings.model,
             self.entry().map_or(0, |entry| entry.context),
@@ -3998,8 +4003,9 @@ impl Chat {
                 if known.as_ref() == Some(&messages) {
                     return false;
                 }
-                self.store
-                    .write(doc, Slot::Log, &transcript::write(&messages));
+                let _ = self
+                    .writes()
+                    .send(Save::Put(doc, Slot::Log, transcript::write(&messages)));
                 self.conversations.insert(doc, messages);
                 true
             }
@@ -4069,9 +4075,30 @@ impl Chat {
 
     /// Save `doc`'s exact conversation, as the records `mycelium-agents`
     /// writes too: one line per prompt, answer or tool result.
+    /// The store's writer thread, started on the first write. Every store
+    /// write is a `write_durably` (fsync, rename, directory fsync), and on
+    /// the event loop those froze the window for as long as the disk took:
+    /// minutes, with a nix build filling the write queue.
+    fn writes(&self) -> &Sender<Save> {
+        self.writes.get_or_init(|| spawn_writer(self.store.clone()))
+    }
+
+    /// Waits for everything queued to land: quitting, or restarting into a
+    /// new binary, must not lose the last checkpoint.
+    fn flush_writes(&self) {
+        let Some(writer) = self.writes.get() else {
+            return;
+        };
+        let (ack, done) = mpsc::channel();
+        if writer.send(Save::Flush(ack)).is_ok() {
+            let _ = done.recv();
+        }
+    }
+
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
-        self.store
-            .write(doc, Slot::Log, &transcript::write(messages));
+        let _ = self
+            .writes()
+            .send(Save::Put(doc, Slot::Log, transcript::write(messages)));
         // Shared: the other apps read the same records. The sync thread
         // appends what the log already has, or says what replaced it.
         if let Some(mesh) = self.mesh.as_ref()
@@ -4091,7 +4118,7 @@ impl Chat {
         };
         self.save_conversation(doc, &messages);
         let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
-        self.store.write(doc, Slot::Live, &body);
+        let _ = self.writes().send(Save::Put(doc, Slot::Live, body));
         self.conversations.insert(doc, messages);
     }
 
@@ -4113,11 +4140,14 @@ impl Chat {
                 let clock = crate::clock_line(std::time::SystemTime::now());
                 self.append_to(doc, &format!("{clock}{body}*(stopped)*\n\n"));
             }
-            self.store.remove(doc, Slot::Live);
+            let _ = self.writes().send(Save::Remove(doc, Slot::Live));
         }
     }
 
     fn load_conversation(&self, doc: DocId) -> Option<Vec<Message>> {
+        // Reading the last checkpoint means waiting for it: it may still be
+        // on the writer's thread.
+        self.flush_writes();
         if let Some(text) = self.store.read(doc, Slot::Log) {
             let records = transcript::parse(&text);
             if !records.is_empty() {
@@ -6029,8 +6059,8 @@ impl Chat {
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
-        self.store.remove(id, Slot::Conversation);
-        self.store.remove(id, Slot::Log);
+        let _ = self.writes().send(Save::Remove(id, Slot::Conversation));
+        let _ = self.writes().send(Save::Remove(id, Slot::Log));
         // Unshared: the other apps keep their copy, this one asks for none.
         self.store.remove(id, Slot::Shared);
         if let Some(mesh) = self.mesh.as_mut()
@@ -6107,6 +6137,9 @@ impl Chat {
             let _ = std::fs::write(target.join(format!("{id}.json")), bytes);
         }
         let _ = std::fs::remove_file(&old);
+        // The files are about to move: everything queued must land first, or
+        // it lands on the path they are moving away from.
+        self.flush_writes();
         for slot in [Slot::Conversation, Slot::Live, Slot::Log, Slot::Shared] {
             let from = self.store_path(doc, slot);
             if from.exists() {
@@ -8376,9 +8409,101 @@ impl Chat {
     }
 }
 
+impl Drop for Chat {
+    /// A checkpoint queued but not yet written must not die with the chat:
+    /// quitting, or a test that drops one and opens the next, waits for it.
+    fn drop(&mut self) {
+        self.flush_writes();
+    }
+}
+
+/// One thing the store's writer thread does.
+enum Save {
+    Put(DocId, Slot, String),
+    Remove(DocId, Slot),
+    /// Wait for everything queued before it to land, then say so.
+    Flush(Sender<()>),
+}
+
+/// Writes to `store` on a thread of its own, in order. Everything waiting
+/// when the thread wakes is one batch, and only the newest write to a slot
+/// in that batch is kept: a run in flight can checkpoint many times a second
+/// and each would otherwise rewrite the whole session.
+///
+/// Reads stay direct on the calling thread; they happen at start and when a
+/// session is opened, never in the middle of a run's writes.
+fn spawn_writer(store: Arc<dyn Store>) -> Sender<Save> {
+    let (tx, rx) = mpsc::channel::<Save>();
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut batch = vec![first];
+            let mut acks: Vec<Sender<()>> = Vec::new();
+            while let Ok(save) = rx.try_recv() {
+                match save {
+                    Save::Flush(ack) => acks.push(ack),
+                    save => batch.push(save),
+                }
+            }
+            let mut latest: HashMap<(DocId, Slot), Option<String>> = HashMap::new();
+            for save in batch {
+                match save {
+                    Save::Put(doc, slot, text) => latest.insert((doc, slot), Some(text)),
+                    Save::Remove(doc, slot) => latest.insert((doc, slot), None),
+                    Save::Flush(_) => None,
+                };
+            }
+            for ((doc, slot), text) in latest {
+                match text {
+                    Some(text) => store.write(doc, slot, &text),
+                    None => store.remove(doc, slot),
+                }
+            }
+            for ack in acks {
+                let _ = ack.send(());
+            }
+        }
+    });
+    tx
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Key, Mods, binding, history};
+
+    #[test]
+    fn the_writer_lands_the_last_text_and_waits_when_asked() {
+        use shroom_harness::engine::store::{Memory, Store};
+        let store = Memory::new();
+        let writer = super::spawn_writer(store.clone());
+        let ack = || {
+            let (tx, done) = std::sync::mpsc::channel();
+            writer.send(super::Save::Flush(tx)).unwrap();
+            done.recv().unwrap();
+        };
+        for text in ["one", "two", "three"] {
+            writer
+                .send(super::Save::Put(1, super::Slot::Live, text.into()))
+                .unwrap();
+        }
+        ack();
+        assert_eq!(
+            store.read(1, super::Slot::Live).as_deref(),
+            Some("three"),
+            "the newest text in a batch wins, the older ones are not written"
+        );
+        writer
+            .send(super::Save::Put(1, super::Slot::Live, "four".into()))
+            .unwrap();
+        writer
+            .send(super::Save::Remove(1, super::Slot::Live))
+            .unwrap();
+        ack();
+        assert_eq!(
+            store.read(1, super::Slot::Live),
+            None,
+            "a remove queued after a write still lands after it"
+        );
+    }
 
     pub(super) fn sample() -> Vec<super::Segment> {
         use super::Segment;

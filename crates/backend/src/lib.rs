@@ -27,6 +27,12 @@ pub use workspace::{Checkout, Git, Workspace};
 /// lose the data, leaving a file of zeros where a session was.)
 pub fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    // Already this. Resuming an untouched session rewrites its whole document,
+    // and on a busy disk each flush is a journal push: two of them (the data,
+    // then the directory) held launch for minutes behind a nix build.
+    if fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
     let partial = path.with_extension(match path.extension() {
         Some(ext) => format!("{}.part", ext.to_string_lossy()),
         None => "part".into(),
@@ -174,6 +180,23 @@ mod tests {
         adopt(&old, &dir);
         assert!(old.exists() && dir.join("1.json").exists());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_save_touches_nothing() {
+        let dir = std::env::temp_dir().join(format!("shroom-durable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1.json");
+        write_durably(&path, b"one").unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_durably(&path, b"one").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        write_durably(&path, b"two").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+        assert!(!path.with_extension("json.part").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
