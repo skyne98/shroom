@@ -621,6 +621,34 @@ fn pointer(
     }
 }
 
+/// Record one slow loop iteration in timing.log in the data directory:
+/// segment times in ms (events, poll, frame, render, tail), so a freeze
+/// that already happened still says where it went. Temporary diagnostic.
+fn log_slow(chat: &Chat, parts: &[(&str, Duration)], answering: bool, keys: usize) {
+    let path = chat.data_dir().join("timing.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 1 << 20
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut line = format!(
+        "{now} pid={} answering={answering} keys={keys}",
+        std::process::id()
+    );
+    for (name, dur) in parts {
+        line.push_str(&format!(" {name}={:.2}", dur.as_secs_f64() * 1000.0));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Result<Exit> {
     let mut dirty = true;
     // The file we were started from, for a binary that replaces this one.
@@ -655,6 +683,13 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     // Restarting: the screen dissolves out first.
     let mut leaving: Option<(std::time::Instant, std::path::PathBuf)> = None;
     let result = (|| loop {
+        // Segment times of this iteration, for timing.log when one runs long.
+        let mut seg_events = Duration::ZERO;
+        let mut seg_poll = Duration::ZERO;
+        let mut seg_frame = Duration::ZERO;
+        let mut seg_render = Duration::ZERO;
+        let mut seg_tail = Duration::ZERO;
+        let _ = (seg_events, seg_poll, seg_frame, seg_render, seg_tail);
         // A new binary on disk: take it up as soon as nothing would be lost.
         if let Some((since, binary)) = &leaving
             && (!effects.running() || since.elapsed() > Duration::from_millis(600))
@@ -695,10 +730,13 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         if dirty || chat.animating() || effects.running() {
             let mut shown = Vec::new();
             // One update: the terminal shows the frame whole, not half drawn.
+            let draw_t = std::time::Instant::now();
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             terminal.draw(|frame| {
                 let area = frame.area();
+                let frame_t = std::time::Instant::now();
                 let screen = chat.frame(area.width as usize, area.height as usize);
+                seg_frame = frame_t.elapsed();
                 shown = screen.pictures.clone();
                 let busy = screen.busy.map(|row| row as u16);
                 let caret = caret_at(&screen.rows);
@@ -748,6 +786,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     }
                 }
             })?;
+            seg_render = draw_t.elapsed();
+            let tail_t = std::time::Instant::now();
             if let Some(kitty) = pictures.as_mut() {
                 // A popup covers the transcript: pictures would draw over it,
                 // and so would a restart's dissolve.
@@ -765,6 +805,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 kitty.draw(visible, (0, 0), cell, &mut std::io::stdout())?;
             }
             let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+            seg_tail = tail_t.elapsed();
             dirty = false;
         }
 
@@ -796,6 +837,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 continue;
             }
         }
+        let ev_t = std::time::Instant::now();
         // The pointer is not part of a terminal's reply: take mouse events
         // out before the burst is judged as one, and act on them first.
         let mut keys = Vec::with_capacity(batch.len());
@@ -812,6 +854,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         if let Some(exit) = exit.take() {
             return Ok(exit);
         }
+        let n_keys = keys.len();
         'events: for ev in keys {
             match ev {
                 // A held key repeats (where the terminal reports repeats).
@@ -848,7 +891,28 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 _ => {}
             }
         }
+        seg_events = ev_t.elapsed();
+        let poll_t = std::time::Instant::now();
         dirty |= chat.poll();
+        seg_poll = poll_t.elapsed();
+        // A slow iteration names its phase in the data directory.
+        let segs = [seg_events, seg_poll, seg_frame, seg_render, seg_tail];
+        let total: Duration = segs.iter().sum();
+        if segs.iter().any(|d| *d > Duration::from_millis(6)) || total > Duration::from_millis(12) {
+            log_slow(
+                chat,
+                &[
+                    ("events", seg_events),
+                    ("poll", seg_poll),
+                    ("frame", seg_frame),
+                    ("render", seg_render),
+                    ("tail", seg_tail),
+                    ("total", total),
+                ],
+                answering,
+                n_keys,
+            );
+        }
     })();
     // Pictures live outside the cell grid: take them down on the way out.
     if let Some(kitty) = pictures.as_mut() {
