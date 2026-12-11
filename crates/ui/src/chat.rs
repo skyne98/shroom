@@ -1650,6 +1650,24 @@ fn body_mark(body: &str) -> u64 {
 /// bytes'. The prefix shares the body's opening words, so snapshot
 /// the hash after those words and fold the prefix's last partial
 /// word into the snapshot, instead of re-reading the head.
+/// Append one slow-frame line to timing.log in the data directory.
+/// Temporary diagnostic, like the TUI loop one.
+fn frame_timing(chat: &Chat, line: String) {
+    use std::io::Write;
+    let path = chat.data_dir().join("timing.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 1 << 20
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 fn body_marks(body: &str, upto: usize) -> (u64, u64) {
     const PRIME: u64 = 0x100000001b3;
     const TAIL: u64 = 0x9e3779b97f4a7c15;
@@ -7072,6 +7090,12 @@ impl Chat {
 
     /// [`Chat::frame`] at a given time (tests drive the clock).
     pub fn frame_at(&mut self, window: usize, rows: usize, now: std::time::Instant) -> Frame {
+        let frame_t0 = std::time::Instant::now();
+        let mut seg_parse = std::time::Duration::ZERO;
+        let mut seg_splice = std::time::Duration::ZERO;
+        let mut splice_span = 0usize;
+        let mut spliced_ok = false;
+        let mut seg_full = std::time::Duration::ZERO;
         self.motions.tick(now);
         if self
             .pin
@@ -7118,10 +7142,13 @@ impl Chat {
         if self.cache.is_none() {
             self.cache = self.stash.remove(&viewed_doc);
         }
-        let fresh = self
-            .cache
-            .as_ref()
-            .is_some_and(|cache| cache.version == self.version && cache.width == width);
+        let fresh_why = match self.cache.as_ref() {
+            Some(cache) if cache.version == self.version && cache.width == width => "fresh",
+            Some(cache) if cache.version != self.version => "version",
+            Some(_) => "width",
+            None => "nocache",
+        };
+        let fresh = fresh_why == "fresh";
         if !fresh {
             let fold = layout::Fold {
                 all: self.settings.details,
@@ -7138,6 +7165,7 @@ impl Chat {
                 .transcript
                 .iter()
                 .any(|line| line.starts_with(crate::USER));
+            let parse_t = std::time::Instant::now();
             let (mark_now, mark_prefix) =
                 body_marks(body, self.cache.as_ref().map_or(0, |cache| cache.body_len));
             // Parse only what grew: the cached parse resumes at the
@@ -7156,6 +7184,7 @@ impl Chat {
             };
             let (parsed, parse_state, parsed_complete) =
                 parsed_growth(&mut self.cache, &view.transcript, complete, intact, legacy);
+            seg_parse = parse_t.elapsed();
             // A grown transcript (the common case: a turn landing, the
             // next prompt posted) only re-lays from its last prompt
             // group: splice the tail onto the cached layout instead of
@@ -7203,11 +7232,14 @@ impl Chat {
                 } else {
                     cache.laid.rows.len()
                 };
+                splice_span = parsed.len() - boundary;
                 let tail_fold = layout::Fold {
                     base: boundary,
                     ..fold
                 };
+                let splice_t = std::time::Instant::now();
                 let tail = layout::tail_rows(&parsed[boundary..], width, copy, tail_fold);
+                seg_splice = splice_t.elapsed();
                 let drop = cache.laid.rows.len().saturating_sub(top);
                 cache.laid.splice(top, drop, Vec::new());
                 if boundary >= cache.parsed_lines && !cache.laid.rows.is_empty() {
@@ -7221,6 +7253,7 @@ impl Chat {
                     || parsed[boundary..]
                         .iter()
                         .any(|line| line.text.trim_start().starts_with("```"));
+                spliced_ok = true;
                 Some((parsed.len(), has_code))
             });
             match spliced {
@@ -7250,7 +7283,12 @@ impl Chat {
                     self.cache = Some(Cache {
                         version: self.version,
                         width,
-                        laid: layout::transcript_rows_parsed(&parsed, width, copy, fold),
+                        laid: {
+                            let full_t = std::time::Instant::now();
+                            let laid = layout::transcript_rows_parsed(&parsed, width, copy, fold);
+                            seg_full = full_t.elapsed();
+                            laid
+                        },
                         has_code: view
                             .transcript
                             .iter()
@@ -7271,6 +7309,7 @@ impl Chat {
                 }
             }
         }
+        let post_t = std::time::Instant::now();
         // Out of self for the frame, so animation state can change meanwhile.
         let Some(mut cache) = self.cache.take() else {
             unreachable!("cache was just filled");
@@ -7889,6 +7928,27 @@ impl Chat {
         self.hits = hits;
         let popup = self.animate_popup(cols);
         let widget = self.usage_card();
+        // A slow frame names its phases in timing.log (temporary diagnostic).
+        let frame_total = frame_t0.elapsed();
+        if frame_total > std::time::Duration::from_millis(6) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            frame_timing(
+                self,
+                format!(
+                    "frame2 {ts} pid={} doc={} why={fresh_why} ver={} width={width} parse={:.2} splice={:.2} span={splice_span} ok={spliced_ok} full={:.2} post={:.2} total={:.2}",
+                    std::process::id(),
+                    viewed_doc.unwrap_or(0),
+                    self.version,
+                    seg_parse.as_secs_f64() * 1000.0,
+                    seg_splice.as_secs_f64() * 1000.0,
+                    seg_full.as_secs_f64() * 1000.0,
+                    post_t.elapsed().as_secs_f64() * 1000.0,
+                    frame_total.as_secs_f64() * 1000.0
+                ),
+            );
+        }
         let mut frame = Frame {
             cards,
             welcome,
