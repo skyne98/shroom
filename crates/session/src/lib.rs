@@ -198,6 +198,9 @@ mod tests {
         );
         client.start();
         client.dispatch(Action::New);
+        // Saves land on the writer thread now: flush waits for the
+        // write and folds its Saved event into the log.
+        client.flush();
 
         let records = read(&path).unwrap();
         assert!(matches!(records[0].body, Body::Event(Event::Loaded(_))));

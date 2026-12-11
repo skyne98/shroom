@@ -191,12 +191,58 @@ pub struct App {
     next_id: DocId,
     selected: Option<DocId>,
     status: String,
-    /// The selected body split into lines, as last asked for: keyed by the
-    /// document and its body's length + address, so an append (grows the
-    /// length) or a truncate (shrinks it) re-splits, while the steady
-    /// frames between them clone the cached lines instead of re-splitting
-    /// a whole session every frame.
-    split: std::cell::RefCell<Option<(DocId, usize, usize, std::sync::Arc<Vec<String>>)>>,
+    /// The selected body split into lines, as last asked for: keyed by
+    /// the document and its body's length + address, so steady frames
+    /// clone the cached lines instead of re-splitting a whole session
+    /// every frame. A grown body extends the cached lines when its
+    /// head still fingerprints the same; anything else re-splits.
+    split: std::cell::RefCell<Option<SplitLines>>,
+}
+
+/// The cached line split of a body (see App::split).
+#[derive(Clone, Debug)]
+struct SplitLines {
+    doc: DocId,
+    body_len: usize,
+    ptr: usize,
+    mark: u64,
+    lines: std::sync::Arc<Vec<String>>,
+}
+
+/// One pass, two fingerprints: the whole body's and its first upto
+/// bytes'. The prefix shares the body's opening words, so snapshot
+/// the hash after those words and fold the prefix's last partial
+/// word into the snapshot, instead of re-reading the head.
+fn body_marks(body: &str, upto: usize) -> (u64, u64) {
+    const PRIME: u64 = 0x100000001b3;
+    const TAIL: u64 = 0x9e3779b97f4a7c15;
+    let bytes = body.as_bytes();
+    let upto = upto.min(bytes.len());
+    let words = upto / 8;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut prefix_hash = hash;
+    let mut chunks = bytes.chunks_exact(8);
+    for (index, chunk) in (&mut chunks).enumerate() {
+        if index == words {
+            prefix_hash = hash;
+        }
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash ^ word).wrapping_mul(PRIME);
+    }
+    if words >= bytes.len() / 8 {
+        prefix_hash = hash;
+    }
+    let mut full = hash;
+    for &b in chunks.remainder() {
+        full = (full ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    let full = full ^ (bytes.len() as u64).wrapping_mul(TAIL);
+    let mut prefix = prefix_hash;
+    for &b in &bytes[words * 8..upto] {
+        prefix = (prefix ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    let prefix = prefix ^ (upto as u64).wrapping_mul(TAIL);
+    (full, prefix)
 }
 
 impl App {
@@ -332,18 +378,47 @@ impl App {
         let Some(doc) = self.selected() else {
             return std::sync::Arc::new(Vec::new());
         };
-        let key = (doc.id, doc.body.len(), doc.body.as_ptr() as usize);
+        let body = &doc.body;
+        let key = (doc.id, body.len(), body.as_ptr() as usize);
         let mut split = self.split.borrow_mut();
-        let stale = !matches!(&*split, Some((id, len, ptr, _)) if (*id, *len, *ptr) == key);
-        if stale {
-            *split = Some((
-                key.0,
-                key.1,
-                key.2,
-                std::sync::Arc::new(doc.body.lines().map(str::to_string).collect()),
-            ));
+        let fresh = matches!(&*split, Some(c) if (c.doc, c.body_len, c.ptr) == key);
+        if !fresh {
+            // A grown body extends the cached lines: they are a true
+            // prefix when the head fingerprints the same, so only the
+            // lines after the last whole one split anew. Anything else
+            // (another document, a shrink, a rewrite, lines a caller
+            // still holds) splits whole.
+            let mut extended = false;
+            if matches!(&*split, Some(c) if c.doc == doc.id && body.len() >= c.body_len && body.is_char_boundary(c.body_len))
+            {
+                let (full_mark, prefix_mark) =
+                    body_marks(body, split.as_ref().expect("checked").body_len);
+                if prefix_mark == split.as_ref().expect("checked").mark {
+                    if let Some(c) = split.as_mut() {
+                        if let Some(lines) = std::sync::Arc::get_mut(&mut c.lines) {
+                            let start = body[..c.body_len].rfind('\n').map_or(0, |at| at + 1);
+                            let keep = body[..start].match_indices('\n').count();
+                            lines.truncate(keep);
+                            lines.extend(body[start..].lines().map(str::to_string));
+                            c.body_len = body.len();
+                            c.ptr = key.2;
+                            c.mark = full_mark;
+                            extended = true;
+                        }
+                    }
+                }
+            }
+            if !extended {
+                *split = Some(SplitLines {
+                    doc: key.0,
+                    body_len: key.1,
+                    ptr: key.2,
+                    mark: body_marks(body, 0).0,
+                    lines: std::sync::Arc::new(body.lines().map(str::to_string).collect()),
+                });
+            }
         }
-        split.as_ref().expect("just filled").3.clone()
+        split.as_ref().expect("just filled").lines.clone()
     }
 
     pub fn view(&self) -> View {
@@ -373,6 +448,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grown_body_extends_the_cached_lines() {
+        let mut app = App::new();
+        app.dispatch(Action::New);
+        app.dispatch(Action::Append("one\ntwo\npar".into()));
+        let view = app.view();
+        let lines: Vec<&str> = view.transcript.iter().map(String::as_str).collect();
+        assert_eq!(lines, ["one", "two", "par"]);
+        // Growing the partial last line keeps the whole lines.
+        app.dispatch(Action::Append("tial\nthree".into()));
+        let view = app.view();
+        let lines: Vec<&str> = view.transcript.iter().map(String::as_str).collect();
+        assert_eq!(lines, ["one", "two", "partial", "three"]);
+        // A shrink re-splits.
+        app.dispatch(Action::Truncate(4));
+        let view = app.view();
+        let lines: Vec<&str> = view.transcript.iter().map(String::as_str).collect();
+        assert_eq!(lines, ["one"]);
+    }
 
     #[test]
     fn new_doc_is_selected_saved_and_rendered() {

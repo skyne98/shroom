@@ -723,14 +723,25 @@ impl Laid {
 /// (thinking, tool programs, markdown text), one blank row between turns.
 /// `copy` labels code headers when the client has a mouse.
 pub fn transcript_rows(body: &[String], width: usize, copy: Option<&str>, fold: Fold) -> Laid {
-    let parsed = transcript(body);
+    transcript_rows_parsed(&transcript(body), width, copy, fold)
+}
+
+/// transcript_rows over lines already parsed: the chat keeps its parse
+/// between frames and only re-parses a grown tail, so it hands over
+/// the lines it has instead of the raw body.
+pub fn transcript_rows_parsed(
+    parsed: &[Line],
+    width: usize,
+    copy: Option<&str>,
+    fold: Fold,
+) -> Laid {
     // A long session lays out in parallel: blocks are independent given
     // their line bases, and the merge is offset arithmetic. Small ones
     // stay on the one thread (spawning would cost more than it saves).
     if parsed.len() >= 2000 {
-        parallel_rows(&parsed, width, copy, fold)
+        parallel_rows(parsed, width, copy, fold)
     } else {
-        lines_rows(&parsed, width, copy, fold, false)
+        lines_rows(parsed, width, copy, fold, false)
     }
 }
 

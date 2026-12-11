@@ -434,16 +434,57 @@ pub fn live_lines(text: &str) -> Vec<Line> {
     transcript_lines(&body, false)
 }
 
-fn transcript_lines(body: &[String], legacy: bool) -> Vec<Line> {
-    let mut raw: Vec<Line> = Vec::with_capacity(body.len());
-    // A clock line stamps the message under it; it is no line of its own.
-    let mut at: Option<String> = None;
-    for (index, line) in body.iter().enumerate() {
-        if let Some(clock) = line_clock(line) {
-            at = Some(clock.to_string());
-            continue;
+/// Where a transcript parse stopped, to resume it: the pending clock
+/// for the next line, the last text line's role, and the blank line
+/// waiting on its judgment (see TranscriptParser).
+pub(crate) type ParseState = (Option<String>, Option<Role>, Option<Line>);
+
+/// Incremental transcript parser. Feeding the body line by line (with
+/// each line's index, which legacy prompts look around) produces
+/// exactly the lines transcript_lines produces over the whole body,
+/// so a grown transcript only parses its new tail. The state between
+/// lines is the pending clock and the tidying of blank lines: a blank
+/// survives only between two assistant lines, which is known only
+/// when the next text line lands, so blanks wait.
+pub(crate) struct TranscriptParser {
+    legacy: bool,
+    at: Option<String>,
+    prev_nonblank: Option<Role>,
+    pending_blank: Option<Line>,
+    out: Vec<Line>,
+}
+
+impl TranscriptParser {
+    pub(crate) fn new(legacy: bool) -> Self {
+        TranscriptParser {
+            legacy,
+            at: None,
+            prev_nonblank: None,
+            pending_blank: None,
+            out: Vec::new(),
         }
-        let prompt = if legacy {
+    }
+
+    /// Pick up mid-body: the lines parsed so far, and where that parse
+    /// stopped.
+    pub(crate) fn resume(legacy: bool, state: ParseState, out: Vec<Line>) -> Self {
+        TranscriptParser {
+            legacy,
+            at: state.0,
+            prev_nonblank: state.1,
+            pending_blank: state.2,
+            out,
+        }
+    }
+
+    pub(crate) fn push(&mut self, body: &[String], index: usize) {
+        let line = &body[index];
+        // A clock line stamps the message under it; it is no line of its own.
+        if let Some(clock) = line_clock(line) {
+            self.at = Some(clock.to_string());
+            return;
+        }
+        let prompt = if self.legacy {
             legacy_prompt(body, index)
         } else {
             line.strip_prefix(USER)
@@ -456,10 +497,51 @@ fn transcript_lines(body: &[String], legacy: bool) -> Vec<Line> {
             },
             None => classify(line),
         };
-        parsed.at = at.take();
-        raw.push(parsed);
+        parsed.at = self.at.take();
+        if parsed.text.trim().is_empty() {
+            // Blanks wait for the next text line to judge them; only
+            // the first of a run can survive (tidy drops the rest).
+            if self.pending_blank.is_none() {
+                self.pending_blank = Some(parsed);
+            }
+            return;
+        }
+        if let Some(blank) = self.pending_blank.take() {
+            let keep =
+                self.prev_nonblank == Some(Role::Assistant) && parsed.role == Role::Assistant;
+            if keep {
+                self.out.push(blank);
+            }
+        }
+        self.prev_nonblank = Some(parsed.role);
+        self.out.push(parsed);
     }
-    tidy(raw)
+
+    /// Where the parse stopped, without giving it up.
+    pub(crate) fn state(&self) -> ParseState {
+        (
+            self.at.clone(),
+            self.prev_nonblank,
+            self.pending_blank.clone(),
+        )
+    }
+
+    pub(crate) fn out_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// The lines so far, and where the parse stopped.
+    pub(crate) fn finish_and_state(self) -> (Vec<Line>, ParseState) {
+        (self.out, (self.at, self.prev_nonblank, self.pending_blank))
+    }
+}
+
+fn transcript_lines(body: &[String], legacy: bool) -> Vec<Line> {
+    let mut parser = TranscriptParser::new(legacy);
+    for index in 0..body.len() {
+        parser.push(body, index);
+    }
+    parser.finish_and_state().0
 }
 
 fn tidy(raw: Vec<Line>) -> Vec<Line> {
@@ -891,6 +973,95 @@ mod tests {
             .map(|line| line.text)
             .collect();
         assert_eq!(users, ["hi", "next"]);
+    }
+
+    /// The whole-body parse and its tidy, kept as the oracle the
+    /// incremental parser is checked against.
+    fn reference_lines(body: &[String], legacy: bool) -> Vec<super::Line> {
+        let mut raw: Vec<super::Line> = Vec::new();
+        let mut at: Option<String> = None;
+        for (index, line) in body.iter().enumerate() {
+            if let Some(clock) = super::line_clock(line) {
+                at = Some(clock.to_string());
+                continue;
+            }
+            let prompt = if legacy {
+                super::legacy_prompt(body, index)
+            } else {
+                line.strip_prefix(super::USER)
+            };
+            let mut parsed = match prompt {
+                Some(text) => super::Line {
+                    role: super::Role::User,
+                    text: text.to_string(),
+                    at: None,
+                },
+                None => super::classify(line),
+            };
+            parsed.at = at.take();
+            raw.push(parsed);
+        }
+        super::tidy(raw)
+    }
+
+    #[test]
+    fn incremental_parse_matches_the_whole_body_parse() {
+        fn keys(lines: &[super::Line]) -> Vec<(String, Option<String>, String)> {
+            lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.text.clone(),
+                        line.at.clone(),
+                        format!("{:?}", line.role),
+                    )
+                })
+                .collect()
+        }
+        let bodies: Vec<Vec<String>> = [
+            "",
+            "\n",
+            "\n\n\n",
+            "hello",
+            "hello\n\nworld\n\n",
+            "\n\nhello\n\n\nworld",
+            "❯ question\n\nanswer one\n\n\nanswer two\n❯ followup\n\nlast",
+            "❯ question\n\n\n❯ followup\n\n",
+            "[2026-01-01 10:00:00]\n❯ question\n\n[2026-01-01 10:01:00]\n\nanswer",
+            "> hi\nanswer\n\n> quote\n>\n> more\n\n> next\nok",
+            "one\n   \n\ntwo\n\n❯ three\n\n\nfour\n",
+        ]
+        .iter()
+        .map(|body| body.lines().map(String::from).collect())
+        .collect();
+        for body in &bodies {
+            for legacy in [false, true] {
+                let want = keys(&reference_lines(body, legacy));
+                assert_eq!(
+                    keys(&super::transcript_lines(body, legacy)),
+                    want,
+                    "body: {body:?} legacy: {legacy}"
+                );
+                // Resuming mid-body lands on the same lines.
+                for at in [0, 1, body.len() / 2, body.len()] {
+                    let at = at.min(body.len());
+                    let mut parser = super::TranscriptParser::new(legacy);
+                    for index in 0..at {
+                        parser.push(body, index);
+                    }
+                    let (out, state) = parser.finish_and_state();
+                    let mut resumed = super::TranscriptParser::resume(legacy, state, out);
+                    for index in at..body.len() {
+                        resumed.push(body, index);
+                    }
+                    assert_eq!(
+                        keys(&resumed.finish_and_state().0),
+                        want,
+                        "resume at {at}: {body:?} legacy: {legacy}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

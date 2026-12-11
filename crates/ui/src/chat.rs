@@ -1343,6 +1343,15 @@ fn call_line(call: &shroom_harness::js::Call, started: std::time::Instant, outpu
     )
 }
 
+/// Any live call still running: its row shows elapsed seconds, so
+/// the cached live layout refreshes once a second while one runs.
+fn ticking(segments: &[Segment]) -> bool {
+    segments.iter().any(|segment| {
+        matches!(segment, Segment::Program { calls, .. }
+            if calls.iter().any(|(call, _)| call.running))
+    })
+}
+
 /// Segments in the stored-body format; the same parser and renderer draw
 /// live runs and saved ones.
 fn serialize(segments: &[Segment]) -> String {
@@ -1634,17 +1643,93 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
 /// cached layout is a true prefix the tail can splice onto; anything
 /// else (a wholesale replace, a truncate) lays out whole.
 fn body_mark(body: &str) -> u64 {
+    body_marks(body, body.len()).0
+}
+
+/// One pass, two fingerprints: the whole body's and its first upto
+/// bytes'. The prefix shares the body's opening words, so snapshot
+/// the hash after those words and fold the prefix's last partial
+/// word into the snapshot, instead of re-reading the head.
+fn body_marks(body: &str, upto: usize) -> (u64, u64) {
+    const PRIME: u64 = 0x100000001b3;
+    const TAIL: u64 = 0x9e3779b97f4a7c15;
     let bytes = body.as_bytes();
-    let mut h = 0xcbf29ce484222325u64;
+    let upto = upto.min(bytes.len());
+    let words = upto / 8;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut prefix_hash = hash;
     let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
+    for (index, chunk) in (&mut chunks).enumerate() {
+        if index == words {
+            prefix_hash = hash;
+        }
         let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        h = (h ^ word).wrapping_mul(0x100000001b3);
+        hash = (hash ^ word).wrapping_mul(PRIME);
     }
+    if words >= bytes.len() / 8 {
+        prefix_hash = hash;
+    }
+    let mut full = hash;
     for &b in chunks.remainder() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        full = (full ^ u64::from(b)).wrapping_mul(PRIME);
     }
-    h ^ (bytes.len() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+    let full = full ^ (bytes.len() as u64).wrapping_mul(TAIL);
+    let mut prefix = prefix_hash;
+    for &b in &bytes[words * 8..upto] {
+        prefix = (prefix ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    let prefix = prefix ^ (upto as u64).wrapping_mul(TAIL);
+    (full, prefix)
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::{body_mark, body_marks};
+
+    #[test]
+    fn marks_match_the_single_fingerprint() {
+        let bodies = [
+            "",
+            "a",
+            "1234567",
+            "12345678",
+            "123456789",
+            "héllo wörld, longer than eight bytes",
+        ];
+        for body in bodies {
+            for upto in 0..=body.len() {
+                if !body.is_char_boundary(upto) {
+                    continue;
+                }
+                let (full, prefix) = body_marks(body, upto);
+                assert_eq!(full, body_mark(body));
+                assert_eq!(prefix, body_mark(&body[..upto]));
+            }
+        }
+        assert_eq!(body_marks("abc", 99), (body_mark("abc"), body_mark("abc")));
+    }
+}
+
+/// The slice of a row-ordered index whose keys fall in lo..hi: every
+/// Laid index is pushed as its rows are laid, so keys ascend and the
+/// window is two binary searches, not a scan of the whole transcript.
+/// With before, the one item just below lo rides along -- a picture
+/// or panel starting above the window can still reach into it (the
+/// indexes never overlap each other, so at most one can). Callers keep
+/// their exact predicate; this only bounds the scan.
+fn row_window<'a, T>(
+    items: &'a [T],
+    lo: usize,
+    hi: usize,
+    before: bool,
+    key: impl Fn(&T) -> usize,
+) -> &'a [T] {
+    let mut from = items.partition_point(|item| key(item) < lo);
+    if before && from > 0 {
+        from -= 1;
+    }
+    let to = items.partition_point(|item| key(item) < hi);
+    &items[from..to.max(from)]
 }
 
 struct Cache {
@@ -1666,6 +1751,63 @@ struct Cache {
     legacy: bool,
     fold_version: u64,
     details: bool,
+    /// The incremental parse behind the layout, as of the last whole
+    /// line: raw_done input lines consumed and their parsed lines,
+    /// plus the parser state to resume from, so a grown transcript
+    /// parses only its new lines. (A partial last line is parsed for
+    /// the frame but not counted: it may still grow.)
+    raw_done: usize,
+    parsed: Vec<crate::Line>,
+    clock_at: Option<String>,
+    prev_role: Option<crate::Role>,
+    pending_blank: Option<crate::Line>,
+}
+
+/// The parsed lines of lines, resuming the cached parse when it still
+/// applies: the caller checked the body's head fingerprint is
+/// unchanged (intact), so the whole lines the cache consumed are
+/// still the input's prefix and continuing its parser there lands on
+/// the same lines as parsing whole. Returns the full lines, the
+/// state at the last whole line (complete input lines), and how many
+/// of the full lines were done by then; the cache keeps the parse
+/// truncated there.
+fn parsed_growth(
+    cache: &mut Option<Cache>,
+    lines: &[String],
+    complete: usize,
+    intact: bool,
+    legacy: bool,
+) -> (Vec<crate::Line>, crate::ParseState, usize) {
+    let (mut parser, from) = match cache {
+        Some(cache) if intact => {
+            let from = cache.raw_done;
+            (
+                crate::TranscriptParser::resume(
+                    legacy,
+                    (
+                        std::mem::take(&mut cache.clock_at),
+                        cache.prev_role,
+                        std::mem::take(&mut cache.pending_blank),
+                    ),
+                    std::mem::take(&mut cache.parsed),
+                ),
+                from,
+            )
+        }
+        _ => (crate::TranscriptParser::new(legacy), 0),
+    };
+    for index in from..complete {
+        parser.push(lines, index);
+    }
+    // Snapshot at the last whole line: a partial line past it may
+    // still grow, so the cache resumes here, not at the body's end.
+    let state = parser.state();
+    let done = parser.out_len();
+    for index in complete..lines.len() {
+        parser.push(lines, index);
+    }
+    let (parsed, _) = parser.finish_and_state();
+    (parsed, state, done)
 }
 
 /// What a click on a screen row does.
@@ -2083,7 +2225,10 @@ pub struct Chat {
     /// unchanged and re-laying it every frame would just spin. A changed
     /// text lays out fresh; a fold in flight bypasses the cache entirely
     /// (its rows are spliced in place).
-    live_cache: Option<(u64, usize, u64, Laid)>,
+    live_cache: Option<((u64, usize, u64), usize, u64, Laid)>,
+    /// Bumped wherever live changes (apply, the launch paths): the live
+    /// cache key, so a frame never re-serializes and re-hashes the run.
+    live_version: u64,
     /// A model call failed transiently: (what, when the retry starts).
     retrying: Option<(String, std::time::Instant)>,
     /// The last failed run, kept so Enter on an empty box continues it.
@@ -2250,6 +2395,7 @@ impl Chat {
             shown_from: (0, 0),
             tail_rows: Vec::new(),
             live_cache: None,
+            live_version: 0,
             retrying: None,
             failed: None,
             scrubbing: false,
@@ -3373,6 +3519,7 @@ impl Chat {
     }
 
     fn apply(&mut self, update: AgentUpdate) {
+        self.live_version = self.live_version.wrapping_add(1);
         match update {
             // A retried model call streams again from the start: drop what the
             // failed attempt showed since the last finished program.
@@ -4614,6 +4761,9 @@ impl Chat {
     /// The session list: most recent first, each with what it is doing,
     /// how long it is and when it was last used; the current one selected.
     fn open_picker(&mut self) {
+        // Recency is file mtime: land queued saves (in dispatch order)
+        // so the newest session sorts first, not the last one to flush.
+        self.client.flush();
         let sessions = self.sessions();
         let current = self.client.app().selected().map(|doc| doc.id);
         let items = self
@@ -4721,6 +4871,10 @@ impl Chat {
             .iter()
             .map(|doc| (doc.id, doc.title.clone(), doc.body.clone()))
             .collect();
+        // Naming an old session must not make it look used just now:
+        // the picker's age is the file's mtime, so put it back once the
+        // rename's save has landed.
+        let mut ages: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
         for (id, title, body) in &docs {
             if !is_default_title(title) {
                 continue;
@@ -4728,7 +4882,17 @@ impl Chat {
             if body.trim().is_empty() {
                 self.dispatch(Action::Close(*id));
             } else if let Some(name) = first_prompt(body) {
+                let path = self.project.join(format!("{id}.json"));
+                if let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+                    ages.push((path, modified));
+                }
                 self.rename(*id, &name);
+            }
+        }
+        self.client.flush();
+        for (path, modified) in ages {
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(modified);
             }
         }
         // Start fresh; earlier sessions stay in the picker.
@@ -5040,6 +5204,7 @@ impl Chat {
         self.auto_run = auto;
         if self.launch(doc, messages, mark) {
             self.live = vec![note];
+            self.live_version = self.live_version.wrapping_add(1);
         }
     }
 
@@ -6119,6 +6284,10 @@ impl Chat {
     /// conversation, under its own id when that is free, else the next one
     /// (ids are per project, so two projects both have a `1.json`).
     fn move_session(&mut self, doc: DocId, target: &std::path::Path) -> DocId {
+        // The files are about to move: queued saves land first, or the
+        // copy below reads a stale document (and the remove would be
+        // undone by a save landing after it).
+        self.client.flush();
         let id = self.free_id(target, doc);
         let conversations = target.join("conversations");
         let _ = std::fs::create_dir_all(&conversations);
@@ -6814,6 +6983,7 @@ impl Chat {
         self.steer = Some(inbox);
         self.live_doc = Some(doc);
         self.live.clear();
+        self.live_version = self.live_version.wrapping_add(1);
         self.usage = Usage::default();
         self.clock.start();
         true
@@ -6869,6 +7039,7 @@ impl Chat {
         self.failed = None;
         if self.launch(doc, messages, mark) {
             self.live = notes.iter().map(|note| job_segment(note)).collect();
+            self.live_version = self.live_version.wrapping_add(1);
         }
     }
 
@@ -6963,12 +7134,28 @@ impl Chat {
                 .app()
                 .selected()
                 .map_or("", |doc| doc.body.as_str());
-            let mark_now = body_mark(body);
-            let parsed = crate::transcript(&view.transcript);
             let legacy = !view
                 .transcript
                 .iter()
                 .any(|line| line.starts_with(crate::USER));
+            let (mark_now, mark_prefix) =
+                body_marks(body, self.cache.as_ref().map_or(0, |cache| cache.body_len));
+            // Parse only what grew: the cached parse resumes at the
+            // last whole line when the body's head is unchanged.
+            let intact = self.cache.as_ref().is_some_and(|cache| {
+                cache.doc == viewed_doc
+                    && cache.legacy == legacy
+                    && body.len() >= cache.body_len
+                    && body.is_char_boundary(cache.body_len)
+                    && mark_prefix == cache.head_mark
+            });
+            let complete = if body.is_empty() || body.ends_with('\n') {
+                view.transcript.len()
+            } else {
+                view.transcript.len().saturating_sub(1)
+            };
+            let (parsed, parse_state, parsed_complete) =
+                parsed_growth(&mut self.cache, &view.transcript, complete, intact, legacy);
             // A grown transcript (the common case: a turn landing, the
             // next prompt posted) only re-lays from its last prompt
             // group: splice the tail onto the cached layout instead of
@@ -6983,7 +7170,7 @@ impl Chat {
                     || cache.legacy != legacy
                     || body.len() < cache.body_len
                     || !body.is_char_boundary(cache.body_len)
-                    || body_mark(&body[..cache.body_len]) != cache.head_mark
+                    || mark_prefix != cache.head_mark
                 {
                     return None;
                 }
@@ -7046,12 +7233,24 @@ impl Chat {
                     cache.parsed_lines = parsed_lines;
                     cache.legacy = legacy;
                     cache.has_code = has_code;
+                    cache.raw_done = complete;
+                    cache.parsed = {
+                        let mut done = parsed;
+                        done.truncate(parsed_complete);
+                        done
+                    };
+                    cache.clock_at = parse_state.0;
+                    cache.prev_role = parse_state.1;
+                    cache.pending_blank = parse_state.2;
                 }
                 None => {
+                    let parsed_lines = parsed.len();
+                    let mut parsed = parsed;
+                    parsed.truncate(parsed_complete);
                     self.cache = Some(Cache {
                         version: self.version,
                         width,
-                        laid: layout::transcript_rows(&view.transcript, width, copy, fold),
+                        laid: layout::transcript_rows_parsed(&parsed, width, copy, fold),
                         has_code: view
                             .transcript
                             .iter()
@@ -7059,10 +7258,15 @@ impl Chat {
                         doc: viewed_doc,
                         body_len: body.len(),
                         head_mark: mark_now,
-                        parsed_lines: parsed.len(),
+                        parsed_lines,
                         legacy,
                         fold_version: self.fold_version,
                         details: self.settings.details,
+                        raw_done: complete,
+                        parsed,
+                        clock_at: parse_state.0,
+                        prev_role: parse_state.1,
+                        pending_blank: parse_state.2,
                     });
                 }
             }
@@ -7158,23 +7362,28 @@ impl Chat {
                 // click on one of its steps cannot open a stored step.
                 base: view.transcript.len(),
             };
-            let text = serialize(&self.live);
-            // The stored line count is in the mark too: folded-step keys
-            // in the live layout are based after it.
-            let mark = text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-            }) ^ (view.transcript.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            // Keyed on the live version (bumped where live changes),
+            // the stored line count (fold keys ride on it) and, while a
+            // call runs, its elapsed second: no serialize-and-hash of
+            // the whole run per frame.
+            let tick = if ticking(&self.live) {
+                self.clock.running_secs().map_or(0, |secs| secs as u64)
+            } else {
+                0
+            };
+            let key = (self.live_version, view.transcript.len(), tick);
             tail = if self.folding.is_none()
-                && let Some((cached_mark, cached_width, cached_fold, laid)) = &self.live_cache
-                && *cached_mark == mark
+                && let Some((cached_key, cached_width, cached_fold, laid)) = &self.live_cache
+                && *cached_key == key
                 && *cached_width == width
                 && *cached_fold == self.fold_version
             {
                 laid.clone()
             } else {
+                let text = serialize(&self.live);
                 let laid = layout::live_rows(&text, width, copy, fold);
                 if self.folding.is_none() {
-                    self.live_cache = Some((mark, width, self.fold_version, laid.clone()));
+                    self.live_cache = Some((key, width, self.fold_version, laid.clone()));
                 }
                 laid
             };
@@ -7300,17 +7509,23 @@ impl Chat {
         let start = end.saturating_sub(viewport);
         let pad = viewport - (end - start);
         let blank = Row::new();
-        let content: Vec<&Row> = cache
-            .laid
-            .rows
-            .iter()
-            .chain((0..gap).map(|_| &blank))
-            .chain(tail.rows.iter())
-            .chain((0..room).map(|_| &blank))
-            .collect();
+        // Only the window's rows are ever read below, so rows are
+        // addressed by segment (stored, gap, live tail, room) instead of
+        // collecting a reference to every stored row each frame.
+        let row_at = |index: usize| -> &Row {
+            if index < stored {
+                &cache.laid.rows[index]
+            } else if index < stored + gap {
+                &blank
+            } else if index < stored + gap + tail.rows.len() {
+                &tail.rows[index - stored - gap]
+            } else {
+                &blank
+            }
+        };
         let whole_fade = self.motions.value(&Anim::Content).unwrap_or(1.0);
         let faded = |index: usize| {
-            let mut row = content[index].clone();
+            let mut row = row_at(index).clone();
             let t = self.motions.value(&Anim::Row(index)).unwrap_or(1.0) * whole_fade;
             if self.pixels && t < 1.0 {
                 // The window draws panel fill as cards (which fade on their
@@ -7349,22 +7564,21 @@ impl Chat {
                 *kind,
             )
         });
-        let cards: Vec<Card> = cache
-            .laid
-            .panels
-            .iter()
-            .cloned()
-            .chain(tail_panels)
-            .filter(|(rows, ..)| rows.end > start && rows.start < end)
-            .map(|(rows, cols, kind)| Card {
-                top: pad as isize + rows.start as isize - start as isize,
-                rows: rows.len(),
-                cols,
-                kind,
-                fade: (self.motions.value(&Anim::Row(rows.start)).unwrap_or(1.0) * whole_fade)
-                    as f32,
-            })
-            .collect();
+        let cards: Vec<Card> = row_window(&cache.laid.panels, start, end, true, |(rows, ..)| {
+            rows.start
+        })
+        .iter()
+        .cloned()
+        .chain(tail_panels)
+        .filter(|(rows, ..)| rows.end > start && rows.start < end)
+        .map(|(rows, cols, kind)| Card {
+            top: pad as isize + rows.start as isize - start as isize,
+            rows: rows.len(),
+            cols,
+            kind,
+            fade: (self.motions.value(&Anim::Row(rows.start)).unwrap_or(1.0) * whole_fade) as f32,
+        })
+        .collect();
 
         self.cols = cols;
         self.total = total;
@@ -7391,27 +7605,27 @@ impl Chat {
             picture.row += stored + gap;
             picture
         });
-        let pictures: Vec<Shown> = cache
-            .laid
-            .images
-            .iter()
-            .cloned()
-            .chain(live_pictures)
-            .filter(|picture| picture.row + picture.rows > start && picture.row < end)
-            .map(|picture| {
-                let skip = start.saturating_sub(picture.row);
-                let visible = (picture.row + picture.rows).min(end) - picture.row.max(start);
-                let fade = self.motions.value(&Anim::Row(picture.row)).unwrap_or(1.0) * whole_fade;
-                let mut picture = picture;
-                picture.row = pad + picture.row.max(start) - start;
-                Shown {
-                    picture,
-                    skip,
-                    visible,
-                    fade: fade as f32,
-                }
-            })
-            .collect();
+        let pictures: Vec<Shown> =
+            row_window(&cache.laid.images, start, end, true, |picture| picture.row)
+                .iter()
+                .cloned()
+                .chain(live_pictures)
+                .filter(|picture| picture.row + picture.rows > start && picture.row < end)
+                .map(|picture| {
+                    let skip = start.saturating_sub(picture.row);
+                    let visible = (picture.row + picture.rows).min(end) - picture.row.max(start);
+                    let fade =
+                        self.motions.value(&Anim::Row(picture.row)).unwrap_or(1.0) * whole_fade;
+                    let mut picture = picture;
+                    picture.row = pad + picture.row.max(start) - start;
+                    Shown {
+                        picture,
+                        skip,
+                        visible,
+                        fade: fade as f32,
+                    }
+                })
+                .collect();
 
         // Click targets, by screen row.
         let mut hits: Vec<Option<Hit>> = vec![None; screen.len()];
@@ -7427,24 +7641,30 @@ impl Chat {
                 copy.row += stored + gap;
                 copy
             });
-            let spots = cache.laid.copies.iter().filter_map(|copy| {
-                let panel = cache.laid.panels.iter().find(|(rows, _, kind)| {
-                    *kind == layout::Panel::Code && rows.start == copy.row
-                })?;
-                ((start..end).contains(&copy.row)).then(|| {
-                    (
-                        pad + panel.0.start - start..pad + panel.0.end - start,
-                        pad + copy.row - start,
-                    )
-                })
-            });
+            let spots = row_window(&cache.laid.copies, start, end, false, |copy| copy.row)
+                .iter()
+                .filter_map(|copy| {
+                    let panels = &cache.laid.panels;
+                    let at = panels.partition_point(|(rows, ..)| rows.start < copy.row);
+                    let panel = panels.get(at).filter(|(rows, _, kind)| {
+                        *kind == layout::Panel::Code && rows.start == copy.row
+                    })?;
+                    ((start..end).contains(&copy.row)).then(|| {
+                        (
+                            pad + panel.0.start - start..pad + panel.0.end - start,
+                            pad + copy.row - start,
+                        )
+                    })
+                });
             // A step's body lights its ▾ header, which sits above the body.
-            let steps = cache.laid.spans.iter().filter_map(|(rows, head)| {
-                let from = rows.start.max(start);
-                let to = rows.end.min(end);
-                ((start..end).contains(&head) && from < to)
-                    .then(|| (pad + from - start..pad + to - start, pad + head - start))
-            });
+            let steps = row_window(&cache.laid.spans, start, end, false, |(rows, _)| rows.start)
+                .iter()
+                .filter_map(|(rows, head)| {
+                    let from = rows.start.max(start);
+                    let to = rows.end.min(end);
+                    ((start..end).contains(&head) && from < to)
+                        .then(|| (pad + from - start..pad + to - start, pad + head - start))
+                });
             let live_steps = tail.spans.iter().filter_map(|(rows, head)| {
                 let head = head + stored + gap;
                 let from = (rows.start + stored + gap).max(start);
@@ -7453,7 +7673,10 @@ impl Chat {
                     .then(|| (pad + from - start..pad + to - start, pad + head - start))
             });
             self.lights = spots.chain(steps).chain(live_steps).collect();
-            for copy in cache.laid.copies.iter().cloned().chain(live) {
+            let stored_copies = row_window(&cache.laid.copies, start, end, false, |copy| copy.row)
+                .iter()
+                .cloned();
+            for copy in stored_copies.chain(live) {
                 let row = copy.row;
                 if (start..end).contains(&row) {
                     hits[pad + row - start] = Some(Hit::Copy(copy));
@@ -7469,7 +7692,7 @@ impl Chat {
             }
             // Folded rows of stored turns open on click (the turn in flight
             // keeps changing, so its folds are not targets).
-            for &(row, key) in &cache.laid.folds {
+            for &(row, key) in row_window(&cache.laid.folds, start, end, false, |(row, _)| *row) {
                 if (start..end).contains(&row) {
                     hits[pad + row - start] = Some(Hit::Unfold(key));
                 }
@@ -7483,11 +7706,14 @@ impl Chat {
                 }
             }
             // A call's row and its output's first row open its whole output.
-            let calls = cache.laid.outputs.iter().copied().chain(
-                tail.outputs
-                    .iter()
-                    .map(|&(row, key)| (stored + gap + row, key)),
-            );
+            let calls = row_window(&cache.laid.outputs, start, end, false, |(row, _)| *row)
+                .iter()
+                .copied()
+                .chain(
+                    tail.outputs
+                        .iter()
+                        .map(|&(row, key)| (stored + gap + row, key)),
+                );
             for (row, key) in calls {
                 if (start..end).contains(&row) {
                     hits[pad + row - start] = Some(Hit::Output(key));
@@ -7587,21 +7813,20 @@ impl Chat {
         cache.laid.rows.truncate(stored_rows);
         // Each visible message's clock, in screen rows: drawn into the free
         // space left of the column once the frame is centered.
-        let clocks: Vec<(usize, String)> = cache
-            .laid
-            .times
-            .iter()
-            .filter(|(row, _)| (start..end).contains(row))
-            .filter_map(|(row, at)| crate::clock_text(at).map(|text| (pad + row - start, text)))
-            .collect();
+        let clocks: Vec<(usize, String)> =
+            row_window(&cache.laid.times, start, end, false, |(row, _)| *row)
+                .iter()
+                .filter(|(row, _)| (start..end).contains(row))
+                .filter_map(|(row, at)| crate::clock_text(at).map(|text| (pad + row - start, text)))
+                .collect();
         // The row peeking in above (pixels, mid-scroll) keeps its own.
         let above_clock = (start > 0)
             .then(|| {
-                cache
-                    .laid
-                    .times
-                    .iter()
-                    .find(|(row, _)| *row == start - 1)
+                let times = &cache.laid.times;
+                let at = times.partition_point(|(row, _)| *row < start - 1);
+                times
+                    .get(at)
+                    .filter(|(row, _)| *row == start - 1)
                     .and_then(|(_, at)| crate::clock_text(at))
             })
             .flatten();
