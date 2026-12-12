@@ -99,6 +99,16 @@ pub struct Call {
     pub output: String,
 }
 
+/// What a running program reports while it runs, over the one log channel:
+/// its calls, and the live tail of the call still in flight.
+pub enum Report {
+    Call(Call),
+    /// The running call's output so far (stdout/stderr, or the file it
+    /// redirects to), replacing the last report. Progress only: never
+    /// part of the transcript or the call's own result.
+    Progress(String),
+}
+
 /// What the model gets back, plus totals for the log.
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -267,7 +277,7 @@ pub struct Env {
     /// Where the tools work: a call in the program can move it (`cd`), so
     /// paths resolve here rather than in a fixed root.
     cwd: std::sync::Mutex<PathBuf>,
-    log: UnboundedSender<Call>,
+    log: UnboundedSender<Report>,
     read_only: bool,
     confine: bool,
     host: Option<Arc<dyn Host>>,
@@ -314,7 +324,7 @@ pub fn title(code: &str) -> Option<String> {
 }
 
 /// Run `code` as the body of an async function in a fresh VM rooted at `cwd`.
-pub async fn run(code: &str, cwd: &Path, limits: Limits, log: UnboundedSender<Call>) -> Outcome {
+pub async fn run(code: &str, cwd: &Path, limits: Limits, log: UnboundedSender<Report>) -> Outcome {
     run_with(code, cwd, limits, log, None).await
 }
 
@@ -323,7 +333,7 @@ pub async fn run_with(
     code: &str,
     cwd: &Path,
     limits: Limits,
-    log: UnboundedSender<Call>,
+    log: UnboundedSender<Report>,
     host: Option<Arc<dyn Host>>,
 ) -> Outcome {
     run_with_tools(code, cwd, limits, log, host, Some(Arc::new(Builtins))).await
@@ -356,7 +366,7 @@ pub async fn run_with_tools(
     code: &str,
     cwd: &Path,
     limits: Limits,
-    log: UnboundedSender<Call>,
+    log: UnboundedSender<Report>,
     host: Option<Arc<dyn Host>>,
     tools: Option<Arc<dyn Tools>>,
 ) -> Outcome {
@@ -502,7 +512,7 @@ async fn run_inner(
     code: String,
     cwd: PathBuf,
     limits: Limits,
-    log: UnboundedSender<Call>,
+    log: UnboundedSender<Report>,
     host: Option<Arc<dyn Host>>,
     tools: Option<Arc<dyn Tools>>,
 ) -> Outcome {
@@ -897,7 +907,7 @@ async fn call_tool(
         (None, None) => String::new(),
     };
     let started = Instant::now();
-    let _ = env.log.send(Call {
+    let _ = env.log.send(Report::Call(Call {
         id,
         running: true,
         verb: name.to_string(),
@@ -905,7 +915,7 @@ async fn call_tool(
         info: String::new(),
         ok: true,
         output: String::new(),
-    });
+    }));
     let (result, short) = if let Some(host) = host {
         in_time(env, name, args, Some(host), &target, started, None).await
     } else if let Some(tools) = tools {
@@ -938,7 +948,7 @@ async fn call_tool(
     if let Ok(mut done) = env.done.lock() {
         done.push(call.clone());
     }
-    let _ = env.log.send(call);
+    let _ = env.log.send(Report::Call(call));
     answer
 }
 
@@ -1018,6 +1028,30 @@ async fn in_time(
     // The program stopped (cancelled, out of time) while the call ran: so
     // does the call, unless it became a job.
     let mut abort = AbortOnDrop(Some(task.abort_handle()));
+    // While the call runs, its output tail goes to the log a few times a
+    // second (only when it changes): a long command shows progress
+    // instead of a frozen row. Interactive calls are jobs from the start
+    // and show through the dock instead.
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = (!interactive).then(|| {
+        let live = live.clone();
+        let log = env.log.clone();
+        let stop = watching.clone();
+        tokio::spawn(async move {
+            let mut last = String::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let tail = live.progress().await;
+                if !tail.is_empty() && tail != last {
+                    last = tail.clone();
+                    let _ = log.send(Report::Progress(tail));
+                }
+            }
+        })
+    });
     if interactive {
         // Asked for a session: it is a job from the start. Answer with what
         // it printed once it goes quiet (a prompt, a banner), or ended.
@@ -1036,7 +1070,7 @@ async fn in_time(
             Err(err) => (Err(err), None),
         };
     }
-    match tokio::time::timeout(wait, &mut task).await {
+    let answered = match tokio::time::timeout(wait, &mut task).await {
         Ok(Ok(done)) => (done, None),
         Ok(Err(join)) if join.is_panic() => {
             (Err("the tool crashed (a bug in shroom)".into()), None)
@@ -1052,7 +1086,12 @@ async fn in_time(
             live.mark_read();
             (Err(note), Some(short))
         }
+    };
+    watching.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(watcher) = watcher {
+        watcher.abort();
     }
+    answered
 }
 
 /// The work of one call, on its own task.
@@ -1250,12 +1289,42 @@ struct Pipes {
     pid: std::sync::Mutex<Option<u32>>,
     /// Its input is a terminal's master end, which cannot half-close.
     terminal: std::sync::atomic::AtomicBool,
+    /// The file the command redirects its output to, if any: a redirect
+    /// leaves the pipes empty, so progress watches the file instead.
+    file: std::sync::Mutex<Option<PathBuf>>,
 }
 
 impl Live {
     fn set(&self, out: &Buffer, err: &Buffer) {
         if let Ok(mut live) = self.0.out.lock() {
             *live = Some((out.clone(), err.clone()));
+        }
+    }
+
+    fn set_file(&self, path: PathBuf) {
+        if let Ok(mut file) = self.0.file.lock() {
+            *file = Some(path);
+        }
+    }
+
+    fn file_path(&self) -> Option<PathBuf> {
+        self.0.file.lock().ok()?.clone()
+    }
+
+    /// What a watcher shows while the call runs: the redirected file's
+    /// tail when there is one, else the pipes' tails joined.
+    async fn progress(&self) -> String {
+        if let Some(path) = self.file_path()
+            && let Some(tail) = tail_file(&path).await
+            && !tail.is_empty()
+        {
+            return tail;
+        }
+        match self.tails(3072) {
+            Some((out, err)) if out.is_empty() => err,
+            Some((out, err)) if err.is_empty() => out,
+            Some((out, err)) => format!("{out}\n{err}"),
+            None => String::new(),
         }
     }
 
@@ -2497,6 +2566,102 @@ fn ls(env: &Env, dir: &str) -> Done {
     Ok((json!(names), info))
 }
 
+/// The last chunk of a file being written to: where a redirected
+/// command's progress lives while its pipes stay empty.
+async fn tail_file(path: &Path) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let len = file.metadata().await.ok()?.len();
+    let start = len.saturating_sub(16 * 1024);
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await.ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A window starting mid-line: drop the partial first line.
+    let text = match text.find('\n') {
+        Some(at) if start > 0 => &text[at + 1..],
+        _ => &text[..],
+    };
+    Some(text.to_string())
+}
+
+/// The file a command sends its output to (a spaced or attached redirect):
+/// the last plain target. Quoted text and fd duplications (2>&1) are not
+/// targets. Best effort: a missed form just leaves the pipes to watch.
+fn redirect_target(cmd: &str) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ';' | '|' | '&' => {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                    words.push(ch.to_string());
+                }
+                ch if ch.is_whitespace() => {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                }
+                ch => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut target: Option<String> = None;
+    let mut index = 0;
+    while index < words.len() {
+        let word = &words[index];
+        // An operator word: optional digits or &, then > or >>, then
+        // either nothing (the target is the next word) or the target.
+        let bytes = word.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'&') {
+            at += 1;
+        }
+        let rest = &word[at..];
+        if let Some(after) = rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>')) {
+            if !after.is_empty() {
+                if !after.starts_with('&') && !after.starts_with('(') {
+                    target = Some(after.to_string());
+                }
+            } else if let Some(next) = words.get(index + 1) {
+                if !next.starts_with('&') && !next.starts_with('(') {
+                    target = Some(next.clone());
+                }
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    target
+}
+
 async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     if cmd.trim().is_empty() {
         return Err("empty command".into());
@@ -2505,6 +2670,14 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
         Some(dir) => env.dir().join(dir),
         None => env.dir(),
     };
+    if let Some(target) = redirect_target(cmd) {
+        let path = if Path::new(&target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            cwd.join(target)
+        };
+        live.set_file(path);
+    }
     let input = opts.and_then(|o| o["input"].as_str()).map(String::from);
     let interactive = opts.is_some_and(|o| o["interactive"].as_bool() == Some(true));
     let start = Instant::now();
@@ -3110,6 +3283,78 @@ mod tests {
         assert!(cut.ends_with("line 99"));
     }
 
+    #[test]
+    fn redirect_targets_are_found() {
+        assert_eq!(
+            redirect_target("cargo build > /tmp/x.log 2>&1").as_deref(),
+            Some("/tmp/x.log")
+        );
+        assert_eq!(
+            redirect_target("cargo build >/tmp/x.log 2>&1").as_deref(),
+            Some("/tmp/x.log")
+        );
+        assert_eq!(
+            redirect_target("make 2>err.log").as_deref(),
+            Some("err.log")
+        );
+        assert_eq!(
+            redirect_target("make &> all.log").as_deref(),
+            Some("all.log")
+        );
+        assert_eq!(
+            redirect_target("echo done >> /tmp/x.log").as_deref(),
+            Some("/tmp/x.log")
+        );
+        assert_eq!(redirect_target("cargo test 2>&1 | tail -5"), None);
+        assert_eq!(redirect_target("echo 'a > b'"), None);
+        assert_eq!(redirect_target("echo hi"), None);
+        assert_eq!(
+            redirect_target("cmd > a.log 2> b.log").as_deref(),
+            Some("b.log")
+        );
+        assert_eq!(
+            redirect_target("echo first > out.txt; sleep 1").as_deref(),
+            Some("out.txt")
+        );
+        assert_eq!(
+            redirect_target("cmd >x.log 2>&1; echo done >> x.log").as_deref(),
+            Some("x.log")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirected_command_reports_its_file_tail() {
+        let dir = temp();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            "await sh('echo first > out.txt; sleep 0.6; echo second >> out.txt; sleep 0.6')",
+            &dir,
+            Limits {
+                timeout: Duration::from_secs(10),
+                ..Limits::default()
+            },
+            tx,
+        )
+        .await;
+        assert!(outcome.error.is_none(), "the program ran: {}", outcome.text);
+        let mut progress = String::new();
+        while let Ok(log) = rx.try_recv() {
+            if let Report::Progress(tail) = log {
+                progress.push_str(&tail);
+                progress.push('\n');
+            }
+        }
+        assert!(
+            progress.contains("first"),
+            "the file tail was reported: {progress:?}"
+        );
+        assert!(
+            progress.contains("second"),
+            "later output was reported too: {progress:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn script(code: &str, dir: &Path) -> (Outcome, Vec<Call>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run(
@@ -3123,9 +3368,15 @@ mod tests {
         )
         .await;
         let mut calls = Vec::new();
-        while let Ok(call) = rx.try_recv() {
-            if !call.running {
-                calls.push(call);
+        loop {
+            match rx.try_recv() {
+                Ok(Report::Call(call)) => {
+                    if !call.running {
+                        calls.push(call);
+                    }
+                }
+                Ok(Report::Progress(_)) => {}
+                Err(_) => break,
             }
         }
         (outcome, calls)
@@ -3403,9 +3654,15 @@ mod tests {
         assert!(outcome.text.contains("read-only"));
         assert!(!dir.join("f.txt").exists(), "write refused");
         let mut verbs = Vec::new();
-        while let Ok(call) = rx.try_recv() {
-            if !call.running {
-                verbs.push((call.verb, call.target, call.ok));
+        loop {
+            match rx.try_recv() {
+                Ok(Report::Call(call)) => {
+                    if !call.running {
+                        verbs.push((call.verb, call.target, call.ok));
+                    }
+                }
+                Ok(Report::Progress(_)) => {}
+                Err(_) => break,
             }
         }
         assert!(

@@ -2213,6 +2213,9 @@ pub struct Chat {
     /// Client has a pointer: code headers show a "copy" target.
     mouse: bool,
     /// Click targets of the last frame, one per screen row.
+    /// The running call's output tail (its last progress report): pinned
+    /// rows above the dock while the call runs, gone when it lands.
+    live_tail: Option<String>,
     hits: Vec<Option<Hit>>,
     /// Each screen row's rendered text width: a span hit ends there.
     hit_widths: Vec<usize>,
@@ -2413,6 +2416,7 @@ impl Chat {
             viewport: 0,
             input_top: 0,
             mouse: false,
+            live_tail: None,
             hits: Vec::new(),
             hit_widths: Vec::new(),
             input_map: Vec::new(),
@@ -3623,6 +3627,7 @@ impl Chat {
                 self.live.push(row);
             }
             AgentUpdate::Program { title } => {
+                self.live_tail = None;
                 if self.drafting() {
                     self.live.pop();
                 }
@@ -3635,6 +3640,7 @@ impl Chat {
             // A call shows up when it starts and is updated in place when it ends,
             // so slow commands are visible while they run.
             AgentUpdate::Call(call) => {
+                self.live_tail = None;
                 if let Some(Segment::Program { calls, .. }) = self.program_mut() {
                     match calls.iter_mut().find(|(known, _)| known.id == call.id) {
                         Some((known, _)) => *known = call,
@@ -3642,11 +3648,13 @@ impl Chat {
                     }
                 }
             }
+            AgentUpdate::CallProgress(tail) => self.live_tail = Some(tail),
             AgentUpdate::ProgramDone {
                 calls: count,
                 secs,
                 error,
             } => {
+                self.live_tail = None;
                 if let Some(Segment::Program { summary, calls, .. }) = self.program_mut() {
                     // A stopped program reports 0; the log knows what finished.
                     let count = count.max(calls.len());
@@ -3823,6 +3831,26 @@ impl Chat {
             .as_ref()
             .and_then(|inbox| inbox.lock().ok().map(|queue| queue.clone()))
             .unwrap_or_default()
+    }
+
+    /// The running call's output tail: its last lines, pinned above the
+    /// dock while the call runs so a long command shows its progress.
+    fn progress_rows(&self, width: usize) -> Vec<Row> {
+        let Some(tail) = &self.live_tail else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = tail.lines().collect();
+        lines
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|line| {
+                let line = line.rsplit('\r').next().unwrap_or_default();
+                let clipped: String = line.chars().take(width.saturating_sub(2)).collect();
+                vec![run(format!("  {clipped}"), Paint::fg(NIGHT.muted))]
+            })
+            .collect()
     }
 
     fn dock(&self, doc: DocId, width: usize) -> Vec<(Row, DockLink)> {
@@ -7397,8 +7425,10 @@ impl Chat {
         // prompt, so what is queued is visible and can be dropped.
         let queued = self.queued();
         let queued_shown = queued.len().min(QUEUED_ROWS) + usize::from(queued.len() > QUEUED_ROWS);
-        let viewport = rows
-            .saturating_sub(2 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown);
+        let progress = self.progress_rows(width);
+        let viewport = rows.saturating_sub(
+            2 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown + progress.len(),
+        );
 
         // An empty session: its welcome, as rows (the window draws its own
         // over them).
@@ -7842,6 +7872,11 @@ impl Chat {
             }
         }
 
+        // The running call's tail, pinned above the dock.
+        for row in progress {
+            hits.push(None);
+            screen.push(row);
+        }
         // The dock unfolds from its top as it grows (oldest agent first).
         let dock_at = screen.len();
         // A job's row carries the × that stops it at its end, shown while the
@@ -9259,6 +9294,49 @@ mod tests {
         assert!(
             rows.iter().any(|r| r.contains("▾ read config")),
             "text click opens the step"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_calls_tail_shows_until_it_lands() {
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.apply(super::AgentUpdate::Program {
+            title: "resolve".into(),
+        });
+        chat.apply(super::AgentUpdate::CallProgress(
+            "compiling shroom v0.1.0\nwarning: unused\n".into(),
+        ));
+        let texts = |chat: &mut super::Chat| -> Vec<String> {
+            chat.frame(80, 24)
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+                .collect()
+        };
+        let rows = texts(&mut chat);
+        assert!(
+            rows.iter().any(|t| t.contains("compiling shroom")),
+            "the tail is pinned"
+        );
+        assert!(
+            rows.iter().any(|t| t.contains("warning: unused")),
+            "the whole tail is pinned"
+        );
+        chat.apply(super::AgentUpdate::Call(shroom_harness::js::Call {
+            id: 1,
+            running: false,
+            verb: "sh".into(),
+            target: "cargo build".into(),
+            info: "ok".into(),
+            ok: true,
+            output: String::new(),
+        }));
+        let rows = texts(&mut chat);
+        assert!(
+            !rows.iter().any(|t| t.contains("compiling shroom")),
+            "the tail clears when the call lands"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

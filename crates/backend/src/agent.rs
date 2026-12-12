@@ -162,6 +162,9 @@ pub enum Update {
     },
     /// One tool call inside the running program finished.
     Call(shroom_js::Call),
+    /// The call still running printed more: its output tail so far,
+    /// replacing the last. Progress only, never transcript.
+    CallProgress(String),
     /// A program `cd`ed: the run works in this directory from now on, and
     /// so does the session (the app moves it to that directory's project).
     Cwd(PathBuf),
@@ -1100,9 +1103,16 @@ impl Agent {
             }
         };
         let forward = async {
-            while let Some(call) = calls.recv().await {
-                changed(&call);
-                send(updates, Update::Call(call));
+            while let Some(log) = calls.recv().await {
+                match log {
+                    shroom_js::Report::Call(call) => {
+                        changed(&call);
+                        send(updates, Update::Call(call));
+                    }
+                    shroom_js::Report::Progress(tail) => {
+                        send(updates, Update::CallProgress(tail));
+                    }
+                }
             }
             std::future::pending::<()>().await;
         };
@@ -1149,9 +1159,16 @@ impl Agent {
         };
         // What it logged last, then no more: a job's later calls belong to
         // no program.
-        while let Ok(call) = calls.try_recv() {
-            changed(&call);
-            send(updates, Update::Call(call));
+        while let Ok(log) = calls.try_recv() {
+            match log {
+                shroom_js::Report::Call(call) => {
+                    changed(&call);
+                    send(updates, Update::Call(call));
+                }
+                shroom_js::Report::Progress(tail) => {
+                    send(updates, Update::CallProgress(tail));
+                }
+            }
         }
         drop(calls);
         // A program that `cd`d leaves the run there, and the session with it.

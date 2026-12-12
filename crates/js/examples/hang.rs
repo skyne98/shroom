@@ -5,10 +5,10 @@ async fn main() {
     let code = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "await Promise.all([sh('ls'), sh('sleep 1')]); return 'done'".into());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<shroom_js::Call>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<shroom_js::Report>();
     let start = Instant::now();
     let watch = tokio::spawn(async move {
-        while let Some(call) = rx.recv().await {
+        while let Some(shroom_js::Report::Call(call)) = rx.recv().await {
             if call.running {
                 println!(
                     "{:>6.2}s start {} {}",

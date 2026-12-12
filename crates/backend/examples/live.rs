@@ -65,6 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     print!("{delta}");
                 }
                 Update::Program { title } => println!("\n▸ js  {title}"),
+                Update::CallProgress(tail) => {
+                    println!("  progress: {}", tail.lines().last().unwrap_or_default())
+                }
                 Update::Call(call) if call.running => {}
                 Update::Call(call) => println!(
                     "  {} {:<5} {}  {}",
