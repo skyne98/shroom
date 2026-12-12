@@ -8276,8 +8276,23 @@ impl Chat {
         }
         term.fed = total;
         let parser = term.parser.as_mut()?;
-        parser.process(&bytes);
+        parser.process(&Self::onlcr(&bytes));
         Some(Self::screen_rows(parser.screen(), cols, rows))
+    }
+
+    /// What a terminal driver with ONLCR on would hand the screen: a
+    /// bare newline also returns the carriage. Our ptys run with that
+    /// translation off, so programs printing plain newlines would
+    /// staircase down the screen without it.
+    fn onlcr(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 8);
+        for &byte in bytes {
+            if byte == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(byte);
+        }
+        out
     }
 
     /// A vt100 screen painted into rows: the tui-term widget renders
@@ -11729,6 +11744,13 @@ mod motion_tests {
         assert!(red.paint.bold, "{red:?}");
         assert_eq!(red.paint.fg, 0xcd0000, "{red:?}");
         assert!(text(&rows[1]).contains("plain"), "{}", text(&rows[1]));
+
+        // Bare newlines return the carriage (the ONLCR our ptys skip):
+        // without it "cd" staircases to column 2 instead of column 0.
+        let mut parser = tui_term::vt100::Parser::new(2, 20, 0);
+        parser.process(&Chat::onlcr(b"ab\ncd"));
+        let rows = Chat::screen_rows(parser.screen(), 20, 2);
+        assert!(rows[1][0].text.starts_with("cd"), "{rows:?}");
     }
 
     #[test]
