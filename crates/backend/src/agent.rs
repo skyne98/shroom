@@ -72,16 +72,49 @@ const EMPTY_ATTEMPTS: u32 = 3;
 /// Compact-and-retry rounds after context overflow errors in one call; each
 /// one lowers the learned limit and compacts harder, the last trims.
 const OVERFLOW_ATTEMPTS: u8 = 4;
-/// No byte from the provider for this long = stalled (reasoning models stream
-/// their thinking, so silence this long is not normal).
+/// Tries when the provider goes silent: the wait grows each try, so four
+/// tries reach a first byte that takes many minutes.
+pub(crate) const STALL_ATTEMPTS: u32 = 4;
+/// No meaningful data from the provider for this long = stalled (reasoning
+/// models stream their thinking, so silence this long is not normal).
 const IDLE: Duration = Duration::from_secs(120);
+/// A local sub (agy) thinks server-side before its first byte and can stay
+/// silent far longer; retrying into the same short wall never succeeds.
+const IDLE_AGY: Duration = Duration::from_secs(600);
+/// Cap on the wait once it has grown after repeated stalls.
+const IDLE_MAX: Duration = Duration::from_secs(1800);
+/// Total quiet tolerated while shroom runs a tool call for the provider
+/// (agy MCP calls): past this the tool is stuck, not slow, and the turn
+/// stalls like any other silence instead of waiting forever.
+const PAUSE_MAX: Duration = Duration::from_secs(600);
 
-/// IDLE, shortened by `SHROOM_IDLE_SECS` (fault tests).
-fn idle() -> Duration {
-    std::env::var("SHROOM_IDLE_SECS")
+/// The stall wait for one attempt: the base wait grown x2.5 per stall, so a
+/// slow first byte is waited out rather than restarted into the same wall.
+/// `SHROOM_IDLE_SECS` replaces the base (fault tests).
+pub(crate) fn stall_wait(model: &Model, stalls: u32) -> Duration {
+    let base = std::env::var("SHROOM_IDLE_SECS")
         .ok()
         .and_then(|secs| secs.parse().ok())
-        .map_or(IDLE, Duration::from_secs)
+        .map_or_else(
+            || if model.is_agy() { IDLE_AGY } else { IDLE },
+            Duration::from_secs,
+        );
+    let mut wait = base;
+    for _ in 0..stalls {
+        wait = wait.mul_f64(2.5).min(IDLE_MAX);
+    }
+    wait
+}
+
+/// Whether an event is real progress, ending the silence. Empty deltas are
+/// not: a queueing provider can drip them for hours without answering, and
+/// each one used to restart the stall wait.
+pub(crate) fn meaningful(event: &Event) -> bool {
+    match event {
+        Event::ThinkingDelta { delta, .. } | Event::TextDelta { delta, .. } => !delta.is_empty(),
+        Event::ToolCallDelta { delta, .. } => !delta.is_empty(),
+        _ => true,
+    }
 }
 
 pub const SYSTEM: &str = "You are a coding assistant working in the user's project directory.
@@ -837,12 +870,14 @@ impl Agent {
             .then(|| CheckpointBase::new(&self.mcp_base, &self.mcp_checkpointed, messages));
         let mut context = self.request(messages);
         let mut attempt = 0;
+        let mut stalls = 0;
         let mut overflows = 0;
         let mut images_refused = false;
         loop {
             attempt += 1;
             send(updates, Update::Attempt);
-            let error = match self.attempt(&context, updates, cancel).await {
+            let wait = stall_wait(&self.model, stalls);
+            let error = match self.attempt(&context, updates, cancel, wait).await {
                 Ok(reply) if !empty(&reply.message) => return Ok(reply),
                 Ok(_) => Error::new(Kind::Empty, "the model returned an empty reply"),
                 Err(error) => error,
@@ -870,10 +905,13 @@ impl Agent {
                 context = self.request(messages);
                 continue;
             }
-            let limit = if error.kind == Kind::Empty {
-                EMPTY_ATTEMPTS
-            } else {
-                MAX_ATTEMPTS
+            if error.kind == Kind::Stalled {
+                stalls += 1;
+            }
+            let limit = match error.kind {
+                Kind::Empty => EMPTY_ATTEMPTS,
+                Kind::Stalled => STALL_ATTEMPTS,
+                _ => MAX_ATTEMPTS,
             };
             if !error.retryable() || attempt >= limit {
                 return Err(error);
@@ -895,17 +933,20 @@ impl Agent {
         }
     }
 
-    /// Stream one model call. A stall (no data for IDLE) or a stream that
-    /// ends before its done event is a retryable error.
+    /// Stream one model call. A stall (no meaningful data for `stall`) or
+    /// a stream that ends before its done event is a retryable error.
     async fn attempt(
         &self,
         context: &Context,
         updates: &UnboundedSender<Update>,
         cancel: &CancellationToken,
+        stall: Duration,
     ) -> Result<Reply, Error> {
         let _serving = Serving::new(&self.turn, updates);
         let mut stream = self.provider.stream(&self.model, context);
-        let idle = idle();
+        let mut deadline = tokio::time::Instant::now() + stall;
+        let mut paused = Duration::ZERO;
+        let mut was_paused = false;
         let mut mcp_active = self.mcp_active.subscribe();
         // Tool-call arguments as they stream, for the "writing" row.
         let mut drafts: Vec<String> = Vec::new();
@@ -913,20 +954,43 @@ impl Agent {
         loop {
             let next = loop {
                 if *mcp_active.borrow_and_update() > 0 {
+                    was_paused = true;
                     // shroom is running an MCP tool call for agy; agy stays
-                    // quiet on stdout until it finishes, so pause the idle
-                    // timeout until the last call returns.
+                    // quiet on stdout until it finishes, so pause the stall
+                    // wait while tools run — but only for so long in total:
+                    // a tool that never returns must not pin the turn.
+                    let left = PAUSE_MAX.saturating_sub(paused);
+                    if left.is_zero() {
+                        return Err(Error::new(
+                            Kind::Stalled,
+                            format!(
+                                "no data from the provider for {}s while a tool ran",
+                                PAUSE_MAX.as_secs()
+                            ),
+                        ));
+                    }
                     tokio::select! {
                         () = cancel.cancelled() => return Err(cancelled()),
                         next = stream.next() => break Ok(next),
                         Ok(()) = mcp_active.changed() => continue,
+                        () = tokio::time::sleep(left) => {
+                            paused = PAUSE_MAX;
+                            continue;
+                        }
                     }
                 } else {
+                    if was_paused {
+                        // The tools just finished: the provider gets a
+                        // full wait for its next byte again.
+                        deadline = tokio::time::Instant::now() + stall;
+                        paused = Duration::ZERO;
+                        was_paused = false;
+                    }
                     tokio::select! {
                         () = cancel.cancelled() => return Err(cancelled()),
-                        next = tokio::time::timeout(idle, stream.next()) => break next,
+                        next = tokio::time::timeout_at(deadline, stream.next()) => break next,
                         // An MCP tool call started (or ran quickly and
-                        // finished): pause or restart the idle deadline.
+                        // finished): pause or restart the stall deadline.
                         Ok(()) = mcp_active.changed() => continue,
                     }
                 }
@@ -935,7 +999,7 @@ impl Agent {
                 Err(_) => {
                     return Err(Error::new(
                         Kind::Stalled,
-                        format!("no data from the provider for {}s", idle.as_secs()),
+                        format!("no data from the provider for {}s", stall.as_secs()),
                     ));
                 }
                 Ok(None) => {
@@ -943,6 +1007,12 @@ impl Agent {
                 }
                 Ok(Some(event)) => event?,
             };
+            if !meaningful(&event) {
+                // An empty delta: not progress, and nothing to show.
+                continue;
+            }
+            deadline = tokio::time::Instant::now() + stall;
+            paused = Duration::ZERO;
             match event {
                 Event::ThinkingDelta { delta, .. } => send(updates, Update::Thinking(delta)),
                 Event::TextDelta { delta, .. } => send(updates, Update::Text(delta)),
@@ -1322,7 +1392,7 @@ fn empty(message: &Message) -> bool {
 
 /// 1, 2, 4, 8, 16 s (+ up to 25 % jitter), or what the provider asked for,
 /// capped at a minute.
-fn backoff(error: &Error, attempt: u32) -> Duration {
+pub(crate) fn backoff(error: &Error, attempt: u32) -> Duration {
     if let Some(secs) = error.retry_after {
         return Duration::from_secs_f64(secs.clamp(0.5, 60.0));
     }
@@ -1731,6 +1801,32 @@ mod tests {
         );
         let tool = js_tool();
         assert_eq!(tool.parameters["required"], json!(["title", "code"]));
+    }
+
+    #[test]
+    fn stall_wait_grows_with_stalls_and_caps() {
+        let http = Model::compatible("http://127.0.0.1:9", "KEY", "fake");
+        assert!(stall_wait(&http, 1) > stall_wait(&http, 0));
+        assert!(stall_wait(&http, 2) > stall_wait(&http, 1));
+        assert_eq!(stall_wait(&http, 40), Duration::from_secs(1800));
+        // A local sub thinks longer before its first byte.
+        let agy = Model::agy("gemini-4-neon-high");
+        assert!(stall_wait(&agy, 0) >= stall_wait(&http, 0));
+    }
+
+    #[test]
+    fn empty_deltas_are_not_progress() {
+        let text = |delta: &str| Event::TextDelta {
+            index: 0,
+            delta: delta.to_string(),
+        };
+        assert!(!meaningful(&text("")));
+        assert!(meaningful(&text("x")));
+        assert!(!meaningful(&Event::ThinkingDelta {
+            index: 0,
+            delta: String::new()
+        }));
+        assert!(meaningful(&Event::Start));
     }
 
     #[test]

@@ -2249,6 +2249,11 @@ pub struct Chat {
     live_version: u64,
     /// A model call failed transiently: (what, when the retry starts).
     retrying: Option<(String, std::time::Instant)>,
+    /// When the backend last sent anything, and which try is running: past
+    /// a few seconds of silence the status row says so, instead of looking
+    /// like a hang.
+    last_data: std::time::Instant,
+    attempt_no: u32,
     /// The last failed run, kept so Enter on an empty box continues it.
     failed: Option<DocId>,
     /// A drag that started on the transcript scrollbar.
@@ -2415,6 +2420,8 @@ impl Chat {
             live_cache: None,
             live_version: 0,
             retrying: None,
+            last_data: std::time::Instant::now(),
+            attempt_no: 0,
             failed: None,
             scrubbing: false,
             cols: 0,
@@ -3542,6 +3549,8 @@ impl Chat {
             // A retried model call streams again from the start: drop what the
             // failed attempt showed since the last finished program.
             AgentUpdate::Attempt => {
+                self.attempt_no += 1;
+                self.last_data = std::time::Instant::now();
                 self.retrying = None;
                 while matches!(
                     self.live.last(),
@@ -3558,18 +3567,26 @@ impl Chat {
                 reason,
             } => {
                 let at = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+                self.last_data = std::time::Instant::now();
                 self.retrying = Some((format!("{reason} · retry {attempt}/{max}"), at));
             }
-            AgentUpdate::Thinking(delta) => match self.live.last_mut() {
-                Some(Segment::Thinking(text)) => text.push_str(&delta),
-                _ => self.live.push(Segment::Thinking(delta)),
-            },
-            AgentUpdate::Text(delta) => match self.live.last_mut() {
-                Some(Segment::Text(text)) => text.push_str(&delta),
-                _ => self.live.push(Segment::Text(delta)),
-            },
+            AgentUpdate::Thinking(delta) => {
+                self.last_data = std::time::Instant::now();
+                match self.live.last_mut() {
+                    Some(Segment::Thinking(text)) => text.push_str(&delta),
+                    _ => self.live.push(Segment::Thinking(delta)),
+                }
+            }
+            AgentUpdate::Text(delta) => {
+                self.last_data = std::time::Instant::now();
+                match self.live.last_mut() {
+                    Some(Segment::Text(text)) => text.push_str(&delta),
+                    _ => self.live.push(Segment::Text(delta)),
+                }
+            }
             // The program as the model writes it: one row, updated per line.
             AgentUpdate::Drafting { title, lines } => {
+                self.last_data = std::time::Instant::now();
                 let row = Segment::Program {
                     title: title.unwrap_or_else(|| "writing a program".into()),
                     calls: Vec::new(),
@@ -3909,6 +3926,7 @@ impl Chat {
             .map(|inbox| shroom_harness::engine::drain(&inbox))
             .unwrap_or_default();
         self.retrying = None;
+        self.attempt_no = 0;
         self.clock.finish();
         let cancelled = matches!(&result, Err(err) if err.kind == Kind::Cancelled);
         let mut body = serialize(&segments);
@@ -7462,9 +7480,15 @@ impl Chat {
                     run(format!("({elapsed:.0}s · esc to stop)"), DIM),
                 ]),
                 None => {
+                    // Long silence from the provider: say so, and which try
+                    // this is, instead of looking hung.
+                    let quiet = self.last_data.elapsed().as_secs();
+                    let quiet = (quiet >= 15)
+                        .then(|| format!(" · no data {quiet}s · try {}", self.attempt_no.max(1)))
+                        .unwrap_or_default();
                     tail.rows.push(vec![
                         run(format!("✻ {word}… "), ACCENT),
-                        run(format!("({elapsed:.0}s{tokens} · esc to stop)"), DIM),
+                        run(format!("({elapsed:.0}s{tokens}{quiet} · esc to stop)"), DIM),
                     ]);
                     spinning = true;
                 }

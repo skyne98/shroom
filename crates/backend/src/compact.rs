@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use crate::provider::{Provider, Shared};
 use futures_util::StreamExt;
@@ -49,8 +48,6 @@ const THINKING_CHARS: usize = 4_000;
 const KEEP_RECENT_SHARE: u64 = 4;
 /// Conservative: code runs about 3 characters per token, prose about 4.
 const CHARS_PER_TOKEN: u64 = 3;
-/// No byte from a summarizer for this long: try the next one.
-const IDLE: Duration = Duration::from_secs(120);
 /// Background summaries kept at once (one per open conversation, roughly).
 const PENDING: usize = 4;
 
@@ -741,13 +738,49 @@ async fn complete(
         Some(s) => format!("{}\n\n{}", s, crate::agent::now_line()),
         None => crate::agent::now_line(),
     });
-    let mut stream = client.stream(model, &stamped);
+    // A summarizer can be silent for minutes before its first byte (agy
+    // thinks server-side), so a stall retries with a growing wait — the
+    // same policy as a model call — instead of failing compaction at the
+    // first silence. Non-retryable errors fail at once.
+    let mut failure: Option<Error> = None;
+    for stalls in 0..crate::agent::STALL_ATTEMPTS {
+        match complete_once(client, model, &stamped, stalls).await {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                let retryable = err.retryable();
+                let wait = crate::agent::backoff(&err, stalls + 1);
+                failure = Some(err);
+                if !retryable {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+    Err(failure.expect("one attempt at least"))
+}
+
+/// One summarizer call: stream to the done event, stalling when no
+/// meaningful data arrives within the wait for this many prior stalls.
+async fn complete_once(
+    client: &dyn Provider,
+    model: &Model,
+    context: &Context,
+    stalls: u32,
+) -> Result<String, Error> {
+    let wait = crate::agent::stall_wait(model, stalls);
+    let mut deadline = tokio::time::Instant::now() + wait;
+    let mut stream = client.stream(model, context);
     loop {
-        match tokio::time::timeout(IDLE, stream.next()).await {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
             Err(_) => return Err(Error::new(Kind::Stalled, "summarizer went silent")),
             Ok(None) => return Err(Error::new(Kind::Network, "summary stream ended early")),
             Ok(Some(event)) => {
-                if let Event::Done { message, .. } = event? {
+                let event = event?;
+                if crate::agent::meaningful(&event) {
+                    deadline = tokio::time::Instant::now() + wait;
+                }
+                if let Event::Done { message, .. } = event {
                     return Ok(message.text());
                 }
             }
@@ -758,7 +791,10 @@ async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn shared() -> Shared {
         Arc::new(Client::new())
@@ -766,6 +802,63 @@ mod tests {
 
     fn assistant(text: &str) -> Message {
         Message::assistant(vec![Content::Text { text: text.into() }])
+    }
+
+    struct SlowOnce {
+        calls: AtomicUsize,
+    }
+
+    impl Provider for SlowOnce {
+        fn stream(&self, _model: &Model, _context: &Context) -> shroom_ai::EventStream {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let delay = if first {
+                Duration::from_millis(1600)
+            } else {
+                Duration::from_millis(10)
+            };
+            let text = Event::TextDelta {
+                index: 0,
+                delta: "summary".into(),
+            };
+            let done = Event::Done {
+                message: Message::assistant(vec![Content::Text {
+                    text: "summary".into(),
+                }]),
+                stop: shroom_ai::StopReason::EndTurn,
+                usage: Default::default(),
+                cost: Default::default(),
+            };
+            Box::pin(
+                futures_util::stream::once(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(text)
+                })
+                .chain(futures_util::stream::iter(vec![Ok(done)])),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summarizer_silent_past_the_wait_is_retried_with_a_longer_one() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                // SAFETY: only this test sets the variable.
+                unsafe { std::env::remove_var("SHROOM_IDLE_SECS") };
+            }
+        }
+        unsafe { std::env::set_var("SHROOM_IDLE_SECS", "1") };
+        let _reset = Reset;
+        let provider = SlowOnce {
+            calls: AtomicUsize::new(0),
+        };
+        let model = Model::compatible("http://127.0.0.1:9", "KEY", "fake");
+        let context = Context::new().message(Message::user("hi"));
+        let text = complete(&provider, &model, &context)
+            .await
+            .expect("the summary lands on the retry");
+        assert_eq!(text, "summary");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
