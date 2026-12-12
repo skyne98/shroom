@@ -684,6 +684,10 @@ fn row(cells: Row, zones: &[(Range<usize>, Cursor)], m: Metrics) -> impl IntoEle
         return line
             .when(pointer, |line| line.cursor_pointer())
             .when(!pointer && text, |line| line.cursor_text())
+            // Whole-line prose can run past the column (it is measured in
+            // characters); clip it at the row edge instead of letting it
+            // escape the chat.
+            .overflow_hidden()
             .children(sized(cells, m));
     }
     let last = parts.len() - 1;
@@ -1850,6 +1854,7 @@ fn chat_body(
         .role(gpui::Role::Log)
         .aria_label("Conversation")
         .relative()
+        .w(m.cell * window_cols as f32)
         .h(px(viewport as f32 * m.line))
         .overflow_hidden()
         .children(cards)

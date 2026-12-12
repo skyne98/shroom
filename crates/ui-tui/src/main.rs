@@ -390,6 +390,9 @@ fn main() -> std::io::Result<()> {
         .with_popup_fx()
         .with_startup_prompt();
     let mut terminal = ratatui::init();
+    // Blank slate: diffing against an empty buffer would leave whatever
+    // the terminal already showed in cells the first frame leaves blank.
+    let _ = terminal.clear();
     let mut out = std::io::stdout();
     // Mouse reporting: hover and clicks on rows that do something, the wheel
     // on what is under it. Selecting text is the chat's own (drag, ctrl+c
@@ -671,6 +674,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     let mut held: Vec<Event> = Vec::new();
     // Real pictures over the half-block previews, where the terminal can.
     let mut pictures = kitty::supported().then(kitty::Kitty::default);
+    // The terminal size the last frame was drawn at, to spot a resize
+    // that arrived without its event reaching the loop.
+    let mut drawn_size = (0u16, 0u16);
     let mut effects = fx::Effects::new(shroom_ui::motion::reduced_from_env());
     // Started by a binary that replaced its predecessor: come in the way it
     // went out.
@@ -731,6 +737,20 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             let mut shown = Vec::new();
             // One update: the terminal shows the frame whole, not half drawn.
             let draw_t = std::time::Instant::now();
+            // The size may have changed with no event reaching us (or
+            // while a frame was drawing): blank the terminal then, for
+            // the same remnant reason as on Resize, pictures included.
+            if let Ok(size) = crossterm::terminal::size()
+                && size != drawn_size
+            {
+                if drawn_size != (0, 0) {
+                    let _ = terminal.clear();
+                    if let Some(kitty) = pictures.as_mut() {
+                        let _ = kitty.clear(&mut std::io::stdout());
+                    }
+                }
+                drawn_size = size;
+            }
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             terminal.draw(|frame| {
                 let area = frame.area();
@@ -885,7 +905,17 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                     chat.paste(&text);
                     dirty = true;
                 }
-                Event::Resize(..) => dirty = true,
+                Event::Resize(..) => {
+                    // A resize can leave cells the new frame thinks are
+                    // blank holding reflowed remnants of the old layout,
+                    // and buffer diffing would never overwrite those:
+                    // blank the terminal (and any pictures) outright.
+                    let _ = terminal.clear();
+                    if let Some(kitty) = pictures.as_mut() {
+                        let _ = kitty.clear(&mut std::io::stdout());
+                    }
+                    dirty = true;
+                }
                 Event::FocusGained => focused = true,
                 Event::FocusLost => focused = false,
                 _ => {}
