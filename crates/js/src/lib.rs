@@ -1292,6 +1292,9 @@ struct Pipes {
     /// The file the command redirects its output to, if any: a redirect
     /// leaves the pipes empty, so progress watches the file instead.
     file: std::sync::Mutex<Option<PathBuf>>,
+    /// Its terminal's master fd, for resizing the pty. The File that
+    /// owns it lives in the stdin box; this is only borrowed to ioctl.
+    master: std::sync::Mutex<Option<i32>>,
 }
 
 impl Live {
@@ -1309,6 +1312,41 @@ impl Live {
 
     fn file_path(&self) -> Option<PathBuf> {
         self.0.file.lock().ok()?.clone()
+    }
+
+    fn set_master(&self, fd: i32) {
+        if let Ok(mut master) = self.0.master.lock() {
+            *master = Some(fd);
+        }
+    }
+
+    /// Point its terminal at a new size (the user opened its log at a
+    /// different size than the pty started at). False: not a terminal.
+    fn resize_term(&self, cols: u16, rows: u16) -> bool {
+        let fd = self.0.master.lock().map_or(None, |master| *master);
+        let Some(fd) = fd else {
+            return false;
+        };
+        let ws = libc::winsize {
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: fd is its terminal master, still open while it runs.
+        unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+        true
+    }
+
+    /// Raw terminal bytes since `from`, and the total length: exactly
+    /// what a screen parser (the UI's pseudoterminal) is fed, escape
+    /// codes and all. None for pipe jobs.
+    fn term_bytes(&self, from: usize) -> Option<(Vec<u8>, usize)> {
+        if !self.0.terminal.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (out, _) = self.buffers()?;
+        Some(out.raw_since(from))
     }
 
     /// What a watcher shows while the call runs: the redirected file's
@@ -1835,6 +1873,22 @@ impl Jobs {
             out,
             err,
         })
+    }
+
+    /// Raw bytes a terminal job printed since `from`, and its total
+    /// length: feeds the UI's pseudoterminal screen. None when the job
+    /// is not a terminal (or is gone).
+    pub fn term_bytes(&self, id: &str, from: usize) -> Option<(Vec<u8>, usize)> {
+        self.find(id).ok()?.live.term_bytes(from)
+    }
+
+    /// Resize a terminal job's pty. False when there is no such job,
+    /// or it is not a terminal.
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> bool {
+        let Ok(job) = self.find(id) else {
+            return false;
+        };
+        job.live.resize_term(cols, rows)
     }
 
     /// Stop `id` for good, without waiting (a click in the dock): it runs
@@ -2900,6 +2954,10 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
         live.0
             .terminal
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            use std::os::fd::AsRawFd as _;
+            live.set_master(end.as_raw_fd());
+        }
         // Our end of the terminal: one clone to read, the end to write.
         match end.try_clone().await {
             Ok(read) => {
@@ -3008,6 +3066,16 @@ impl Buffer {
             .map(|bytes| bytes.get(from..).unwrap_or_default().to_vec())
             .unwrap_or_default();
         strip_ansi(&String::from_utf8_lossy(&bytes))
+    }
+
+    /// Raw bytes since `from` (everything after it), and the total.
+    fn raw_since(&self, from: usize) -> (Vec<u8>, usize) {
+        let bytes = self
+            .0
+            .lock()
+            .map_or_else(|_| Vec::new(), |bytes| bytes.clone());
+        let total = bytes.len();
+        (bytes.get(from..).unwrap_or_default().to_vec(), total)
     }
 
     /// The last `chars` so far, leaving them in place.
@@ -4728,6 +4796,89 @@ mod tests {
             .extend_from_slice("\u{1b}[31mOverwrite? [y/N] \u{1b}[0m".as_bytes());
         live.set(&out, &Buffer::default());
         assert_eq!(live.prompt().as_deref(), Some("Overwrite? [y/N]"));
+    }
+
+    #[tokio::test]
+    async fn terminal_jobs_hand_out_raw_bytes_and_resize() {
+        let dir = temp();
+        let jobs = Arc::new(Jobs::default());
+        let limits = || Limits {
+            timeout: Duration::from_secs(30),
+            jobs: jobs.clone(),
+            ..Limits::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // A shell on a pty, told to print red words.
+        let first = run_with(
+            "const s = await sh('sh', {interactive: true}); \
+             await jobs.send(s.id, \"printf '\\\\e[31mred\\\\e[0m\\\\n'\\n\"); \
+             return s.id",
+            &dir,
+            limits(),
+            tx.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(first.error, None, "{}", first.text);
+        assert_eq!(first.text, "j1", "{}", first.text);
+
+        // Its raw bytes keep the escape codes the model-facing text drops.
+        let mut raw = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            raw = jobs
+                .term_bytes("j1", 0)
+                .map_or_else(String::new, |(bytes, _)| {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                });
+            if raw.contains("\u{1b}[31mred\u{1b}[0m") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(raw.contains("\u{1b}[31mred\u{1b}[0m"), "{raw:?}");
+
+        // Resizing the log resizes the pty: stty then reports the new size.
+        assert!(jobs.resize("j1", 40, 10));
+        let second = run_with(
+            "await jobs.send('j1', 'stty size\\n'); return 1",
+            &dir,
+            limits(),
+            tx.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(second.error, None, "{}", second.text);
+        let mut raw = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            raw = jobs
+                .term_bytes("j1", 0)
+                .map_or_else(String::new, |(bytes, _)| {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                });
+            if raw.contains("10 40") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(raw.contains("10 40"), "{raw:?}");
+
+        // A pipe job has no terminal to hand out or resize.
+        let third = run_with(
+            "try { await sh('sleep 30', {timeout: 100}) } catch {} return 1",
+            &dir,
+            limits(),
+            tx.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(third.error, None, "{}", third.text);
+        assert!(jobs.term_bytes("j2", 0).is_none());
+        assert!(!jobs.resize("j2", 40, 10));
+        assert!(jobs.stop("j1"));
+        assert!(jobs.stop("j2"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

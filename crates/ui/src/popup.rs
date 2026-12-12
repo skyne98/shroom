@@ -140,6 +140,37 @@ pub fn log(
     }
 }
 
+/// A terminal job's screen: the status line, then the grid exactly as
+/// the program painted it. No window or bar: the screen is the window.
+pub fn term(title: String, status: String, screen: &[Row], width: usize) -> Popup {
+    let width = width.max(20);
+    let mut rows = vec![cell(&status, width, DIM)];
+    let mut labels = vec![None];
+    for row in screen {
+        labels.push(Some((
+            row.iter().map(|run| run.text.as_str()).collect::<String>(),
+            String::new(),
+        )));
+        rows.push(row.clone());
+    }
+    let window = screen.len();
+    Popup {
+        open: 1.0,
+        title,
+        width,
+        items: vec![None; rows.len()],
+        caret: None,
+        bar: None,
+        window,
+        shift: 0.0,
+        field: None,
+        labels,
+        selected: None,
+        header: None,
+        rows,
+    }
+}
+
 /// Filter field on top, then the visible window of matches.
 /// `items`: (match index, label, selected); `total` matches in all, the
 /// first shown being match `top` (for the scrollbar).

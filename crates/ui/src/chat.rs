@@ -1884,6 +1884,20 @@ struct JobLog {
     jobs: Arc<shroom_harness::js::Jobs>,
     id: String,
     scroll: usize,
+    /// Its pseudoterminal, when it is one: a screen parser fed the
+    /// job's raw bytes as they arrive (see term_rows).
+    term: std::sync::Mutex<TermView>,
+}
+
+/// A terminal job's screen state, kept between frames.
+#[derive(Default)]
+struct TermView {
+    parser: Option<tui_term::vt100::Parser>,
+    /// Bytes already fed to the parser.
+    fed: usize,
+    /// Size the parser (and its pty) were last set to.
+    cols: u16,
+    rows: u16,
 }
 
 /// The key a hint like `ctrl+p sessions` or `esc close` names, if any.
@@ -3307,6 +3321,7 @@ impl Chat {
                         jobs,
                         id,
                         scroll: 0,
+                        term: Default::default(),
                     });
                 }
                 return Outcome::Redraw;
@@ -8242,6 +8257,142 @@ impl Chat {
         lines
     }
 
+    /// A terminal job's screen as rows, or None when it is not a
+    /// terminal. The parser is fed only the bytes printed since last
+    /// frame; when the log is opened at a new size the pty is resized
+    /// to match and the stream replays into a fresh parser.
+    fn term_rows(log: &JobLog, width: usize) -> Option<Vec<layout::Row>> {
+        let cols = width as u16;
+        let rows = LOG_ROWS as u16;
+        let mut term = log.term.lock().ok()?;
+        let resized = term.parser.is_none() || term.cols != cols || term.rows != rows;
+        let from = if resized { 0 } else { term.fed };
+        let (bytes, total) = log.jobs.term_bytes(&log.id, from)?;
+        if resized {
+            term.parser = Some(tui_term::vt100::Parser::new(rows, cols, 0));
+            term.cols = cols;
+            term.rows = rows;
+            log.jobs.resize(&log.id, cols, rows);
+        }
+        term.fed = total;
+        let parser = term.parser.as_mut()?;
+        parser.process(&bytes);
+        Some(Self::screen_rows(parser.screen(), cols, rows))
+    }
+
+    /// A vt100 screen painted into rows: the tui-term widget renders
+    /// the cells, consecutive cells sharing a style become one run.
+    fn screen_rows(screen: &tui_term::vt100::Screen, cols: u16, rows: u16) -> Vec<layout::Row> {
+        use ratatui::widgets::Widget as _;
+        let area = ratatui::layout::Rect::new(0, 0, cols, rows);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        tui_term::widget::PseudoTerminal::new(screen).render(area, &mut buf);
+        let mut out = Vec::with_capacity(rows as usize);
+        for y in 0..rows {
+            let mut row: layout::Row = Vec::new();
+            for x in 0..cols {
+                let cell = &buf[(x, y)];
+                if cell.symbol().is_empty() {
+                    continue; // the covered half of a wide character
+                }
+                let paint = Self::cell_paint(cell);
+                match row.last_mut() {
+                    Some(last) if last.paint == paint => last.text.push_str(cell.symbol()),
+                    _ => row.push(layout::run(cell.symbol().to_string(), paint)),
+                }
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// A ratatui cell's style as a Paint: colours packed to 0xRRGGBB,
+    /// modifiers as flags. Reset foreground is the theme text and
+    /// reset background is no fill; reversed swaps the two.
+    fn cell_paint(cell: &ratatui::buffer::Cell) -> Paint {
+        use ratatui::style::Modifier;
+        let style = cell.style();
+        let mods = style.add_modifier;
+        let mut fg = style.fg.map_or(NIGHT.text, |c| Self::packed(c, NIGHT.text));
+        let mut bg = Self::packed_opt(style.bg);
+        if mods.contains(Modifier::DIM) {
+            fg = Self::dimmed(fg);
+        }
+        if mods.contains(Modifier::REVERSED) {
+            let old_fg = fg;
+            fg = bg.unwrap_or(NIGHT.bg);
+            bg = Some(old_fg);
+        }
+        let mut paint = Paint::fg(fg);
+        paint.bg = bg;
+        paint.bold = mods.contains(Modifier::BOLD);
+        paint.italic = mods.contains(Modifier::ITALIC);
+        paint.underline = mods.contains(Modifier::UNDERLINED);
+        paint.strike = mods.contains(Modifier::CROSSED_OUT);
+        paint
+    }
+
+    fn dimmed(packed: u32) -> u32 {
+        let part = |shift: u32| ((packed >> shift) & 0xff) * 3 / 5;
+        (part(16) << 16) | (part(8) << 8) | part(0)
+    }
+
+    /// A ratatui colour packed to 0xRRGGBB (reset falls back as given).
+    fn packed(color: ratatui::style::Color, reset: u32) -> u32 {
+        use ratatui::style::Color;
+        match color {
+            Color::Reset => reset,
+            Color::Rgb(r, g, b) => u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+            Color::Indexed(i) => Self::ansi256(i),
+            Color::Black => Self::ansi256(0),
+            Color::Red => Self::ansi256(1),
+            Color::Green => Self::ansi256(2),
+            Color::Yellow => Self::ansi256(3),
+            Color::Blue => Self::ansi256(4),
+            Color::Magenta => Self::ansi256(5),
+            Color::Cyan => Self::ansi256(6),
+            Color::Gray => Self::ansi256(7),
+            Color::DarkGray => Self::ansi256(8),
+            Color::LightRed => Self::ansi256(9),
+            Color::LightGreen => Self::ansi256(10),
+            Color::LightYellow => Self::ansi256(11),
+            Color::LightBlue => Self::ansi256(12),
+            Color::LightMagenta => Self::ansi256(13),
+            Color::LightCyan => Self::ansi256(14),
+            Color::White => Self::ansi256(15),
+        }
+    }
+
+    fn packed_opt(color: Option<ratatui::style::Color>) -> Option<u32> {
+        color.and_then(|c| {
+            if c == ratatui::style::Color::Reset {
+                None
+            } else {
+                Some(Self::packed(c, 0))
+            }
+        })
+    }
+
+    /// ANSI 256-colour palette entry, packed to 0xRRGGBB.
+    fn ansi256(i: u8) -> u32 {
+        const SYSTEM: [u32; 16] = [
+            0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+            0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+        ];
+        match i {
+            0..=15 => SYSTEM[i as usize],
+            16..=231 => {
+                let n = u32::from(i - 16);
+                let level = |v: u32| if v == 0 { 0 } else { 55 + 40 * v };
+                (level(n / 36) << 16) | (level(n % 36 / 6) << 8) | level(n % 6)
+            }
+            _ => {
+                let v = 8 + 10 * u32::from(i - 232);
+                (v << 16) | (v << 8) | v
+            }
+        }
+    }
+
     /// Scrolls the open log: `by` rows up (older; negative goes back down).
     fn scroll_log(&mut self, by: isize) {
         let Some((jobs, id, scroll)) = self
@@ -8297,7 +8448,6 @@ impl Chat {
     /// (0 follows it as it prints).
     fn log_popup(&self, log: &JobLog, cols: usize) -> Option<Popup> {
         let job = log.jobs.log(&log.id, LOG_CHARS)?;
-        let lines = Self::log_lines(&job);
         let width = 96.min(cols.saturating_sub(10)).max(24);
         let took = layout::age(job.secs);
         let when = if job.status == "running" {
@@ -8306,6 +8456,11 @@ impl Chat {
             format!("{} after {took}", job.status)
         };
         let title = format!("{} · {}", job.id, layout::clip(&job.call, 40));
+        // A terminal job shows its screen, escape codes and all.
+        if let Some(screen) = Self::term_rows(log, width) {
+            return Some(popup::term(title, when, &screen, width));
+        }
+        let lines = Self::log_lines(&job);
         Some(popup::log(title, when, &lines, width, LOG_ROWS, log.scroll))
     }
 
@@ -11556,6 +11711,24 @@ mod motion_tests {
             "{rows:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_terminal_screen_becomes_styled_rows() {
+        let mut parser = tui_term::vt100::Parser::new(2, 20, 0);
+        parser.process(b"hello\r\n\x1b[1;31mRED\x1b[0m plain");
+        let rows = Chat::screen_rows(parser.screen(), 20, 2);
+        let text = |row: &[crate::layout::Run]| {
+            row.iter().map(|run| run.text.as_str()).collect::<String>()
+        };
+        assert!(text(&rows[0]).contains("hello"), "{}", text(&rows[0]));
+        let red = rows[1]
+            .iter()
+            .find(|run| run.text.contains("RED"))
+            .expect("the RED run");
+        assert!(red.paint.bold, "{red:?}");
+        assert_eq!(red.paint.fg, 0xcd0000, "{red:?}");
+        assert!(text(&rows[1]).contains("plain"), "{}", text(&rows[1]));
     }
 
     #[test]
