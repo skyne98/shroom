@@ -195,6 +195,20 @@ pub fn width(row: &[Run]) -> usize {
     row.iter().map(|run| run.text.width()).sum()
 }
 
+/// The row's width without trailing blank cells: where its content ends,
+/// for rows padded out to the column.
+pub fn trimmed_width(row: &[Run]) -> usize {
+    let mut width = width(row);
+    for run in row.iter().rev() {
+        let trimmed = run.text.trim_end().width();
+        width -= run.text.width() - trimmed;
+        if trimmed > 0 {
+            break;
+        }
+    }
+    width
+}
+
 /// Inline code's plate in the window (a warm wash of the code colour).
 pub const CODE_WASH: u32 = 0x26231c;
 

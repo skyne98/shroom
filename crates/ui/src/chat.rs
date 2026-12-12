@@ -1856,6 +1856,16 @@ enum Hit {
     Starter(usize),
 }
 
+/// A hit whose element is its row's text: clicks past the text (the
+/// empty cells to its right, or the margin outside the column) miss it.
+/// Dock rows and images pad to the column and keep the full width.
+fn span_hit(hit: &Hit) -> bool {
+    matches!(
+        hit,
+        Hit::Copy(_) | Hit::Unfold(_) | Hit::Output(_) | Hit::Panel(_) | Hit::Starter(_)
+    )
+}
+
 /// A clickable column range and the key it presses.
 type Zone = (Range<usize>, Key, Mods);
 
@@ -2204,6 +2214,8 @@ pub struct Chat {
     mouse: bool,
     /// Click targets of the last frame, one per screen row.
     hits: Vec<Option<Hit>>,
+    /// Each screen row's rendered text width: a span hit ends there.
+    hit_widths: Vec<usize>,
     input_map: Vec<InputSpot>,
     /// A drag that started in the prompt is selecting text.
     dragging: bool,
@@ -2402,6 +2414,7 @@ impl Chat {
             input_top: 0,
             mouse: false,
             hits: Vec::new(),
+            hit_widths: Vec::new(),
             input_map: Vec::new(),
             dragging: false,
             picked: None,
@@ -2844,15 +2857,19 @@ impl Chat {
         if col < self.margin || col >= self.margin + self.cols {
             return None;
         }
-        if let Some(
-            Hit::Copy(_)
-            | Hit::Unfold(_)
-            | Hit::Output(_)
-            | Hit::Unqueue(_)
-            | Hit::Job(_)
-            | Hit::Panel(_)
-            | Hit::Starter(_),
-        ) = self.hits.get(row).and_then(Option::as_ref)
+        if let Some(hit) = self.hits.get(row).and_then(Option::as_ref)
+            && matches!(
+                hit,
+                Hit::Copy(_)
+                    | Hit::Unfold(_)
+                    | Hit::Output(_)
+                    | Hit::Unqueue(_)
+                    | Hit::Job(_)
+                    | Hit::Panel(_)
+                    | Hit::Starter(_)
+            )
+            && (!span_hit(hit)
+                || col - self.margin < self.hit_widths.get(row).copied().unwrap_or(0))
         {
             return Some(row);
         }
@@ -3223,9 +3240,14 @@ impl Chat {
     /// Press at a cell of the last frame. `count` = 1, 2, 3 for single,
     /// double, triple click.
     pub fn click(&mut self, row: usize, col: usize, count: usize, mods: Mods) -> Outcome {
+        // Outside the centered column nothing is an element: the margin
+        // is no row's (target_at), and a span hit ends at its text.
+        let inside = col >= self.margin && col < self.margin + self.cols;
         let col = col.saturating_sub(self.margin);
         self.notice = None;
-        let hit = self.hits.get(row).cloned().flatten();
+        let hit = self.hits.get(row).cloned().flatten().filter(|hit| {
+            inside && (!span_hit(hit) || col < self.hit_widths.get(row).copied().unwrap_or(0))
+        });
         // Status hints work in every mode: clicking one presses its key.
         if let Some(Hit::Zones(zones)) = &hit
             && let Some((_, key, mods)) = zones.iter().find(|(range, ..)| range.contains(&col))
@@ -7919,21 +7941,28 @@ impl Chat {
         let status_at = screen.len();
         screen.push(status);
         let chrome = self.pixels.then(|| self.chrome(&view));
+        // How wide each screen row's content really is: a span hit ends
+        // there, not at the column's edge.
+        let widths: Vec<usize> = screen
+            .iter()
+            .map(|row| layout::trimmed_width(row))
+            .collect();
         let cursors = hits
             .iter()
-            .map(|hit| match hit {
+            .zip(&widths)
+            .map(|(hit, width)| match hit {
                 None => Vec::new(),
                 Some(Hit::Input(_)) => vec![(0..cols, Cursor::Text)],
                 Some(
                     Hit::Copy(_)
-                    | Hit::Open(_)
                     | Hit::Unfold(_)
                     | Hit::Output(_)
-                    | Hit::Unqueue(_)
-                    | Hit::Job(_)
                     | Hit::Panel(_)
                     | Hit::Starter(_),
                 ) => {
+                    vec![(0..*width, Cursor::Pointer)]
+                }
+                Some(Hit::Open(_) | Hit::Unqueue(_) | Hit::Job(_)) => {
                     vec![(0..cols, Cursor::Pointer)]
                 }
                 Some(Hit::Zones(zones)) => zones
@@ -7950,6 +7979,7 @@ impl Chat {
             })
             .collect();
         self.hits = hits;
+        self.hit_widths = widths;
         let popup = self.animate_popup(cols);
         let widget = self.usage_card();
         // A slow frame names its phases in timing.log (temporary diagnostic).
@@ -9159,6 +9189,76 @@ mod tests {
         assert!(
             matches!(outcome, super::Outcome::Copy(ref code) if code == "cargo test\ncargo fmt"),
             "{outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clicks_outside_a_rows_text_miss_it() {
+        let body = format!(
+            "{}{}",
+            crate::user_turn("which resolver?"),
+            super::serialize(&sample())
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let texts = |chat: &mut super::Chat| -> (Vec<String>, usize, usize) {
+            let frame = chat.frame(120, 24);
+            let margin = frame.column.start;
+            let cols = frame.column.end - frame.column.start;
+            (
+                frame
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(|run| run.text.as_str()).collect())
+                    .collect(),
+                margin,
+                cols,
+            )
+        };
+        let (rows, margin, cols) = texts(&mut chat);
+        assert!(
+            margin > 8,
+            "the wide window centers the column: margin {margin}"
+        );
+        let at = rows
+            .iter()
+            .position(|r| r.contains("▸ read config"))
+            .expect("a folded step");
+        let frame = chat.frame(120, 24);
+        let width = crate::layout::trimmed_width(&frame.rows[at]) - margin;
+        assert!(
+            width + 1 < cols,
+            "the probes stay inside the column: width {width} cols {cols}"
+        );
+        assert_eq!(
+            frame.cursors[at],
+            vec![(margin..margin + width, super::Cursor::Pointer)],
+            "the pointer span ends at the text"
+        );
+        // In the gutter beside the column: no toggle.
+        chat.click(at, margin - 2, 1, super::Mods::default());
+        let (rows, _, _) = texts(&mut chat);
+        assert!(
+            rows[at].contains("▸ read config"),
+            "gutter click misses: {}",
+            rows[at]
+        );
+        // In the empty cells right of the text, inside the column: no toggle.
+        chat.click(at, margin + width + 1, 1, super::Mods::default());
+        let (rows, _, _) = texts(&mut chat);
+        assert!(
+            rows[at].contains("▸ read config"),
+            "past-the-text click misses: {}",
+            rows[at]
+        );
+        // On the text itself: toggles.
+        chat.click(at, margin + 4, 1, super::Mods::default());
+        let (rows, _, _) = texts(&mut chat);
+        assert!(
+            rows.iter().any(|r| r.contains("▾ read config")),
+            "text click opens the step"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
