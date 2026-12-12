@@ -1676,7 +1676,6 @@ mod tests {
         assert_eq!(sent.messages.len(), 1);
         assert!(sent.system.as_deref().unwrap().contains("Current time:"));
     }
-    use super::*;
 
     #[test]
     fn long_output_spills_to_a_file_and_short_output_stays() {

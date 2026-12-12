@@ -1153,4 +1153,58 @@ mod tests {
             "newest kept"
         );
     }
+
+    /// Live check on the real agy lane (spends subscription tokens; run
+    /// with --ignored): a summarizer call through complete, stall policy
+    /// included, returns a summary that keeps the facts it was given.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "spends model tokens on the real agy"]
+    async fn a_real_summarizer_completes_through_the_agy_lane() {
+        let model = Model::agy("gemini-4-neon-xhigh");
+        let client = Client::new();
+        let filler = "The team walked the launch checklist line by line, \
+                      noting owners and open questions as they went. ";
+        let mut history = String::new();
+        for i in 0..160 {
+            history.push_str(&format!("Turn {i}: {filler}"));
+            if i == 42 {
+                history.push_str(
+                    "DECISION: the launch window is Friday 09:00 UTC, \
+                                  owned by Ana, because the freeze lifts Thursday night. ",
+                );
+            }
+            if i == 120 {
+                history.push_str(
+                    "OPEN TASK: renew the expiring signing certificate \
+                                  before the window, owner Ben. ",
+                );
+            }
+        }
+        let context = Context {
+            system: Some(
+                "You compress a long conversation into a brief that preserves \
+                 every decision, date, owner and open task. Keep it under \
+                 150 words."
+                    .into(),
+            ),
+            messages: vec![Message::user(history)],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            effort: None,
+            cache_key: None,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(600),
+            complete(&client, &model, &context),
+        )
+        .await;
+        let text = outcome
+            .expect("completes inside 600s")
+            .expect("the summarizer call succeeds");
+        println!("SUMMARY: {text}");
+        assert!(!text.trim().is_empty(), "summary is not empty");
+        let lower = text.to_lowercase();
+        assert!(lower.contains("friday"), "keeps the launch day: {text}");
+    }
 }
