@@ -2662,6 +2662,148 @@ fn redirect_target(cmd: &str) -> Option<String> {
     target
 }
 
+/// A command piped through tail shows nothing while it runs: tail
+/// holds every line until its stdin closes, so neither our pipes nor
+/// any redirect file ever see the producer's output. Insert a copier
+/// before each such tail stage that mirrors the stream, line-flushed,
+/// into a scratch file the progress watcher can tail. The copy is
+/// capped, but the copier keeps consuming past the cap, so the
+/// producer never gets SIGPIPE. Streaming tails (-n +N, +N) and
+/// followers (-f) are left alone, as is everything when a redirect
+/// target already gives the watcher a file.
+fn tee_for_tail(cmd: &str) -> Option<(String, PathBuf)> {
+    let bytes = cmd.as_bytes();
+    let mut hits: Vec<usize> = Vec::new();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                esc = true;
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                if j < bytes.len() && bytes[j] == b'&' {
+                    j += 1;
+                }
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || matches!(bytes[j], b'_' | b'-' | b'.' | b'/'))
+                {
+                    j += 1;
+                }
+                let word = &cmd[start..j];
+                if (word == "tail" || word.ends_with("/tail")) && !tail_streams(&cmd[j..]) {
+                    hits.push(i + 1);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut out = cmd.to_string();
+    for pos in hits.iter().rev() {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("shroom-progress-{}-{seq}", std::process::id()));
+        let copied = format!(
+            " awk -v f='{}' '{{ if (n < 16777216) {{ print > f; fflush(f); n += length($0) + 1 }} print }}' |",
+            path.display()
+        );
+        out.insert_str(*pos, &copied);
+        paths.push(path);
+    }
+    // Insertions ran right to left, so the first path pushed belongs
+    // to the last tail stage -- the segment still running at the end.
+    let file = paths.into_iter().next()?;
+    Some((out, file))
+}
+
+/// Does this tail stage stream its input (so progress already flows)
+/// instead of holding it to end of input? Covers -n +N, -n+N, +N and
+/// any -f/--follow form.
+fn tail_streams(rest: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => esc = true,
+            '\'' | '"' => quote = Some(ch),
+            ';' | '|' | '&' => break,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let mut prev_n = false;
+    for tok in &tokens {
+        if prev_n && tok.starts_with('+') {
+            return true;
+        }
+        prev_n = tok == "-n";
+        if tok == "-f" || tok.starts_with("--follow") || tok.starts_with("-n+") {
+            return true;
+        }
+        if tok.len() > 1 && tok.starts_with('+') && tok[1..].chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     if cmd.trim().is_empty() {
         return Err("empty command".into());
@@ -2680,11 +2822,21 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     }
     let input = opts.and_then(|o| o["input"].as_str()).map(String::from);
     let interactive = opts.is_some_and(|o| o["interactive"].as_bool() == Some(true));
+    let mut run_cmd = cmd.to_string();
+    let mut progress_file: Option<PathBuf> = None;
+    if !interactive
+        && live.file_path().is_none()
+        && let Some((piped, file)) = tee_for_tail(cmd)
+    {
+        live.set_file(file.clone());
+        progress_file = Some(file);
+        run_cmd = piped;
+    }
     let start = Instant::now();
     let mut command = tokio::process::Command::new("bash");
     command
         .arg("-c")
-        .arg(cmd)
+        .arg(&run_cmd)
         .current_dir(cwd)
         .kill_on_drop(true);
     // An interactive session gets a terminal (a pty): TUIs, REPLs and ssh
@@ -2812,6 +2964,9 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     }
     std::mem::forget(group);
     *live.0.stdin.lock().await = None;
+    if let Some(file) = &progress_file {
+        let _ = tokio::fs::remove_file(file).await;
+    }
     let secs = start.elapsed().as_secs_f64();
     let code = status.code().unwrap_or(-1);
     let info = if code == 0 {
@@ -3351,6 +3506,60 @@ mod tests {
         assert!(
             progress.contains("second"),
             "later output was reported too: {progress:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tail_pipes_get_a_copier() {
+        let (out, _) = tee_for_tail("cargo build 2>&1 | tail -5").unwrap();
+        assert!(out.contains("awk -v f="), "{out}");
+        assert!(out.ends_with("| tail -5"), "{out}");
+        let two = tee_for_tail("a | tail -1; b | tail -2").unwrap().0;
+        assert_eq!(two.matches("awk -v f=").count(), 2);
+        assert!(tee_for_tail("sleep 1 | head -3").is_none());
+        assert!(tee_for_tail("cargo build | tail -n +1").is_none());
+        assert!(tee_for_tail("cargo build | tail +1").is_none());
+        assert!(tee_for_tail("cmd | tail -f -n 5").is_none());
+        assert!(tee_for_tail("cmd | grep tail").is_none());
+        assert!(tee_for_tail("echo 'x | tail -1'").is_none());
+        assert!(tee_for_tail("cargo build > log 2>&1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tailed_command_reports_the_producers_lines() {
+        let dir = temp();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            "const r = await sh('for i in 1 2 3 4 5 6; do echo line$i; sleep 0.35; done | tail -2'); console.log(r.out)",
+            &dir,
+            Limits {
+                timeout: Duration::from_secs(10),
+                ..Limits::default()
+            },
+            tx,
+        )
+        .await;
+        assert!(outcome.error.is_none(), "the program ran: {}", outcome.text);
+        let mut progress = String::new();
+        while let Ok(log) = rx.try_recv() {
+            if let Report::Progress(tail) = log {
+                progress.push_str(&tail);
+                progress.push('\n');
+            }
+        }
+        assert!(
+            progress.contains("line1"),
+            "early lines were reported: {progress:?}"
+        );
+        assert!(
+            progress.contains("line6"),
+            "late lines were reported: {progress:?}"
+        );
+        assert!(
+            outcome.text.contains("line6") && !outcome.text.contains("line1"),
+            "the tail still trimmed the result: {}",
+            outcome.text
         );
         let _ = std::fs::remove_dir_all(dir);
     }
