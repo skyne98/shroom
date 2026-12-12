@@ -151,20 +151,30 @@ fn fit_ellipsis(text: &str, paint: Paint, room: f32) -> String {
 
 /// Longest prefix of `text` that fits in `room` cells drawn with `paint`.
 fn fit_prefix(text: &str, paint: Paint, room: f32) -> String {
-    if paint.face == Face::Mono || STYLE.with(|style| style.borrow().measure.is_none()) {
-        return clip(text, room.max(0.0) as usize);
+    let room = room.max(0.0);
+    let mut piece =
+        if paint.face == Face::Mono || STYLE.with(|style| style.borrow().measure.is_none()) {
+            clip(text, room as usize)
+        } else {
+            let mut used = 0.0;
+            let mut end = 0;
+            for (at, ch) in text.char_indices() {
+                let w = text_width(ch.encode_utf8(&mut [0; 4]), paint);
+                if used + w > room {
+                    break;
+                }
+                used += w;
+                end = at + ch.len_utf8();
+            }
+            text[..end].to_string()
+        };
+    // Widths counted per character can still disagree with the whole
+    // string's (control chars, emoji sequences): the piece must fit by
+    // the same measure the row is laid out with.
+    while !piece.is_empty() && text_width(&piece, paint) > room {
+        piece.pop();
     }
-    let mut used = 0.0;
-    let mut end = 0;
-    for (at, ch) in text.char_indices() {
-        let w = text_width(ch.encode_utf8(&mut [0; 4]), paint);
-        if used + w > room {
-            break;
-        }
-        used += w;
-        end = at + ch.len_utf8();
-    }
-    text[..end].to_string()
+    piece
 }
 
 /// A rounded backdrop behind a block of rows: a prompt or a code panel.
@@ -531,7 +541,9 @@ pub(crate) fn clip(text: &str, cells: usize) -> String {
     let mut used = 0;
     let mut end = 0;
     for (at, ch) in text.char_indices() {
-        let w = ch.width().unwrap_or(0);
+        // Control chars are widthless per char but count 1 in a string's
+        // width; count them here too, or a clipped row runs wide.
+        let w = ch.width().unwrap_or(1);
         if used + w > cells {
             break;
         }
@@ -1457,6 +1469,8 @@ fn thinking_rows(lines: &[Line], width: usize, show: bool, live: bool) -> Vec<Ro
         let mut rows = Vec::new();
         if !show {
             let label = if live { "Thinking…" } else { "Thought" };
+            // The header is not wrapped: clip it to the width like any row.
+            let label = fit_prefix(label, muted, width.saturating_sub(2) as f32);
             rows.push(vec![run("  ", TEXT), run(label, muted)]);
         }
         let mut body = Vec::new();
@@ -1481,10 +1495,13 @@ fn thinking_rows(lines: &[Line], width: usize, show: bool, live: bool) -> Vec<Ro
     }
     if !show {
         let label = if live { "thinking…" } else { "thought" };
-        let mut rows = vec![vec![
-            run("✻ ", DIM),
-            run(format!("{label} · {words} words"), thought()),
-        ]];
+        // The header is not wrapped: clip it to the width like any row.
+        let head = fit_prefix(
+            &format!("{label} · {words} words"),
+            thought(),
+            width.saturating_sub(2) as f32,
+        );
+        let mut rows = vec![vec![run("✻ ", DIM), run(head, thought())]];
         // Thinking now: its last few lines, so it is visibly moving.
         if live {
             let mut tail = Vec::new();
@@ -2566,6 +2583,48 @@ mod tests {
         rows.iter()
             .map(|row| row.iter().map(|run| run.text.as_str()).collect())
             .collect()
+    }
+
+    /// Thinking rows stay inside the width they were laid out for: a row
+    /// wider than the column paints past the scrollbar (seen in the wild
+    /// as word fragments escaping the chat's right edge).
+    #[test]
+    fn thinking_rows_never_exceed_their_width() {
+        let ascii = "Assessing feasibility of ASM bytecode injection to             auto-spawn external servers from the mod initializer.Evaluating             auto-start options for Ollama and STT servers via Nix profile             or Docker from the mod.Designing an idempotent background             launcher with port checks, logging, and shutdown hooks so the             association has been present since launch and launching your             servers stays optional.";
+        let cases: &[(&str, f32)] = &[
+            (ascii, 0.),
+            (
+                "a-very-long-unbroken-word-that-cannot-fit-on-any-row-and-must-be-split mid tail",
+                0.,
+            ),
+            ("tabs\tbetween\twords and trailing spaces   ", 0.),
+            (
+                "wide \u{4e2d}\u{6587} chars and an emoji \u{1f600} in ordinary words",
+                2.,
+            ),
+        ];
+        for &(text, slack) in cases {
+            let lines = vec![Line {
+                role: Role::Thinking,
+                text: text.to_string(),
+                at: None,
+            }];
+            for width in [8usize, 20, 40, 82] {
+                for show in [true, false] {
+                    for live in [true, false] {
+                        for row in thinking_rows(&lines, width, show, live) {
+                            let w: f32 =
+                                row.iter().map(|run| text_width(&run.text, run.paint)).sum();
+                            assert!(
+                                w <= width as f32 + slack,
+                                "{w} > {width} for {text:?} (show={show}, live={live}): {:?}",
+                                texts(&[row]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A call shows its output's first line under it; a click opens all of

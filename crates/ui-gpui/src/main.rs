@@ -685,8 +685,9 @@ fn row(cells: Row, zones: &[(Range<usize>, Cursor)], m: Metrics) -> impl IntoEle
             .when(pointer, |line| line.cursor_pointer())
             .when(!pointer && text, |line| line.cursor_text())
             // Whole-line prose can run past the column (it is measured in
-            // characters); clip it at the row edge instead of letting it
-            // escape the chat.
+            // characters and shaped as one run): pin it to its own width
+            // and clip there instead of letting it escape the chat.
+            .w(cell * total as f32)
             .overflow_hidden()
             .children(sized(cells, m));
     }
