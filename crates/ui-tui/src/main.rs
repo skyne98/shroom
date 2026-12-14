@@ -4,6 +4,7 @@
 
 mod fx;
 mod kitty;
+mod terminal_status;
 
 use std::io::Write;
 use std::time::Duration;
@@ -342,11 +343,22 @@ fn copy(text: &str) -> std::io::Result<()> {
 /// An escape sequence for the terminal itself: inside tmux it is wrapped so
 /// tmux hands it on instead of eating it.
 fn osc(sequence: &str) -> String {
-    if std::env::var_os("TMUX").is_some() {
+    tmux_wrap(sequence, std::env::var_os("TMUX").is_some())
+}
+
+fn tmux_wrap(sequence: &str, tmux: bool) -> String {
+    if tmux {
         format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
     } else {
         sequence.to_string()
     }
+}
+
+/// Write one OSC sequence to the terminal, wrapped for tmux when needed.
+fn send_osc(sequence: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(osc(sequence).as_bytes());
+    let _ = out.flush();
 }
 
 /// A desktop notification through the terminal (OSC 777, or OSC 9 where
@@ -666,6 +678,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     let mut title = String::new();
     let mut focused = true;
     let mut was_answering = chat.answering();
+    // OSC 7501: let a terminal host (Herdr, over ssh too) follow our state.
+    let mut agent_status = terminal_status::Reporter::default();
     // The theme's background painted under everything, unless the
     // terminal's own (a transparent one) should show through.
     let opaque = std::env::var_os("SHROOM_TRANSPARENT").is_none_or(|value| value == "0");
@@ -718,6 +732,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
         // Idle: no layout, no draw. Generating: animate every tick.
         // The title names the session, marked while the model works.
         let answering = chat.answering();
+        if let Some(sequence) = agent_status.update(answering) {
+            send_osc(&sequence);
+        }
         let name = chat.title().unwrap_or_else(|| "shroom".into());
         let wanted = if answering {
             format!("✻ {name} — shroom")
@@ -944,6 +961,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             );
         }
     })();
+    if let Some(sequence) = agent_status.clear() {
+        send_osc(&sequence);
+    }
     // Pictures live outside the cell grid: take them down on the way out.
     if let Some(kitty) = pictures.as_mut() {
         let _ = kitty.clear(&mut std::io::stdout());
@@ -1293,16 +1313,10 @@ mod tests {
 
     #[test]
     fn tmux_gets_its_escapes_wrapped() {
-        // Only the wrapping: whether TMUX is set is the environment's.
-        let wrapped = format!(
-            "\x1bPtmux;{}\x1b\\",
-            "\x1b]52;c;eA==\x07".replace('\x1b', "\x1b\x1b")
-        );
-        if std::env::var_os("TMUX").is_some() {
-            assert_eq!(super::osc("\x1b]52;c;eA==\x07"), wrapped);
-        } else {
-            assert_eq!(super::osc("\x1b]52;c;eA==\x07"), "\x1b]52;c;eA==\x07");
-        }
+        let sequence = "\x1b]52;c;eA==\x07";
+        let wrapped = format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"));
+        assert_eq!(super::tmux_wrap(sequence, true), wrapped);
+        assert_eq!(super::tmux_wrap(sequence, false), sequence);
     }
 
     #[test]
