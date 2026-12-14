@@ -94,6 +94,9 @@ pub enum Ask {
     Log { key: String, records: Vec<Record> },
     /// A startup snapshot of the conversation: only fills an empty stream.
     SeedLog { key: String, records: Vec<Record> },
+    /// What this app's run in a session is doing right now, as the same
+    /// serialized live rows the answering app draws. Empty clears it.
+    Live { key: String, text: String },
     /// Publish this app-state key's latest local envelope to the mesh.
     PublishState { key: String },
 }
@@ -111,6 +114,9 @@ pub enum Heard {
     Body { key: String, text: String },
     /// The conversation, as every device has it.
     Log { key: String, records: Vec<Record> },
+    /// Another app's run in this session, as it last streamed it. Empty
+    /// means that run ended (or stopped answering).
+    Live { key: String, text: String },
     /// App-wide state (settings, extensions, images, keys) changed.
     State { key: String, value: Option<String> },
 }
@@ -165,6 +171,9 @@ impl Link {
     fn spawn(at: At, keys: Vec<String>, app: Option<AppStore>) -> Link {
         let (ask, asking) = tokio::sync::mpsc::unbounded_channel();
         let (telling, heard) = std::sync::mpsc::channel();
+        // This app instance on the live channels; another window of this app
+        // has its own, so it hears this one and this one ignores itself.
+        let origin = crate::random_hex();
         std::thread::Builder::new()
             .name("shroom-mesh".into())
             .spawn(move || {
@@ -203,7 +212,7 @@ impl Link {
                             mesh
                         }
                     };
-                    sync(mesh, keys, app, asking, telling).await;
+                    sync(mesh, keys, app, asking, telling, origin).await;
                     drop(platform);
                     drop(node);
                 });
@@ -257,6 +266,16 @@ impl Link {
         });
     }
 
+    /// Stream what this app's run in `key` is doing now. Ephemeral: it lives
+    /// only on the mesh channel while the run does, and an empty text clears
+    /// the other apps' copy.
+    pub fn live(&self, key: &str, text: &str) {
+        let _ = self.ask.send(Ask::Live {
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
     /// What arrived since the last call. Never blocks.
     pub fn poll(&self) -> Option<Heard> {
         self.heard.try_recv().ok()
@@ -272,7 +291,23 @@ enum Update {
     /// The whole log, whether the replay that produced it is done, and the
     /// entry it came from: `None` is an empty stream.
     Records(Vec<Record>, bool, Option<u64>),
+    /// One app's latest live tail for this session.
+    Live(String),
 }
+
+/// One app's in-flight rows on a session's ephemeral live channel.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LiveFrame {
+    /// Which app/process published it: never apply our own heartbeat back.
+    origin: String,
+    text: String,
+}
+
+fn live_name(key: &str) -> String {
+    format!("session/{key}/live")
+}
+
+const LIVE_TAG: &str = "shroom.live";
 
 #[derive(Default)]
 struct Synced {
@@ -361,6 +396,7 @@ async fn sync(
     app: Option<AppStore>,
     mut ask: UnboundedReceiver<Ask>,
     heard: Sender<Heard>,
+    origin: String,
 ) {
     if let Some(app) = app.clone() {
         let mesh = mesh.clone();
@@ -387,7 +423,7 @@ async fn sync(
         });
     }
     for key in keys {
-        follow(&mesh, &updates, &mut watched, &key);
+        follow(&mesh, &updates, &mut watched, &key, &origin);
     }
 
     let mut retry = tokio::time::interval(tokio::time::Duration::from_millis(250));
@@ -395,7 +431,7 @@ async fn sync(
     while let Some(next) = next(&mut ask, &mut update, &mut retry).await {
         match next {
             Next::Update(_, Update::Session(announce)) => {
-                follow(&mesh, &updates, &mut watched, &announce.key);
+                follow(&mesh, &updates, &mut watched, &announce.key, &origin);
                 let _ = heard.send(Heard::Session {
                     key: announce.key,
                     title: announce.title,
@@ -485,13 +521,29 @@ async fn sync(
                 title,
                 project,
             }) => {
-                follow(&mesh, &updates, &mut watched, &key);
+                follow(&mesh, &updates, &mut watched, &key, &origin);
                 let announce = Announce {
                     key,
                     title,
                     project,
                 };
                 let _ = mesh.announce(&announce).await;
+            }
+            Next::Update(key, Update::Live(text)) => {
+                let _ = heard.send(Heard::Live { key, text });
+            }
+            Next::Ask(Ask::Live { key, text }) => {
+                let channel = mesh
+                    .db()
+                    .channel::<LiveFrame>(&live_name(&key))
+                    .type_tag(LIVE_TAG)
+                    .latest();
+                let _ = channel
+                    .publish(&LiveFrame {
+                        origin: origin.clone(),
+                        text,
+                    })
+                    .await;
             }
             Next::Ask(Ask::Body { key, text }) => {
                 take_body(&mesh, &key, &mut synced, &heard, text, false).await;
@@ -595,6 +647,7 @@ fn follow(
     updates: &UnboundedSender<(String, Update)>,
     followed: &mut HashSet<String>,
     key: &str,
+    origin: &str,
 ) {
     if !followed.insert(key.to_string()) {
         return;
@@ -683,6 +736,39 @@ fn follow(
                     continue;
                 };
                 lines = next;
+            }
+        });
+    }
+    // The live channel is ephemeral: no replay, only what the answering app
+    // streams while its run is in flight. Subscribe before returning so a
+    // window opened mid-run sees the next snapshot.
+    {
+        let mesh = mesh.clone();
+        let updates = updates.clone();
+        let key = key.to_string();
+        let origin = origin.to_string();
+        tokio::spawn(async move {
+            loop {
+                let channel = mesh
+                    .db()
+                    .channel::<LiveFrame>(&live_name(&key))
+                    .type_tag(LIVE_TAG)
+                    .latest();
+                let Ok(mut rx) = channel.subscribe().await else {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                };
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        mycelium::ChannelEvent::Message(_, frame) if frame.origin != origin => {
+                            let _ = updates.send((key.clone(), Update::Live(frame.text)));
+                        }
+                        mycelium::ChannelEvent::Message(_, _)
+                        | mycelium::ChannelEvent::Gap(_)
+                        | mycelium::ChannelEvent::PublisherClosed(_) => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         });
     }

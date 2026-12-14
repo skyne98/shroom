@@ -371,3 +371,52 @@ async fn two_startup_copies_do_not_duplicate_or_roll_back() {
     node.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The live tail is ephemeral: thinking and running tool calls reach the
+/// other app while the run is still going, and an empty update clears them.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_state_reaches_the_other_app_and_clears() {
+    let dir = temp("live");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+    let there = Mesh::connect(addr).await.unwrap();
+    let session = key("dev-a", 21);
+    let a = Link::start(here, vec![session.clone()]);
+    let b = Link::start(there, vec![session.clone()]);
+
+    let want = "thinking about the code\n";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut heard = false;
+    while !heard && tokio::time::Instant::now() < deadline {
+        a.live(&session, want);
+        while let Some(event) = b.poll() {
+            if matches!(event, Heard::Live { ref key, ref text } if key == &session && text == want)
+            {
+                heard = true;
+            }
+        }
+        if !heard {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert!(heard, "live tail never reached the other app");
+
+    // The publishing app does not hear its own live tail back.
+    while let Some(heard) = a.poll() {
+        assert!(
+            !matches!(heard, Heard::Live { .. }),
+            "publisher heard its own live tail: {heard:?}"
+        );
+    }
+
+    a.live(&session, "");
+    let cleared = hear(
+        &b,
+        |heard| matches!(heard, Heard::Live { key, text } if key == &session && text.is_empty()),
+    )
+    .await;
+    assert!(matches!(cleared, Heard::Live { ref text, .. } if text.is_empty()));
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

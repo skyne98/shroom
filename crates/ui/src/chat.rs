@@ -349,6 +349,12 @@ struct Folding {
 
 /// Matches shown at once in the session picker.
 const PICKER_ROWS: usize = 8;
+/// How often a changing live run is streamed to other apps, and how often
+/// it says it is still alive while waiting on the model or a tool.
+const LIVE_SEND_EVERY: std::time::Duration = std::time::Duration::from_millis(80);
+const LIVE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+/// A remote live tail whose heartbeats stopped this long ago is dropped.
+const REMOTE_LIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a passing notice stays: a done or a nudge, anything else.
 const NOTICE_SHORT: std::time::Duration = std::time::Duration::from_secs(3);
 const NOTICE_LONG: std::time::Duration = std::time::Duration::from_secs(8);
@@ -2774,6 +2780,12 @@ pub struct Chat {
     /// The answer in flight, and the session it belongs to.
     live: Vec<Segment>,
     live_doc: Option<DocId>,
+    /// Other apps' runs in flight, as they last streamed them (and when).
+    remote_live: HashMap<DocId, (String, std::time::Instant)>,
+    /// Bumped when `remote_live` changes, for the live layout cache.
+    remote_live_version: u64,
+    /// The last live snapshot this app published: session, version, when.
+    live_sent: Option<(DocId, u64, std::time::Instant)>,
     cancel: Option<CancellationToken>,
     /// The data directory: settings, keys, images, extensions.
     data_dir: PathBuf,
@@ -2995,7 +3007,7 @@ pub struct Chat {
     /// unchanged and re-laying it every frame would just spin. A changed
     /// text lays out fresh; a fold in flight bypasses the cache entirely
     /// (its rows are spliced in place).
-    live_cache: Option<((u64, usize, u64), usize, u64, Laid)>,
+    live_cache: Option<((bool, u64, usize, u64), usize, u64, Laid)>,
     /// Bumped wherever live changes (apply, the launch paths): the live
     /// cache key, so a frame never re-serializes and re-hashes the run.
     live_version: u64,
@@ -3110,6 +3122,9 @@ impl Chat {
             agent_live: HashMap::new(),
             live: Vec::new(),
             live_doc: None,
+            remote_live: HashMap::new(),
+            remote_live_version: 0,
+            live_sent: None,
             cancel: None,
             used_at: HashMap::new(),
             conversations: HashMap::new(),
@@ -4990,6 +5005,14 @@ impl Chat {
     fn mesh_poll(&mut self) -> bool {
         self.mesh_open();
         let mut changed = false;
+        let now = std::time::Instant::now();
+        let before = self.remote_live.len();
+        self.remote_live
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < REMOTE_LIVE_TIMEOUT);
+        if self.remote_live.len() != before {
+            self.remote_live_version = self.remote_live_version.wrapping_add(1);
+            changed = true;
+        }
         let dirty = self.app.take_dirty();
         if let Some(mesh) = self.mesh.as_ref() {
             for key in dirty {
@@ -4999,6 +5022,7 @@ impl Chat {
         while let Some(heard) = self.mesh.as_ref().and_then(|mesh| mesh.link.poll()) {
             changed |= self.heard(heard);
         }
+        self.mesh_live();
         changed
     }
 
@@ -5113,6 +5137,37 @@ impl Chat {
                 self.queue(Save::Put(doc, Slot::Log, transcript::write(&messages)));
                 self.conversations.insert(doc, messages);
                 true
+            }
+            Heard::Live { key, text } => {
+                let Some(doc) = self
+                    .mesh
+                    .as_ref()
+                    .and_then(|mesh| mesh.docs.get(&key).copied())
+                else {
+                    return false;
+                };
+                // A run here owns the screen until it finishes; the other
+                // app's tail would be drawn under ours.
+                if self.live_doc == Some(doc) {
+                    return false;
+                }
+                if text.is_empty() {
+                    let had = self.remote_live.remove(&doc).is_some();
+                    if had {
+                        self.remote_live_version = self.remote_live_version.wrapping_add(1);
+                    }
+                    return had;
+                }
+                let changed = self
+                    .remote_live
+                    .get(&doc)
+                    .is_none_or(|(old, _)| old != &text);
+                if changed {
+                    self.remote_live_version = self.remote_live_version.wrapping_add(1);
+                }
+                self.remote_live
+                    .insert(doc, (text, std::time::Instant::now()));
+                changed
             }
             Heard::State { key, value } => self.heard_state(&key, value),
         }
@@ -5240,6 +5295,56 @@ impl Chat {
             mesh.link.seed_log(&key, &records);
         }
         Some(key)
+    }
+
+    /// Stream this app's live run to the other windows, coalesced while it
+    /// changes and heartbeated while it waits; clear it when the run ends.
+    fn mesh_live(&mut self) {
+        let now = std::time::Instant::now();
+        match self.live_doc {
+            Some(doc) => {
+                if let Some((old, _, _)) = self.live_sent
+                    && old != doc
+                {
+                    self.publish_live(old, "");
+                    self.live_sent = None;
+                }
+                let due = match &self.live_sent {
+                    Some((sent, version, at)) => {
+                        *sent == doc
+                            && ((*version != self.live_version && at.elapsed() >= LIVE_SEND_EVERY)
+                                || at.elapsed() >= LIVE_HEARTBEAT)
+                    }
+                    None => true,
+                };
+                if !due {
+                    return;
+                }
+                let text = serialize(&self.live);
+                if text.is_empty() && self.live_sent.is_none() {
+                    return;
+                }
+                if self.publish_live(doc, &text) {
+                    self.live_sent = Some((doc, self.live_version, now));
+                }
+            }
+            None => {
+                if let Some((doc, _, _)) = self.live_sent.take() {
+                    self.publish_live(doc, "");
+                }
+            }
+        }
+    }
+
+    fn publish_live(&mut self, doc: DocId, text: &str) -> bool {
+        let Some(key) = self.mesh_key(doc) else {
+            return false;
+        };
+        let Some(mesh) = self.mesh.as_ref() else {
+            return false;
+        };
+        mesh.link.live(&key, text);
+        true
     }
 
     /// Publish a session's transcript as it now reads. Called after every
@@ -8584,7 +8689,9 @@ impl Chat {
         let mut tail = Laid::default();
         let viewed = self.client.app().selected().map(|doc| doc.id);
         let answering = self.clock.running_secs().is_some() && viewed == self.live_doc;
-        if answering {
+        let remote_viewing =
+            !answering && viewed.is_some_and(|doc| self.remote_live.contains_key(&doc));
+        if answering || remote_viewing {
             // The answer in flight folds what is done and shows what is
             // happening now; ctrl+o shows all of it. A prompt typed while it
             // worked is a prompt band, as it will be once stored.
@@ -8596,16 +8703,21 @@ impl Chat {
                 // click on one of its steps cannot open a stored step.
                 base: view.transcript.len(),
             };
-            // Keyed on the live version (bumped where live changes),
-            // the stored line count (fold keys ride on it) and, while a
-            // call runs, its elapsed second: no serialize-and-hash of
-            // the whole run per frame.
-            let tick = if ticking(&self.live) {
-                self.clock.running_secs().map_or(0, |secs| secs as u64)
+            // Keyed on the live version (bumped where live changes), the
+            // stored line count (fold keys ride on it) and, while a call
+            // runs, its elapsed second: no serialize-and-hash of the whole
+            // run per frame. A remote tail has its own version and no local
+            // ticking clock (its snapshots already carry the elapsed times).
+            let key = if answering {
+                let tick = if ticking(&self.live) {
+                    self.clock.running_secs().map_or(0, |secs| secs as u64)
+                } else {
+                    0
+                };
+                (true, self.live_version, view.transcript.len(), tick)
             } else {
-                0
+                (false, self.remote_live_version, view.transcript.len(), 0)
             };
-            let key = (self.live_version, view.transcript.len(), tick);
             tail = if self.folding.is_none()
                 && let Some((cached_key, cached_width, cached_fold, laid)) = &self.live_cache
                 && *cached_key == key
@@ -8614,7 +8726,14 @@ impl Chat {
             {
                 laid.clone()
             } else {
-                let text = serialize(&self.live);
+                let text = if answering {
+                    serialize(&self.live)
+                } else {
+                    viewed
+                        .and_then(|doc| self.remote_live.get(&doc))
+                        .map(|(text, _)| text.clone())
+                        .unwrap_or_default()
+                };
                 let laid = layout::live_rows(&text, width, copy, fold);
                 if self.folding.is_none() {
                     self.live_cache = Some((key, width, self.fold_version, laid.clone()));
@@ -15550,6 +15669,102 @@ mod mesh {
                 .ends_with("reply from b\n\n")),
             "reply from b did not reach a: {:?}",
             body(&a, shared_doc)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_apps_see_live_thinking_and_tool_calls_before_the_run_ends() {
+        let root = std::env::temp_dir().join(format!("shroom-mesh-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let port = free_port();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let shared_doc;
+        {
+            let mut seed = Chat::open_in(root.clone());
+            let doc = seed.viewed_doc();
+            seed.dispatch(Action::Rename("live session".into()));
+            seed.dispatch(Action::Append("what is here?\n\n".into()));
+            seed.poll();
+            seed.flush_writes_for(doc);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            shared_doc = doc;
+        }
+        let mut a = Chat::open_in(root.clone()).session(shared_doc);
+        a.test_mesh = Some(shroom_mesh::Where::Serve(
+            addr,
+            root.join("mycelium").join("mesh"),
+        ));
+        let mut b = Chat::open_in(root.clone()).session(shared_doc);
+        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
+        a.poll();
+        b.poll();
+        // Make sure the session's key and the live subscription are in place.
+        a.dispatch(Action::Append("ready\n\n".into()));
+        assert!(
+            settle(&mut a, &mut b, |_, b| body(b, shared_doc)
+                .ends_with("ready\n\n")),
+            "session did not settle before the live test"
+        );
+
+        // A run is streaming: thinking first, then a running tool call.
+        a.live_doc = Some(shared_doc);
+        a.live = vec![
+            Segment::Thinking("looking at the files".into()),
+            Segment::Program {
+                title: "read config".into(),
+                calls: vec![(
+                    shroom_harness::js::Call {
+                        id: 7,
+                        running: true,
+                        verb: "read".into(),
+                        target: "Cargo.toml".into(),
+                        info: "running".into(),
+                        ok: false,
+                        output: String::new(),
+                    },
+                    std::time::Instant::now(),
+                )],
+                summary: None,
+            },
+        ];
+        a.live_version = a.live_version.wrapping_add(1);
+        assert!(
+            settle(&mut a, &mut b, |_, b| {
+                b.remote_live.get(&shared_doc).is_some_and(|(text, _)| {
+                    text.contains("looking at the files")
+                        && text.contains("Cargo.toml")
+                        && text.contains("running")
+                })
+            }),
+            "live thinking/tool call did not reach the other window: {:?}",
+            b.remote_live.get(&shared_doc)
+        );
+
+        // More thinking arrives while the run is still in flight.
+        a.live[0] = Segment::Thinking("looking at the files\nnext line".into());
+        a.live_version = a.live_version.wrapping_add(1);
+        assert!(
+            settle(&mut a, &mut b, |_, b| {
+                b.remote_live
+                    .get(&shared_doc)
+                    .is_some_and(|(text, _)| text.contains("next line"))
+            }),
+            "live thinking update did not stream: {:?}",
+            b.remote_live.get(&shared_doc)
+        );
+
+        // Ending the run clears the ephemeral tail on the other window.
+        a.live_doc = None;
+        a.live.clear();
+        a.live_version = a.live_version.wrapping_add(1);
+        assert!(
+            settle(&mut a, &mut b, |_, b| !b
+                .remote_live
+                .contains_key(&shared_doc)),
+            "live tail stayed after the run ended: {:?}",
+            b.remote_live.get(&shared_doc)
         );
         let _ = std::fs::remove_dir_all(&root);
     }
