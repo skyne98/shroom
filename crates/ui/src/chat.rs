@@ -973,6 +973,84 @@ fn cached_share(usage: &Usage) -> Option<f64> {
     (usage.input > 0).then_some(100.0 * usage.cache_read as f64 / usage.input as f64)
 }
 
+/// The live working row, kept inside `width`. Optional details drop whole
+/// (written tokens, reused share, silence warning, stop hint) before the
+/// leading mark is clipped.
+fn working_row(
+    word: &str,
+    elapsed: f64,
+    written: u64,
+    reused: Option<f64>,
+    quiet: Option<&str>,
+    width: usize,
+) -> Row {
+    let lead = format!("✻ {word}… ");
+    let elapsed = format!("{elapsed:.0}s");
+    let written = (written > 0).then(|| format!("{written} tokens written"));
+    let reused = reused
+        .filter(|share| *share >= 1.0)
+        .map(|share| format!("{share:.0}% reused"));
+    let mut show_written = written.is_some();
+    let mut show_reused = reused.is_some();
+    let mut show_quiet = quiet.is_some();
+    let mut show_stop = true;
+    loop {
+        let mut parts = vec![elapsed.as_str()];
+        if show_written && let Some(written) = written.as_deref() {
+            parts.push(written);
+        }
+        if show_reused && let Some(reused) = reused.as_deref() {
+            parts.push(reused);
+        }
+        if show_quiet && let Some(quiet) = quiet {
+            parts.push(quiet);
+        }
+        if show_stop {
+            parts.push("esc to stop");
+        }
+        let body = format!("({})", parts.join(" · "));
+        let row = vec![run(lead.as_str(), ACCENT), run(body, DIM)];
+        if layout::width(&row) <= width {
+            return row;
+        }
+        if show_written {
+            show_written = false;
+        } else if show_reused {
+            show_reused = false;
+        } else if show_quiet {
+            show_quiet = false;
+        } else if show_stop {
+            show_stop = false;
+        } else {
+            let lead = layout::clip(&lead, width);
+            return if lead.is_empty() {
+                Row::new()
+            } else {
+                vec![run(lead, ACCENT)]
+            };
+        }
+    }
+}
+
+/// The waiting-to-retry row, kept inside `width`: drop the stop hint,
+/// then the elapsed detail, and clip the waiting notice only if it still
+/// does not fit.
+fn waiting_row(waiting: &str, elapsed: f64, width: usize) -> Row {
+    let paint = Paint::fg(NIGHT.code);
+    let full = vec![
+        run(waiting, paint),
+        run(format!("({elapsed:.0}s · esc to stop)"), DIM),
+    ];
+    if layout::width(&full) <= width {
+        return full;
+    }
+    let short = vec![run(waiting, paint), run(format!("({elapsed:.0}s)"), DIM)];
+    if layout::width(&short) <= width {
+        return short;
+    }
+    layout::slice(&[run(waiting, paint)], 0..width)
+}
+
 /// A session as the lists show it.
 struct SessionInfo {
     id: DocId,
@@ -7669,17 +7747,6 @@ impl Chat {
             && viewed == self.live_doc
         {
             let word = spinner_word(elapsed);
-            let tokens = if self.usage.output > 0 {
-                format!(" · {} tokens written", self.usage.output)
-            } else {
-                String::new()
-            };
-            // How much of the latest call's prompt came from the cache
-            // (cheaper and faster); nothing to say before it reuses any.
-            let tokens = match cached_share(&self.call_usage) {
-                Some(share) if share >= 1.0 => format!("{tokens} · {share:.0}% reused"),
-                _ => tokens,
-            };
             // Waiting to retry: say why and how long, in warning colour.
             let waiting = self.retrying.as_ref().and_then(|(why, at)| {
                 let left = at
@@ -7688,21 +7755,21 @@ impl Chat {
                 (left > 0.0).then(|| format!("↻ {why} in {left:.0}s "))
             });
             match waiting {
-                Some(waiting) => tail.rows.push(vec![
-                    run(waiting, Paint::fg(NIGHT.code)),
-                    run(format!("({elapsed:.0}s · esc to stop)"), DIM),
-                ]),
+                Some(waiting) => tail.rows.push(waiting_row(&waiting, elapsed, width)),
                 None => {
                     // Long silence from the provider: say so, and which try
                     // this is, instead of looking hung.
                     let quiet = self.last_data.elapsed().as_secs();
                     let quiet = (quiet >= 15)
-                        .then(|| format!(" · no data {quiet}s · try {}", self.attempt_no.max(1)))
-                        .unwrap_or_default();
-                    tail.rows.push(vec![
-                        run(format!("✻ {word}… "), ACCENT),
-                        run(format!("({elapsed:.0}s{tokens}{quiet} · esc to stop)"), DIM),
-                    ]);
+                        .then(|| format!("no data {quiet}s · try {}", self.attempt_no.max(1)));
+                    tail.rows.push(working_row(
+                        word,
+                        elapsed,
+                        self.usage.output,
+                        cached_share(&self.call_usage),
+                        quiet.as_deref(),
+                        width,
+                    ));
                     spinning = true;
                 }
             }
@@ -12233,6 +12300,60 @@ mod motion_tests {
             !second.contains("80% reused"),
             "it replaced the old share: {second}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_spinner_line_stays_inside_the_column() {
+        use super::{AgentUpdate, COLUMN, waiting_row, working_row};
+        use shroom_harness::ai::Usage;
+        let (mut chat, dir) = chat();
+        let doc = chat.client.app().selected().unwrap().id;
+        chat.live_doc = Some(doc);
+        chat.clock.start();
+        chat.apply(AgentUpdate::Usage(Usage {
+            input: 100_000,
+            output: 123_456,
+            cache_read: 99_000,
+            cache_write: 0,
+        }));
+        chat.last_data = Instant::now() - std::time::Duration::from_secs(30);
+        chat.attempt_no = 2;
+        let t = Instant::now();
+        for window in [80, 60, 48, 40, 30, 20, 10] {
+            let frame = chat.frame_at(window, 40, t + FRAME);
+            let at = frame
+                .busy
+                .unwrap_or_else(|| panic!("no spinner at {window}"));
+            let row = &frame.rows[at];
+            let line: String = row.iter().map(|run| run.text.as_str()).collect();
+            let width = window.min(COLUMN) - 2;
+            let got = crate::layout::width(row);
+            assert!(
+                got <= width,
+                "{window}: {line:?} is {got} cells, column is {width}"
+            );
+            assert!(line.starts_with("✻ "), "{window}: {line:?}");
+        }
+        let frame = chat.frame_at(40, 40, t + FRAME);
+        let at = frame.busy.unwrap();
+        let line: String = frame.rows[at].iter().map(|run| run.text.as_str()).collect();
+        assert!(line.contains("esc to stop"), "{line:?}");
+        assert!(!line.contains("reused"), "{line:?}");
+        assert!(!line.contains("tokens written"), "{line:?}");
+        for word in crate::SPINNER {
+            let row = working_row(
+                word,
+                123.0,
+                123456,
+                Some(99.0),
+                Some("no data 30s · try 2"),
+                20,
+            );
+            assert!(crate::layout::width(&row) <= 20, "{word}: {row:?}");
+        }
+        let retry = waiting_row("↻ rate limited · retry 1/3 in 5s ", 12.0, 24);
+        assert!(crate::layout::width(&retry) <= 24, "{retry:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
