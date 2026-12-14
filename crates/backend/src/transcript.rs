@@ -57,6 +57,12 @@ pub enum Record {
     Rewrite {
         records: Vec<Record>,
     },
+    /// A startup snapshot of the conversation: folds only when the log was
+    /// empty or this snapshot is an exact extension of it, so two apps that
+    /// open the same session together do not duplicate its history.
+    Seed {
+        records: Vec<Record>,
+    },
 }
 
 impl Record {
@@ -66,7 +72,7 @@ impl Record {
             Record::UserMessage { .. } | Record::MidSystemMessage { .. } => Role::User,
             Record::AssistantMessage { .. } => Role::Assistant,
             Record::ToolResults { .. } => Role::Tool,
-            Record::Rewrite { .. } => Role::User,
+            Record::Rewrite { .. } | Record::Seed { .. } => Role::User,
         }
     }
 }
@@ -289,6 +295,16 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
             }
             // A snapshot replaces everything read so far.
             Record::Rewrite { records } => messages = self::messages(records),
+            // A startup snapshot fills an empty conversation or extends an
+            // exact prefix; a later stream is never rolled back.
+            Record::Seed { records } => {
+                let seeded = self::messages(records);
+                if messages.is_empty()
+                    || (seeded.len() > messages.len() && seeded.starts_with(&messages))
+                {
+                    messages = seeded;
+                }
+            }
             Record::ToolResults { results } => {
                 for result in results {
                     messages.push(Message {

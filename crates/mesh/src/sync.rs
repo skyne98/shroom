@@ -30,6 +30,10 @@ pub enum View {
     Append { text: String },
     /// Cut back to this many bytes (a rewind).
     Cut { len: usize },
+    /// A startup snapshot: fills an empty transcript or extends a prefix,
+    /// and is ignored when the stream has already moved on, so two apps
+    /// opening together cannot append the same text twice or roll it back.
+    Seed { text: String },
 }
 
 impl View {
@@ -40,6 +44,13 @@ impl View {
             View::Cut { len } => {
                 if *len < text.len() && text.is_char_boundary(*len) {
                     text.truncate(*len);
+                }
+            }
+            View::Seed { text: next } => {
+                if text.is_empty() && !next.is_empty() {
+                    *text = next.clone();
+                } else if next.len() > text.len() && next.starts_with(text.as_str()) {
+                    text.push_str(&next[text.len()..]);
                 }
             }
         }
@@ -77,8 +88,12 @@ pub enum Ask {
     },
     /// The session's transcript now reads exactly this.
     Body { key: String, text: String },
+    /// A startup snapshot of the transcript: only fills an empty stream.
+    SeedBody { key: String, text: String },
     /// The conversation the model sees is exactly these records.
     Log { key: String, records: Vec<Record> },
+    /// A startup snapshot of the conversation: only fills an empty stream.
+    SeedLog { key: String, records: Vec<Record> },
     /// Publish this app-state key's latest local envelope to the mesh.
     PublishState { key: String },
 }
@@ -212,6 +227,15 @@ impl Link {
         });
     }
 
+    /// Publish a session's startup transcript without rolling back a stream
+    /// another app has already moved on.
+    pub fn seed_body(&self, key: &str, text: &str) {
+        let _ = self.ask.send(Ask::SeedBody {
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
     /// Push the local state envelope for `key` to the mesh.
     pub fn publish_state(&self, key: &str) {
         let _ = self.ask.send(Ask::PublishState { key: key.into() });
@@ -219,6 +243,15 @@ impl Link {
 
     pub fn log(&self, key: &str, records: &[Record]) {
         let _ = self.ask.send(Ask::Log {
+            key: key.into(),
+            records: records.to_vec(),
+        });
+    }
+
+    /// Publish a session's startup conversation without rolling back a log
+    /// another app has already moved on.
+    pub fn seed_log(&self, key: &str, records: &[Record]) {
+        let _ = self.ask.send(Ask::SeedLog {
             key: key.into(),
             records: records.to_vec(),
         });
@@ -253,8 +286,13 @@ struct Synced {
     /// entry after an earlier remote one, and that remote change still has
     /// to reach the app.
     text_remote: bool,
-    /// A body published before the replay: held, then diffed against it.
-    pending_text: Option<String>,
+    /// The last body this app itself put in, until the stream reaches it.
+    local_text: Option<String>,
+    /// The highest stream entry this device appended.
+    last_own: Option<u64>,
+    /// A body published before the replay: held, then diffed against it,
+    /// and whether it was just the app's startup snapshot.
+    pending_text: Option<(String, bool)>,
     /// The log as the stream holds it, rewrites included, for forwarding.
     raw_records: Vec<Record>,
     /// The folded conversation (a rewrite replaces what came before it).
@@ -262,7 +300,7 @@ struct Synced {
     records_done: bool,
     own_records: HashSet<u64>,
     records_remote: bool,
-    pending_records: Option<Vec<Record>>,
+    pending_records: Option<(Vec<Record>, bool)>,
 }
 
 const STATE_MAP: &str = "shroom.shared.state";
@@ -379,23 +417,32 @@ async fn sync(
                 // A body published before the replay: now it can be diffed
                 // against what the stream holds, and it is already on the
                 // app's screen — nothing to tell it back.
-                if let Some(pending) = state.pending_text.clone() {
-                    let before = state.text.clone().unwrap_or_default();
-                    match publish_text(&mesh, &key, &before, &pending).await {
-                        Ok(entry) => {
-                            if let Some(entry) = entry {
-                                state.own.insert(entry);
-                            }
-                            state.text = Some(pending);
-                            state.pending_text = None;
-                            state.text_remote = false;
-                        }
-                        Err(_) => {
-                            // Kept for the retry tick; the diff must not be
-                            // lost just because the node blinked.
-                            state.pending_text = Some(pending);
-                        }
+                if let Some((pending, seed)) = state.pending_text.clone() {
+                    let settled = settle_body(&mesh, &key, state, &heard, pending, seed).await;
+                    if settled {
+                        state.pending_text = None;
                     }
+                    // Kept for the retry tick; the diff must not be lost
+                    // just because the node blinked.
+                    continue;
+                }
+                // While our own entries are still ahead in the stream, a
+                // remote entry behind them is only an intermediate state:
+                // applying it now would undo what the app already wrote.
+                if state.local_text.is_some()
+                    && let (Some(at), Some(last)) = (at, state.last_own)
+                    && at < last
+                {
+                    continue;
+                }
+                // A local body is already on the app's screen. Only tell
+                // the app when the stream moved past it, never back to it.
+                if let Some(local) = state.local_text.take() {
+                    let text = state.text.clone().unwrap_or_default();
+                    if text != local {
+                        let _ = heard.send(Heard::Body { key, text });
+                    }
+                    state.text_remote = false;
                     continue;
                 }
                 // A stream with nothing in it yet says nothing about the
@@ -420,17 +467,10 @@ async fn sync(
                 if !done {
                     continue;
                 }
-                if let Some(pending) = state.pending_records.clone() {
-                    let before = state.records.clone();
-                    match publish_records(&mesh, &key, &before, &pending).await {
-                        Ok(entries) => {
-                            state.own_records.extend(entries);
-                            state.records = fold_records(&pending);
-                            state.raw_records = pending;
-                            state.pending_records = None;
-                            state.records_remote = false;
-                        }
-                        Err(_) => state.pending_records = Some(pending),
+                if let Some((pending, seed)) = state.pending_records.clone() {
+                    let settled = settle_records(&mesh, &key, state, &heard, pending, seed).await;
+                    if settled {
+                        state.pending_records = None;
                     }
                     continue;
                 }
@@ -454,37 +494,16 @@ async fn sync(
                 let _ = mesh.announce(&announce).await;
             }
             Next::Ask(Ask::Body { key, text }) => {
-                let state = synced.entry(key.clone()).or_default();
-                if !state.text_done {
-                    state.pending_text = Some(text);
-                    continue;
-                }
-                let before = state.text.clone().unwrap_or_default();
-                match publish_text(&mesh, &key, &before, &text).await {
-                    Ok(entry) => {
-                        if let Some(entry) = entry {
-                            state.own.insert(entry);
-                        }
-                        state.text = Some(text);
-                    }
-                    Err(_) => state.pending_text = Some(text),
-                }
+                take_body(&mesh, &key, &mut synced, &heard, text, false).await;
+            }
+            Next::Ask(Ask::SeedBody { key, text }) => {
+                take_body(&mesh, &key, &mut synced, &heard, text, true).await;
             }
             Next::Ask(Ask::Log { key, records }) => {
-                let state = synced.entry(key.clone()).or_default();
-                if !state.records_done {
-                    state.pending_records = Some(records);
-                    continue;
-                }
-                let before = state.records.clone();
-                match publish_records(&mesh, &key, &before, &records).await {
-                    Ok(entries) => {
-                        state.own_records.extend(entries);
-                        state.records = fold_records(&records);
-                        state.raw_records = records;
-                    }
-                    Err(_) => state.pending_records = Some(records),
-                }
+                take_records(&mesh, &key, &mut synced, &heard, records, false).await;
+            }
+            Next::Ask(Ask::SeedLog { key, records }) => {
+                take_records(&mesh, &key, &mut synced, &heard, records, true).await;
             }
             Next::Ask(Ask::PublishState { key }) => {
                 if let Some(app) = app.as_ref()
@@ -494,7 +513,7 @@ async fn sync(
                     let _ = shared.set(&key, &raw).await;
                 }
             }
-            Next::Retry => flush_pending(&mesh, &mut synced).await,
+            Next::Retry => flush_pending(&mesh, &mut synced, &heard).await,
         }
     }
 }
@@ -507,31 +526,22 @@ enum Next {
 
 /// Retry snapshots whose publish failed: nothing is advanced locally until
 /// the stream accepted it, so the next diff still sees what is missing.
-async fn flush_pending(mesh: &Mesh, synced: &mut HashMap<String, Synced>) {
+async fn flush_pending(mesh: &Mesh, synced: &mut HashMap<String, Synced>, heard: &Sender<Heard>) {
     for (key, state) in synced.iter_mut() {
         if state.text_done
-            && let Some(pending) = state.pending_text.clone()
+            && let Some((pending, seed)) = state.pending_text.clone()
         {
-            let before = state.text.clone().unwrap_or_default();
-            if let Ok(entry) = publish_text(mesh, key, &before, &pending).await {
-                if let Some(entry) = entry {
-                    state.own.insert(entry);
-                }
-                state.text = Some(pending);
+            let settled = settle_body(mesh, key, state, heard, pending, seed).await;
+            if settled {
                 state.pending_text = None;
-                state.text_remote = false;
             }
         }
         if state.records_done
-            && let Some(pending) = state.pending_records.clone()
+            && let Some((pending, seed)) = state.pending_records.clone()
         {
-            let before = state.records.clone();
-            if let Ok(entries) = publish_records(mesh, key, &before, &pending).await {
-                state.own_records.extend(entries);
-                state.records = fold_records(&pending);
-                state.raw_records = pending;
+            let settled = settle_records(mesh, key, state, heard, pending, seed).await;
+            if settled {
                 state.pending_records = None;
-                state.records_remote = false;
             }
         }
     }
@@ -545,8 +555,10 @@ async fn next(
 ) -> Option<Next> {
     tokio::select! {
         biased;
-        announced = update.recv() => announced.map(|(key, update)| Next::Update(key, update)),
+        // What this app just did goes first: a waiting remote entry must
+        // not be applied on top of a local change before it is published.
         asked = ask.recv() => asked.map(Next::Ask),
+        announced = update.recv() => announced.map(|(key, update)| Next::Update(key, update)),
         _ = retry.tick() => Some(Next::Retry),
     }
 }
@@ -682,10 +694,183 @@ fn fold_records(records: &[Record]) -> Vec<Record> {
     for record in records {
         match record {
             Record::Rewrite { records } => out = fold_records(records),
+            Record::Seed { records } => {
+                let seeded = fold_records(records);
+                let was = transcript::messages(&out);
+                let now = transcript::messages(&seeded);
+                if was.is_empty() || (now.len() > was.len() && now.starts_with(&was)) {
+                    out = seeded;
+                }
+            }
             other => out.push(other.clone()),
         }
     }
     out
+}
+
+/// Queue a local body or startup snapshot until the stream replay is done.
+async fn take_body(
+    mesh: &Mesh,
+    key: &str,
+    synced: &mut HashMap<String, Synced>,
+    heard: &Sender<Heard>,
+    text: String,
+    seed: bool,
+) {
+    let state = synced.entry(key.to_string()).or_default();
+    if !state.text_done {
+        match state.pending_text.clone() {
+            Some((old, true)) => {
+                let is_seed = seed || text.starts_with(&old);
+                state.pending_text = Some((text, is_seed));
+            }
+            Some((_, false)) if seed => {}
+            _ => state.pending_text = Some((text, seed)),
+        }
+        return;
+    }
+    if !settle_body(mesh, key, state, heard, text.clone(), seed).await {
+        state.pending_text = Some((text, seed));
+    }
+}
+
+/// Queue a local log or startup snapshot until the stream replay is done.
+async fn take_records(
+    mesh: &Mesh,
+    key: &str,
+    synced: &mut HashMap<String, Synced>,
+    heard: &Sender<Heard>,
+    records: Vec<Record>,
+    seed: bool,
+) {
+    let state = synced.entry(key.to_string()).or_default();
+    if !state.records_done {
+        match state.pending_records.clone() {
+            Some((old, true)) => {
+                let was = transcript::messages(&fold_records(&old));
+                let now = transcript::messages(&fold_records(&records));
+                let is_seed = seed || (now.len() > was.len() && now.starts_with(&was));
+                state.pending_records = Some((records, is_seed));
+            }
+            Some((_, false)) if seed => {}
+            _ => state.pending_records = Some((records, seed)),
+        }
+        return;
+    }
+    if !settle_records(mesh, key, state, heard, records.clone(), seed).await {
+        state.pending_records = Some((records, seed));
+    }
+}
+
+/// Put a body on the stream. A startup snapshot only extends what is there;
+/// if the stream has already moved past it, the stream is what the app sees.
+async fn settle_body(
+    mesh: &Mesh,
+    key: &str,
+    state: &mut Synced,
+    heard: &Sender<Heard>,
+    text: String,
+    seed: bool,
+) -> bool {
+    let before = state.text.clone().unwrap_or_default();
+    let result = if seed {
+        if before == text {
+            state.text_remote = false;
+            return true;
+        }
+        if !before.is_empty() && !text.starts_with(&before) {
+            let _ = heard.send(Heard::Body {
+                key: key.to_string(),
+                text: before,
+            });
+            state.local_text = None;
+            state.text_remote = false;
+            return true;
+        }
+        publish_seed(mesh, key, &text).await
+    } else {
+        publish_text(mesh, key, &before, &text).await
+    };
+    match result {
+        Ok(entry) => {
+            if let Some(entry) = entry {
+                state.own.insert(entry);
+                state.last_own = Some(state.last_own.map_or(entry, |last| last.max(entry)));
+                state.local_text = Some(text.clone());
+            } else {
+                state.local_text = None;
+            }
+            state.text = Some(text);
+            state.text_remote = false;
+            true
+        }
+        Err(_) => {
+            state.local_text = Some(text);
+            false
+        }
+    }
+}
+
+/// The log counterpart of settle_body: compare the conversation, not
+/// the raw record envelopes, and never rewind a stream with a startup copy.
+async fn settle_records(
+    mesh: &Mesh,
+    key: &str,
+    state: &mut Synced,
+    heard: &Sender<Heard>,
+    records: Vec<Record>,
+    seed: bool,
+) -> bool {
+    if seed {
+        let was = transcript::messages(&state.records);
+        let now = transcript::messages(&fold_records(&records));
+        if was == now {
+            state.records_remote = false;
+            return true;
+        }
+        if !was.is_empty() && !now.starts_with(&was) {
+            let _ = heard.send(Heard::Log {
+                key: key.to_string(),
+                records: state.raw_records.clone(),
+            });
+            state.records_remote = false;
+            return true;
+        }
+    }
+    let before = state.records.clone();
+    let result = if seed {
+        publish_seed_records(mesh, key, &records).await
+    } else {
+        publish_records(mesh, key, &before, &records).await
+    };
+    match result {
+        Ok(entries) => {
+            state.own_records.extend(entries);
+            state.records = fold_records(&records);
+            state.raw_records = records;
+            state.records_remote = false;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Append a startup snapshot with conditional semantics: it only fills an
+/// empty transcript or extends an exact prefix. Two apps starting together
+/// both write their snapshot and the stream still reads once.
+async fn publish_seed(mesh: &Mesh, key: &str, text: &str) -> Result<Option<u64>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    mesh.append_view(
+        key,
+        &View::Seed {
+            text: text.to_string(),
+        },
+    )
+    .await
+    .map(Some)
+    .map_err(|e| e.to_string())
 }
 
 /// The entry this appended, when it appended one.
@@ -709,6 +894,24 @@ async fn publish_text(
     mesh.append_view(key, &op)
         .await
         .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Append a startup conversation snapshot conditionally, so two apps
+/// opening the same log together do not duplicate its records.
+async fn publish_seed_records(
+    mesh: &Mesh,
+    key: &str,
+    records: &[Record],
+) -> Result<Vec<u64>, String> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let record = Record::Seed {
+        records: records.to_vec(),
+    };
+    mesh.append(key, std::slice::from_ref(&record))
+        .await
         .map_err(|e| e.to_string())
 }
 

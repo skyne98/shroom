@@ -2546,48 +2546,198 @@ struct Sharing {
     docs: HashMap<String, DocId>,
 }
 
+/// A long transcript is stored as chunks under `<id>.body.<n>`, with the
+/// small `.doc` record saying how many. A streaming answer then rewrites
+/// only its last chunk instead of the whole growing JSON document.
+const DOC_CHUNK: usize = 64 * 1024;
+/// Below this a document stays one JSON value, as before (and as older
+/// installs wrote it).
+const DOC_CHUNK_FROM: usize = 128 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredDoc {
+    id: DocId,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_chunks: Option<usize>,
+}
+
+#[derive(Default)]
+struct SavedDoc {
+    chunked: bool,
+    hashes: Vec<u64>,
+}
+
+fn doc_hash(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn chunk_key(id: DocId, index: usize) -> String {
+    format!("{id}.body.{index}")
+}
+
+fn doc_chunks(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < body.len() {
+        let mut end = (start + DOC_CHUNK).min(body.len());
+        while end > start && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            break;
+        }
+        out.push(&body[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn read_stored_doc(
+    store: &shroom_mesh::SessionStore,
+    id: DocId,
+) -> Result<Option<(shroom_core::Doc, SavedDoc)>, String> {
+    let Some(text) = store.read_checked(id, Slot::Document)? else {
+        return Ok(None);
+    };
+    let stored: StoredDoc = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let mut doc = shroom_core::Doc {
+        id: stored.id,
+        title: stored.title,
+        body: stored.body,
+    };
+    let mut saved = SavedDoc::default();
+    if let Some(count) = stored.body_chunks {
+        doc.body.clear();
+        let mut hashes = Vec::with_capacity(count);
+        for index in 0..count {
+            let chunk = store
+                .read_key(&chunk_key(doc.id, index))
+                .unwrap_or_default();
+            hashes.push(doc_hash(&chunk));
+            doc.body.push_str(&chunk);
+        }
+        saved.chunked = true;
+        saved.hashes = hashes;
+    }
+    Ok(Some((doc, saved)))
+}
+
+fn remove_stored_doc(store: &shroom_mesh::SessionStore, id: DocId) -> Result<(), String> {
+    if let Ok(Some(text)) = store.read_checked(id, Slot::Document)
+        && let Ok(stored) = serde_json::from_str::<StoredDoc>(&text)
+        && let Some(count) = stored.body_chunks
+    {
+        for index in 0..count {
+            let _ = store.remove_key(&chunk_key(id, index));
+        }
+    }
+    store.remove_checked(id, Slot::Document)
+}
+
 /// The client's document backend on mycelium: one slot per session document.
 struct Docs {
     store: shroom_mesh::SessionStore,
+    saved: HashMap<DocId, SavedDoc>,
 }
 
 impl Docs {
     fn new(store: shroom_mesh::SessionStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            saved: HashMap::new(),
+        }
+    }
+
+    fn save(&mut self, doc: &shroom_core::Doc) -> Result<(), String> {
+        let prev = self.saved.get(&doc.id);
+        if doc.body.len() < DOC_CHUNK_FROM {
+            let text = serde_json::to_string(doc).map_err(|err| err.to_string())?;
+            self.store.write_checked(doc.id, Slot::Document, &text)?;
+            if let Some(prev) = prev.filter(|prev| prev.chunked) {
+                for index in 0..prev.hashes.len() {
+                    let _ = self.store.remove_key(&chunk_key(doc.id, index));
+                }
+            }
+            self.saved.insert(
+                doc.id,
+                SavedDoc {
+                    chunked: false,
+                    hashes: Vec::new(),
+                },
+            );
+            return Ok(());
+        }
+        let chunks = doc_chunks(&doc.body);
+        let hashes: Vec<u64> = chunks.iter().map(|chunk| doc_hash(chunk)).collect();
+        let reusable = prev.filter(|prev| prev.chunked);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let same = reusable.and_then(|prev| prev.hashes.get(index)) == Some(&hashes[index]);
+            if !same {
+                self.store.write_key(&chunk_key(doc.id, index), chunk)?;
+            }
+        }
+        if let Some(prev) = reusable {
+            for index in chunks.len()..prev.hashes.len() {
+                let _ = self.store.remove_key(&chunk_key(doc.id, index));
+            }
+        }
+        let stored = StoredDoc {
+            id: doc.id,
+            title: doc.title.clone(),
+            body: String::new(),
+            body_chunks: Some(chunks.len()),
+        };
+        let text = serde_json::to_string(&stored).map_err(|err| err.to_string())?;
+        self.store.write_checked(doc.id, Slot::Document, &text)?;
+        self.saved.insert(
+            doc.id,
+            SavedDoc {
+                chunked: true,
+                hashes,
+            },
+        );
+        Ok(())
     }
 }
 
 impl shroom_client::Backend for Docs {
     fn exec(&mut self, effect: shroom_core::Effect) -> Vec<shroom_core::Event> {
-        use shroom_core::{Doc, Effect, Event};
+        use shroom_core::{Effect, Event};
         match effect {
             Effect::Load => {
                 let mut docs = Vec::new();
                 for id in self.store.docs(Slot::Document) {
-                    let Some(text) = self.store.read(id, Slot::Document) else {
-                        continue;
-                    };
-                    match serde_json::from_str::<Doc>(&text) {
-                        Ok(doc) => docs.push(doc),
+                    match read_stored_doc(&self.store, id) {
+                        Ok(Some((doc, saved))) => {
+                            self.saved.insert(id, saved);
+                            docs.push(doc);
+                        }
+                        Ok(None) => {}
                         Err(err) => eprintln!("shroom: skipping document {id}: {err}"),
                     }
                 }
-                docs.sort_by_key(|doc: &Doc| doc.id);
+                docs.sort_by_key(|doc: &shroom_core::Doc| doc.id);
                 vec![Event::Loaded(docs)]
             }
-            Effect::Save(doc) => {
-                let result = serde_json::to_string(&doc)
-                    .map_err(|err| err.to_string())
-                    .and_then(|text| self.store.write_checked(doc.id, Slot::Document, &text));
-                match result {
-                    Ok(()) => vec![Event::Saved(doc.id)],
+            Effect::Save(doc) => match self.save(&doc) {
+                Ok(()) => vec![Event::Saved(doc.id)],
+                Err(err) => vec![Event::Failed(err)],
+            },
+            Effect::Drop(id) => {
+                self.saved.remove(&id);
+                match remove_stored_doc(&self.store, id) {
+                    Ok(()) => vec![Event::Dropped(id)],
                     Err(err) => vec![Event::Failed(err)],
                 }
             }
-            Effect::Drop(id) => match self.store.remove_checked(id, Slot::Document) {
-                Ok(()) => vec![Event::Dropped(id)],
-                Err(err) => vec![Event::Failed(err)],
-            },
         }
     }
 }
@@ -4823,11 +4973,13 @@ impl Chat {
                 break;
             };
             mesh.link.share(&key, &title, &project);
+            // Startup copies seed an empty stream, but never roll back one
+            // another app has already moved on.
             if let Some(body) = body {
-                mesh.link.body(&key, &body);
+                mesh.link.seed_body(&key, &body);
             }
             if let Some(records) = records {
-                mesh.link.log(&key, &records);
+                mesh.link.seed_log(&key, &records);
             }
         }
     }
@@ -5079,12 +5231,13 @@ impl Chat {
         mesh.keys.insert(doc, key.clone());
         mesh.docs.insert(key.clone(), doc);
         mesh.link.share(&key, &title, &project);
-        // A session shared after it already has text gets that text now.
+        // A session shared after it already has text gets that text now,
+        // unless the shared stream already moved past this startup copy.
         if let Some(body) = body {
-            mesh.link.body(&key, &body);
+            mesh.link.seed_body(&key, &body);
         }
         if let Some(records) = records {
-            mesh.link.log(&key, &records);
+            mesh.link.seed_log(&key, &records);
         }
         Some(key)
     }
@@ -7293,7 +7446,13 @@ impl Chat {
         let target_store = self.local.store(target);
         let current_store = self.local.store(&self.project);
         let id = self.free_id(&target_store, doc);
-        if let Some(text) = current_store.read(doc, Slot::Document) {
+        if let Ok(Some((mut moved_doc, _))) = read_stored_doc(&current_store, doc) {
+            moved_doc.id = id;
+            if let Ok(text) = serde_json::to_string(&moved_doc) {
+                let _ = target_store.write_checked(id, Slot::Document, &text);
+            }
+            let _ = remove_stored_doc(&current_store, doc);
+        } else if let Some(text) = current_store.read(doc, Slot::Document) {
             // The document carries its id: a moved session says where it is.
             let updated = match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(mut value) => {
@@ -9983,7 +10142,10 @@ mod tests {
         assert!(app.keys_with_prefix("image/").unwrap().is_empty());
         super::migrate_app_files(&app, &dir);
         assert!(dir.join("images/old.png").exists(), "images stay");
-        assert!(dir.join("sessions/a.jsonl").exists(), "legacy sessions stay");
+        assert!(
+            dir.join("sessions/a.jsonl").exists(),
+            "legacy sessions stay"
+        );
         assert!(!dir.join("settings.json").exists(), "saved file removed");
         assert_eq!(app.get("settings").as_deref(), Some("{\"a\":1}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -15340,6 +15502,57 @@ mod mesh {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn two_apps_resuming_the_same_session_stay_in_step() {
+        let root = std::env::temp_dir().join(format!("shroom-mesh-samedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let port = free_port();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let shared_doc;
+        {
+            let mut seed = Chat::open_in(root.clone());
+            let doc = seed.viewed_doc();
+            seed.dispatch(Action::Rename("shared session".into()));
+            seed.dispatch(Action::Append("what is here?\n\nan answer.\n\n".into()));
+            seed.poll();
+            seed.flush_writes_for(doc);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            shared_doc = doc;
+        }
+        // Both apps open the same session out of the same data directory:
+        // they have the same document and the same shared key.
+        let mut a = Chat::open_in(root.clone()).session(shared_doc);
+        a.test_mesh = Some(shroom_mesh::Where::Serve(
+            addr,
+            root.join("mycelium").join("mesh"),
+        ));
+        let mut b = Chat::open_in(root.clone()).session(shared_doc);
+        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
+        a.poll();
+        // A writes before B's startup body reaches the mesh: B's old copy
+        // must not roll A's new text back.
+        a.dispatch(Action::Append("hello from a\n\n".into()));
+        b.poll();
+        let expected = "what is here?\n\nan answer.\n\nhello from a\n\n";
+        assert!(
+            settle(&mut a, &mut b, |a, b| body(a, shared_doc) == expected
+                && body(b, shared_doc) == expected),
+            "startup copies did not converge: a={:?} b={:?}",
+            body(&a, shared_doc),
+            body(&b, shared_doc)
+        );
+        // And live text goes both ways afterwards.
+        b.dispatch(Action::Append("reply from b\n\n".into()));
+        assert!(
+            settle(&mut a, &mut b, |a, _| body(a, shared_doc)
+                .ends_with("reply from b\n\n")),
+            "reply from b did not reach a: {:?}",
+            body(&a, shared_doc)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -15491,6 +15704,49 @@ mod workdir {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_long_transcript_is_saved_in_chunks_and_reloads() {
+        let (mut chat, dir) = super::motion_tests::chat_in_dir();
+        let doc = chat.viewed_doc();
+        let body = "❯ chunked line of a growing session\n".repeat(6000);
+        assert!(body.len() > 128 * 1024);
+        chat.append_to(doc, &body);
+        chat.client.flush();
+        let stored = chat.store.read(doc, Slot::Document).unwrap();
+        assert!(
+            stored.len() < 1024,
+            "the document record stays small: {} bytes",
+            stored.len()
+        );
+        assert!(!stored.contains("chunked line"), "body lives in chunks");
+
+        let reopened = Chat::open_in(dir.clone());
+        let docs = reopened.client.app().docs();
+        let loaded = docs.iter().find(|d| d.id == doc).expect("document");
+        assert_eq!(loaded.body, body, "the chunks rebuild the whole transcript");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chunked_transcripts_survive_append_rename_and_reload() {
+        let (mut chat, dir) = super::motion_tests::chat_in_dir();
+        let doc = chat.viewed_doc();
+        let first = "first line\n".repeat(12_000);
+        chat.append_to(doc, &first);
+        chat.client.flush();
+        chat.dispatch(Action::Rename("renamed".into()));
+        chat.append_to(doc, "tail\n");
+        chat.client.flush();
+        let reopened = Chat::open_in(dir.clone());
+        let docs = reopened.client.app().docs();
+        let loaded = docs.iter().find(|d| d.id == doc).expect("document");
+        let mut expected = first.clone();
+        expected.push_str("tail\n");
+        assert_eq!(loaded.title, "renamed");
+        assert_eq!(loaded.body, expected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn temp(tag: &str) -> PathBuf {

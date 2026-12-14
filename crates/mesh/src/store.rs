@@ -139,10 +139,7 @@ impl Local {
                             }
                             Job::RemoveMany { map, keys, reply } => {
                                 let m = db.map::<String, String>(&map);
-                                let result = m
-                                    .remove_many(&keys)
-                                    .await
-                                    .map_err(|e| e.to_string());
+                                let result = m.remove_many(&keys).await.map_err(|e| e.to_string());
                                 let _ = reply.send(result);
                             }
                             Job::Compact { map, reply } => {
@@ -227,6 +224,47 @@ impl SessionStore {
             .send(Job::Remove {
                 map: self.map.clone(),
                 key: slot_key(doc, slot),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    /// Read a raw key in this project's map (chunked document bodies).
+    pub fn read_key(&self, key: &str) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Get {
+                map: self.map.clone(),
+                key: key.to_string(),
+                reply: tx,
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    /// Write a raw key in this project's map.
+    pub fn write_key(&self, key: &str, text: &str) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Set {
+                map: self.map.clone(),
+                key: key.to_string(),
+                value: text.to_string(),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())??;
+        Ok(())
+    }
+
+    /// Remove a raw key from this project's map.
+    pub fn remove_key(&self, key: &str) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Remove {
+                map: self.map.clone(),
+                key: key.to_string(),
                 reply: tx,
             })
             .map_err(|e| e.to_string())?;

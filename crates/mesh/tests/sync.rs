@@ -311,3 +311,63 @@ async fn a_device_never_hears_its_own_log_back() {
     node.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_startup_copies_do_not_duplicate_or_roll_back() {
+    let dir = temp("seed");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+    let there = Mesh::connect(addr).await.unwrap();
+    let session = key("dev-a", 7);
+    let a = Link::start(here.clone(), vec![session.clone()]);
+    let b = Link::start(there.clone(), vec![session.clone()]);
+    let first = prompt("one");
+    let records = vec![first.clone()];
+
+    // Both apps open the same session and publish the same startup copies.
+    a.seed_body(&session, "hello");
+    a.seed_log(&session, &records);
+    b.seed_body(&session, "hello");
+    b.seed_log(&session, &records);
+    // One app moves on immediately.
+    a.body(&session, "hello, world");
+    a.log(&session, &[first.clone(), prompt("two")]);
+
+    // A late reader sees the transcript once, not twice, and the new text
+    // and turn are still there.
+    let c = Link::start(there.clone(), vec![session.clone()]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut body = None;
+    let mut log = None;
+    while (body.is_none() || log.is_none()) && tokio::time::Instant::now() < deadline {
+        while let Some(heard) = c.poll() {
+            match heard {
+                Heard::Body { text, .. } if text == "hello, world" => body = Some(text),
+                Heard::Log { records, .. } if transcript::messages(&records).len() == 2 => {
+                    log = Some(records);
+                }
+                _ => {}
+            }
+        }
+        if body.is_none() || log.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(body.as_deref(), Some("hello, world"));
+    let records = log.expect("no two-message log heard");
+    let messages = transcript::messages(&records);
+    assert_eq!(messages.len(), 2, "{records:?}");
+    assert_eq!(
+        messages[0],
+        transcript::messages(&[first])[0],
+        "{records:?}"
+    );
+    assert_eq!(
+        messages[1],
+        transcript::messages(&[prompt("two")])[0],
+        "{records:?}"
+    );
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
