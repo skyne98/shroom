@@ -1552,8 +1552,8 @@ impl Render for Root {
             self.hit_area.last_input + 1 - self.hit_area.first_input.min(self.hit_area.last_input);
         let chrome_h = (header_h(d) + COMPOSER_GAP + status_h(d) + field.top + field.bottom) * z
             + input_rows as f32 * (m.input - m.line);
-        // The grid counts a rule and a status row the window doesn't draw.
-        let rows = ((f32::from(viewport.height) - chrome_h - m.pad / 2.) / m.line + 2.).max(4.);
+        // The grid counts a rule and the two status rows the window doesn't draw.
+        let rows = ((f32::from(viewport.height) - chrome_h - m.pad / 2.) / m.line + 3.).max(4.);
         let frame = self.chat.frame(columns as usize, rows as usize);
         self.rendered = std::time::Instant::now();
         if self.chat.animating() {

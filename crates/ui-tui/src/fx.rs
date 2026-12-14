@@ -250,6 +250,12 @@ fn working_word(buf: &Buffer, area: Rect, row: u16) -> Option<Rect> {
     let start = (area.x..area.right()).find(|&x| symbol(x) != " ")?;
     let end = (start..area.right())
         .find(|&x| symbol(x) == "(")
+        .or_else(|| {
+            (start..area.right())
+                .rev()
+                .find(|&x| symbol(x) != " ")
+                .map(|x| x + 1)
+        })
         .unwrap_or(area.right());
     (end > start).then(|| Rect::new(start, y, end - start, 1))
 }

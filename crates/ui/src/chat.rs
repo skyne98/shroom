@@ -115,6 +115,9 @@ pub struct Frame {
     pub rule: usize,
     pub chips: Option<usize>,
     pub composer: Range<usize>,
+    /// Screen row of the always-visible session/model/thinking/context line.
+    pub info: usize,
+    /// Screen row of the hints or notice line (the last row).
     pub status: usize,
     /// Opacity of the whole transcript (session switch, rewind), 0..1.
     pub content: f32,
@@ -973,82 +976,126 @@ fn cached_share(usage: &Usage) -> Option<f64> {
     (usage.input > 0).then_some(100.0 * usage.cache_read as f64 / usage.input as f64)
 }
 
-/// The live working row, kept inside `width`. Optional details drop whole
-/// (written tokens, reused share, silence warning, stop hint) before the
-/// leading mark is clipped.
-fn working_row(
+/// Text in at most cells display cells, with an ellipsis when cut.
+fn clip_text(text: &str, cells: usize) -> String {
+    if text.width() <= cells {
+        return text.to_string();
+    }
+    if cells == 0 {
+        return String::new();
+    }
+    let mut out = layout::clip(text, cells.saturating_sub(1));
+    out.push('…');
+    out
+}
+
+/// The live working rows, kept inside width. Every live detail stays on
+/// screen: when the details do not fit beside the leading word, they wrap
+/// onto indented continuation rows instead of being dropped. The one-row
+/// decision uses the longest spinner word, so rotating words never reflow
+/// the tail.
+fn working_rows(
     word: &str,
     elapsed: f64,
     written: u64,
     reused: Option<f64>,
     quiet: Option<&str>,
     width: usize,
-) -> Row {
+) -> Vec<Row> {
     let lead = format!("✻ {word}… ");
-    let elapsed = format!("{elapsed:.0}s");
-    let written = (written > 0).then(|| format!("{written} tokens written"));
-    let reused = reused
-        .filter(|share| *share >= 1.0)
-        .map(|share| format!("{share:.0}% reused"));
-    let mut show_written = written.is_some();
-    let mut show_reused = reused.is_some();
-    let mut show_quiet = quiet.is_some();
-    let mut show_stop = true;
-    loop {
-        let mut parts = vec![elapsed.as_str()];
-        if show_written && let Some(written) = written.as_deref() {
-            parts.push(written);
+    let mut details = vec![format!("{elapsed:.0}s")];
+    if written > 0 {
+        details.push(format!("{written} tokens written"));
+    }
+    if let Some(share) = reused.filter(|share| *share >= 1.0) {
+        details.push(format!("{share:.0}% reused"));
+    }
+    if let Some(quiet) = quiet {
+        details.push(quiet.to_string());
+    }
+    details.push("esc to stop".into());
+    let body = format!("({})", details.join(" · "));
+    let longest = crate::SPINNER
+        .iter()
+        .map(|word| word.width())
+        .max()
+        .unwrap_or_else(|| word.width());
+    if (longest + 4).saturating_add(body.width()) <= width {
+        return vec![vec![run(lead, ACCENT), run(body, DIM)]];
+    }
+    let mut rows = vec![vec![run(clip_text(lead.trim_end(), width), ACCENT)]];
+    let indent = "  ";
+    let room = width.saturating_sub(indent.width());
+    let mut line = String::new();
+    for detail in details {
+        if room == 0 {
+            break;
         }
-        if show_reused && let Some(reused) = reused.as_deref() {
-            parts.push(reused);
-        }
-        if show_quiet && let Some(quiet) = quiet {
-            parts.push(quiet);
-        }
-        if show_stop {
-            parts.push("esc to stop");
-        }
-        let body = format!("({})", parts.join(" · "));
-        let row = vec![run(lead.as_str(), ACCENT), run(body, DIM)];
-        if layout::width(&row) <= width {
-            return row;
-        }
-        if show_written {
-            show_written = false;
-        } else if show_reused {
-            show_reused = false;
-        } else if show_quiet {
-            show_quiet = false;
-        } else if show_stop {
-            show_stop = false;
+        let sep = if line.is_empty() { "" } else { " · " };
+        if line.width() + sep.width() + detail.width() <= room {
+            line.push_str(sep);
+            line.push_str(&detail);
         } else {
-            let lead = layout::clip(&lead, width);
-            return if lead.is_empty() {
-                Row::new()
+            if !line.is_empty() {
+                rows.push(vec![run(format!("{indent}{line}"), DIM)]);
+                line.clear();
+            }
+            if detail.width() <= room {
+                line.push_str(&detail);
             } else {
-                vec![run(lead, ACCENT)]
-            };
+                rows.push(vec![run(
+                    format!("{indent}{}", clip_text(&detail, room)),
+                    DIM,
+                )]);
+            }
         }
     }
+    if !line.is_empty() && room > 0 {
+        rows.push(vec![run(format!("{indent}{line}"), DIM)]);
+    }
+    rows
 }
 
-/// The waiting-to-retry row, kept inside `width`: drop the stop hint,
-/// then the elapsed detail, and clip the waiting notice only if it still
-/// does not fit.
-fn waiting_row(waiting: &str, elapsed: f64, width: usize) -> Row {
+/// The waiting-to-retry rows, kept inside width. Like the working rows,
+/// the waiting notice and its elapsed/stop details wrap rather than vanish.
+fn waiting_rows(waiting: &str, elapsed: f64, width: usize) -> Vec<Row> {
     let paint = Paint::fg(NIGHT.code);
-    let full = vec![
-        run(waiting, paint),
-        run(format!("({elapsed:.0}s · esc to stop)"), DIM),
-    ];
-    if layout::width(&full) <= width {
-        return full;
+    let details = [format!("{elapsed:.0}s"), "esc to stop".to_string()];
+    let body = format!("({})", details.join(" · "));
+    if waiting.width() + body.width() <= width {
+        return vec![vec![run(waiting, paint), run(body, DIM)]];
     }
-    let short = vec![run(waiting, paint), run(format!("({elapsed:.0}s)"), DIM)];
-    if layout::width(&short) <= width {
-        return short;
+    let mut rows = vec![vec![run(clip_text(waiting, width), paint)]];
+    let indent = "  ";
+    let room = width.saturating_sub(indent.width());
+    if room == 0 {
+        return rows;
     }
-    layout::slice(&[run(waiting, paint)], 0..width)
+    let mut line = String::new();
+    for detail in details {
+        let sep = if line.is_empty() { "" } else { " · " };
+        if line.width() + sep.width() + detail.width() <= room {
+            line.push_str(sep);
+            line.push_str(&detail);
+        } else {
+            if !line.is_empty() {
+                rows.push(vec![run(format!("{indent}{line}"), DIM)]);
+                line.clear();
+            }
+            if detail.width() <= room {
+                line.push_str(&detail);
+            } else {
+                rows.push(vec![run(
+                    format!("{indent}{}", clip_text(&detail, room)),
+                    DIM,
+                )]);
+            }
+        }
+    }
+    if !line.is_empty() {
+        rows.push(vec![run(format!("{indent}{line}"), DIM)]);
+    }
+    rows
 }
 
 /// A session as the lists show it.
@@ -1910,6 +1957,215 @@ fn parsed_growth(
     }
     let (parsed, _) = parser.finish_and_state();
     (parsed, state, done)
+}
+
+/// One part of the bottom info line, after fitting to its room.
+struct FittedPart {
+    text: String,
+    key: Option<char>,
+}
+
+/// Fit the info row's parts into `room` cells: session is shortened first,
+/// then the model, then the thinking label, and every part keeps at least one
+/// cell. Parts are (text, key) with key s/l/t for the clickable controls.
+fn fit_parts(parts: &[(&str, &str)], room: usize) -> Vec<FittedPart> {
+    let count = parts.len();
+    if count == 0 || room == 0 {
+        return Vec::new();
+    }
+    let separators = 3 * count.saturating_sub(1);
+    let budget = room.saturating_sub(separators);
+    if budget < count {
+        let joined = parts
+            .iter()
+            .map(|(text, _)| *text)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let text = clip_text(&joined, room);
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![FittedPart { text, key: None }]
+        };
+    }
+    let natural: Vec<usize> = parts.iter().map(|(text, _)| text.width()).collect();
+    let mut min: Vec<usize> = parts
+        .iter()
+        .zip(&natural)
+        .map(|((_, key), width)| {
+            let want = match *key {
+                "s" => 6,
+                "l" => 8,
+                "t" => 4,
+                _ => 1,
+            };
+            want.min(*width).max(1)
+        })
+        .collect();
+    while min.iter().sum::<usize>() > budget {
+        let Some((index, _)) = min
+            .iter()
+            .enumerate()
+            .filter(|(_, width)| **width > 1)
+            .max_by_key(|(_, width)| **width)
+        else {
+            break;
+        };
+        min[index] -= 1;
+    }
+    let mut widths = natural;
+    let mut total: usize = widths.iter().sum();
+    // Shorten the flexible fields in order: session, then model, then effort.
+    for index in 0..count {
+        if total <= budget {
+            break;
+        }
+        let cut = (total - budget).min(widths[index].saturating_sub(min[index]));
+        widths[index] -= cut;
+        total -= cut;
+    }
+    while total > budget {
+        let Some((index, _)) = widths
+            .iter()
+            .enumerate()
+            .filter(|(index, width)| **width > min[*index])
+            .max_by_key(|(_, width)| **width)
+        else {
+            break;
+        };
+        widths[index] -= 1;
+        total -= 1;
+    }
+    parts
+        .iter()
+        .zip(&widths)
+        .map(|((text, key), width)| {
+            let clipped = clip_text(text, *width);
+            let key = if clipped.is_empty() {
+                None
+            } else {
+                key.chars().next()
+            };
+            FittedPart { text: clipped, key }
+        })
+        .collect()
+}
+
+/// The session · model · thinking line with its context meter pinned right.
+/// The context meter is never shortened away; the left fields shorten to fit.
+fn info_row(
+    session: &str,
+    model: &str,
+    effort: Option<&str>,
+    context: Option<(f64, usize)>,
+    width: usize,
+) -> (Row, Vec<Zone>) {
+    if width == 0 {
+        return (Row::new(), Vec::new());
+    }
+    let context = context.map(|(share, cols)| {
+        let pct = share * 100.0;
+        let text = if cols >= 72 {
+            format!("context {pct:.0}% used")
+        } else if cols >= 36 {
+            format!("context {pct:.0}%")
+        } else {
+            format!("ctx {pct:.0}%")
+        };
+        let paint = if share >= 0.90 {
+            Paint::fg(NIGHT.error)
+        } else if share >= 0.75 {
+            Paint::fg(NIGHT.code)
+        } else {
+            DIM
+        };
+        (clip_text(&text, width), paint)
+    });
+    let right_width = context.as_ref().map_or(0, |(text, _)| text.width());
+    let gap = usize::from(right_width > 0) * 2;
+    let left_room = width.saturating_sub(right_width + gap);
+    let mut parts: Vec<(&str, &str)> = vec![(session, "s")];
+    if !model.is_empty() {
+        parts.push((model, "l"));
+    }
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+        parts.push((effort, "t"));
+    }
+    let fitted = fit_parts(&parts, left_room);
+    let left_width: usize = fitted.iter().map(|part| part.text.width()).sum::<usize>()
+        + 3 * fitted.len().saturating_sub(1);
+    if fitted.is_empty() || left_room == 0 {
+        let row = context.map_or_else(Vec::new, |(text, paint)| vec![run(text, paint)]);
+        return (layout::slice(&row, 0..width), Vec::new());
+    }
+    let gap = width.saturating_sub(left_width + right_width);
+    let mut row = Vec::new();
+    let mut zones = Vec::new();
+    let mut at = 0;
+    for (index, part) in fitted.iter().enumerate() {
+        if index > 0 {
+            row.push(run(" · ", DIM));
+            at += 3;
+        }
+        let start = at;
+        let part_width = part.text.width();
+        if !part.text.is_empty() {
+            row.push(run(part.text.clone(), DIM));
+            at += part_width;
+            if let Some(key) = part.key {
+                zones.push((
+                    start..start + part_width,
+                    Key::Char(key),
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                ));
+            }
+        }
+    }
+    if let Some((text, paint)) = context {
+        if gap > 0 {
+            row.push(run(" ".repeat(gap), DIM));
+        }
+        row.push(run(text, paint));
+    }
+    (layout::slice(&row, 0..width), zones)
+}
+
+/// The hint row: whole hints only, at most the width; when even the first does
+/// not fit, it is clipped with an ellipsis rather than leaving a blank row.
+fn hint_row(items: &[&str], width: usize) -> (Row, Vec<(Range<usize>, String)>) {
+    let mut row = String::new();
+    let mut items_shown = Vec::new();
+    let mut at = 0;
+    for item in items.iter().filter(|item| !item.is_empty()) {
+        let sep = if row.is_empty() { "" } else { " · " };
+        let need = sep.width() + item.width();
+        if at + need > width {
+            break;
+        }
+        if !sep.is_empty() {
+            row.push_str(sep);
+            at += sep.width();
+        }
+        let start = at;
+        row.push_str(item);
+        at += item.width();
+        items_shown.push((start..at, (*item).to_string()));
+    }
+    if items_shown.is_empty() && width > 0 {
+        if let Some(first) = items.iter().find(|item| !item.is_empty()) {
+            let text = clip_text(first, width);
+            if !text.is_empty() {
+                let end = text.width();
+                items_shown.push((0..end, (*first).to_string()));
+                return (vec![run(text, DIM)], items_shown);
+            }
+        }
+        return (Row::new(), items_shown);
+    }
+    (vec![run(row, DIM)], items_shown)
 }
 
 /// What a click on a screen row does.
@@ -3946,12 +4202,15 @@ impl Chat {
             (true, false) => ("×", Paint::fg(NIGHT.muted)),
             (false, _) => (" ", DIM),
         };
-        vec![
-            run("  ❯ ", DIM),
-            run(body, DIM),
-            run(" ".repeat(fill), DIM),
-            run(format!(" {mark} "), paint),
-        ]
+        layout::slice(
+            &[
+                run("  ❯ ", DIM),
+                run(body, DIM),
+                run(" ".repeat(fill), DIM),
+                run(format!(" {mark} "), paint),
+            ],
+            0..cols,
+        )
     }
 
     /// Steering messages the agent has not read yet, oldest first.
@@ -3976,8 +4235,12 @@ impl Chat {
             .rev()
             .map(|line| {
                 let line = line.rsplit('\r').next().unwrap_or_default();
-                let clipped: String = line.chars().take(width.saturating_sub(2)).collect();
-                vec![run(format!("  {clipped}"), Paint::fg(NIGHT.muted))]
+                if width <= 2 {
+                    Row::new()
+                } else {
+                    let clipped = clip_text(line, width - 2);
+                    vec![run(format!("  {clipped}"), Paint::fg(NIGHT.muted))]
+                }
             })
             .collect()
     }
@@ -7638,7 +7901,9 @@ impl Chat {
         let height = self
             .motions
             .follow(Anim::Input, wanted as f64, Spring::GLIDE);
-        let shown = (height.round() as usize).clamp(1, wanted.max(1));
+        let shown = (height.round() as usize)
+            .clamp(1, wanted.max(1))
+            .min(rows.saturating_sub(3).max(1));
         let max_top = input.len() - shown;
         self.input_top = self
             .input_top
@@ -7657,16 +7922,50 @@ impl Chat {
         let dock_height = self
             .motions
             .follow(Anim::Dock, dock_target as f64, Spring::GLIDE);
-        let dock_shown = (dock_height.round() as usize).min(dock.len());
+        let mut dock_shown = (dock_height.round() as usize).min(dock.len());
         // Attached images wait as one row of chips above the prompt.
-        let chips = self.chips(width);
+        let mut chips = self.chips(width);
         // Steering messages the agent has not read yet: a row each, above the
         // prompt, so what is queued is visible and can be dropped.
         let queued = self.queued();
-        let queued_shown = queued.len().min(QUEUED_ROWS) + usize::from(queued.len() > QUEUED_ROWS);
-        let progress = self.progress_rows(width);
+        let mut queued_rows =
+            queued.len().min(QUEUED_ROWS) + usize::from(queued.len() > QUEUED_ROWS);
+        let mut progress = self.progress_rows(width);
+        // The rule and the two bottom lines are fixed; everything else below
+        // the transcript shares the rest of a short window. Drop the running
+        // call's tail first, then dock rows, then queued rows, so the prompt
+        // and the bottom lines always stay on screen.
+        let budget = rows.saturating_sub(3 + shown);
+        let mut extra = progress.len() + dock_shown + queued_rows + usize::from(chips.is_some());
+        while extra > budget {
+            if !progress.is_empty() {
+                // Keep the newest lines of the running call's tail.
+                progress.remove(0);
+                extra -= 1;
+            } else if dock_shown > 0 {
+                dock_shown -= 1;
+                extra -= 1;
+            } else if queued_rows > 0 {
+                queued_rows -= 1;
+                extra -= 1;
+            } else if chips.is_some() {
+                chips = None;
+                extra -= 1;
+            } else {
+                break;
+            }
+        }
+        let queued_visible = if queued_rows == 0 {
+            0
+        } else if queued_rows >= queued.len() {
+            queued.len()
+        } else {
+            queued_rows - 1
+        };
+        let queued_more = queued.len() > queued_visible;
+        let queued_shown = queued_visible + usize::from(queued_more);
         let viewport = rows.saturating_sub(
-            2 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown + progress.len(),
+            3 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown + progress.len(),
         );
 
         // An empty session: its welcome, as rows (the window draws its own
@@ -7742,7 +8041,7 @@ impl Chat {
                 tail.rows.push(Row::new());
             }
         }
-        let mut spinning = false;
+        let mut spinner_in_tail = None;
         if let Some(elapsed) = self.clock.running_secs()
             && viewed == self.live_doc
         {
@@ -7755,14 +8054,15 @@ impl Chat {
                 (left > 0.0).then(|| format!("↻ {why} in {left:.0}s "))
             });
             match waiting {
-                Some(waiting) => tail.rows.push(waiting_row(&waiting, elapsed, width)),
+                Some(waiting) => tail.rows.extend(waiting_rows(&waiting, elapsed, width)),
                 None => {
                     // Long silence from the provider: say so, and which try
                     // this is, instead of looking hung.
                     let quiet = self.last_data.elapsed().as_secs();
                     let quiet = (quiet >= 15)
                         .then(|| format!("no data {quiet}s · try {}", self.attempt_no.max(1)));
-                    tail.rows.push(working_row(
+                    spinner_in_tail = Some(tail.rows.len());
+                    tail.rows.extend(working_rows(
                         word,
                         elapsed,
                         self.usage.output,
@@ -7770,12 +8070,11 @@ impl Chat {
                         quiet.as_deref(),
                         width,
                     ));
-                    spinning = true;
                 }
             }
         }
         let gap = usize::from(stored > 0 && !tail.rows.is_empty());
-        let spinner = spinning.then(|| stored + gap + tail.rows.len() - 1);
+        let spinner = spinner_in_tail.map(|at| stored + gap + at);
         // The window (as zeron): the newest prompt sits at the top of the
         // view with room below for its answer, which fills that room as it
         // streams. Blank rows after the content make the room; they shrink
@@ -8125,16 +8424,16 @@ impl Chat {
         let rule = screen.len();
         screen.push(vec![run("─".repeat(cols), Paint::fg(NIGHT.faint))]);
         hits.push(None);
-        for text in queued.iter().take(QUEUED_ROWS) {
+        for text in queued.iter().take(queued_visible) {
             let row = screen.len();
             let hovered = self.hovered == Some(row);
             screen.push(self.queued_row(text, cols, hovered, hovered && self.crossed()));
             hits.push(Some(Hit::Unqueue(text.clone())));
         }
-        if queued.len() > QUEUED_ROWS {
-            let more = queued.len() - QUEUED_ROWS;
+        if queued_more {
+            let more = queued.len() - queued_visible;
             screen.push(vec![run(
-                format!("  … {more} more queued"),
+                clip_text(&format!("  … {more} more queued"), cols),
                 Paint::fg(NIGHT.muted),
             )]);
             hits.push(None);
@@ -8157,7 +8456,7 @@ impl Chat {
             screen.push(row.row);
         }
         let composer = composer_at..screen.len();
-        let (status, zones) = self.status(cols, cache.has_code, &view);
+        let (info, info_zones, status, zones) = self.bottom(cols, &view);
         cache.laid.rows.truncate(stored_rows);
         // Each visible message's clock, in screen rows: drawn into the free
         // space left of the column once the frame is centered.
@@ -8182,7 +8481,27 @@ impl Chat {
             cache.laid = full;
         }
         self.cache = Some(cache);
-        // The status control under the pointer lights up.
+        // The bottom controls under the pointer light up.
+        let mut info = info;
+        if self.mouse
+            && self.pointer == Some(screen.len())
+            && let Some((range, ..)) = info_zones
+                .iter()
+                .find(|(range, ..)| range.contains(&self.pointer_col))
+        {
+            layout::paint_cols(
+                &mut info,
+                range.clone(),
+                Paint {
+                    underline: true,
+                    hover: true,
+                    ..TEXT
+                },
+            );
+        }
+        hits.push(self.mouse.then_some(Hit::Zones(info_zones)));
+        let info_at = screen.len();
+        screen.push(info);
         let mut status = status;
         if self.mouse
             && self.pointer == Some(screen.len())
@@ -8274,6 +8593,7 @@ impl Chat {
             rule,
             chips: chips_at,
             composer,
+            info: info_at,
             status: status_at,
             content: whole_fade as f32,
             column: 0..cols,
@@ -8966,76 +9286,66 @@ impl Chat {
         Some(popup)
     }
 
-    /// The status row and its click zones: each hint presses its key, the
-    /// session name opens the picker.
-    fn status(
+    /// The two bottom rows and their click zones: an always-visible
+    /// session/model/thinking/context line, then the hint or notice row.
+    /// Each fits cols by shortening its flexible fields, never by dropping
+    /// the context meter or a notice.
+    fn bottom(
         &mut self,
         cols: usize,
-        has_code: bool,
         view: &shroom_core::View,
-    ) -> (Row, Vec<Zone>) {
+    ) -> (Row, Vec<Zone>, Row, Vec<Zone>) {
         let typing = match self.mode {
             Mode::Picker => self.picker.query_typed(),
             Mode::Chat => !self.editor.is_empty(),
         };
-        let session = view.rows.iter().find(|row| row.selected).map_or_else(
-            || "no session".to_string(),
-            |row| short_title(&row.text, 32),
-        );
-        let session = session.as_str();
-        // Narrow screens keep the key hints; the model name goes first.
-        let (name, effort) = if cols >= 72 {
-            let name = match self.settings.model.split_once('|') {
-                Some((_, id)) => id,
-                None => self.settings.model.rsplit('/').next().unwrap_or_default(),
-            };
-            let effort = self
-                .effort()
-                .map(|e| format!("{} thinking", e.label()))
-                .unwrap_or_default();
-            (name.to_string(), effort)
-        } else {
-            (String::new(), String::new())
+        let selected = view.rows.iter().find(|row| row.selected);
+        let session = selected.map_or_else(|| "no session".to_string(), |row| row.text.clone());
+        let model = match self.settings.model.split_once('|') {
+            Some((_, id)) => id.to_string(),
+            None => self
+                .settings
+                .model
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
         };
-        let model = match (name.is_empty(), effort.is_empty()) {
-            (true, _) => String::new(),
-            (false, true) => format!(" · {name}"),
-            (false, false) => format!(" · {name} · {effort}"),
-        };
-        // Elapsed time only while answering; the spinner row shows it too,
-        // so the bar stays short.
-        let clock = String::new();
-        let viewed = view.rows.iter().find(|row| row.selected).map(|row| row.id);
-        // The meter counts to a new value instead of jumping.
-        let context = match viewed.and_then(|doc| self.context.get(&doc).copied()) {
-            Some(share) => {
-                let shown = self.motions.follow(Anim::Context, share, Spring::COUNT);
-                format!(" · context {:.0}% used", shown * 100.0)
+        let effort = self.effort().map(|effort| {
+            if cols >= 64 {
+                format!("{} thinking", effort.label())
+            } else {
+                effort.label().to_string()
             }
-            None => String::new(),
-        };
-        let info = format!("{session}{model}{context}{clock}");
+        });
+        let viewed = selected.map(|row| row.id);
+        let context = viewed
+            .and_then(|doc| self.context.get(&doc).copied())
+            .map(|share| {
+                let share = self.motions.follow(Anim::Context, share, Spring::COUNT);
+                (share, cols)
+            });
+        let (info, info_zones) = info_row(&session, &model, effort.as_deref(), context, cols);
         // A new notice fades in where the hints were.
         if self.notice != self.seen_notice {
             self.seen_notice = self.notice.clone();
             self.motions.enter(Anim::Notice, 0.0, 1.0, Ease::FADE_QUICK);
         }
-        let (row, items, right) = if let Some(notice) = self.notice.clone() {
+        let (hints_row, hint_items) = if let Some(notice) = self.notice.clone() {
             let paint = if notice.starts_with('✓') {
                 ACCENT
             } else {
                 Paint::fg(NIGHT.code)
             };
-            let (mut row, items, right) = layout::status_row(&notice, paint, &info, cols);
+            let mut row = vec![run(clip_text(&notice, cols), paint)];
             let t = self.motions.value(&Anim::Notice).unwrap_or(1.0);
             if let Some(first) = row.first_mut() {
                 motion::fade(std::slice::from_mut(first), NIGHT.bg, t);
             }
-            (row, items, right)
+            (row, Vec::new())
         } else {
             // Only what matters now: the situational hint first, then the
             // mode's keys, at most HINTS in all.
-            let viewed = view.rows.iter().find(|row| row.selected).map(|row| row.id);
             let chat = self.mode == Mode::Chat;
             let mut items: Vec<&str> = Vec::new();
             let picker = self.mode == Mode::Picker;
@@ -9125,44 +9435,13 @@ impl Chat {
                 items.extend(hints(self.mode, typing, self.clock.generating()).split(" · "));
             }
             items.truncate(HINTS);
-            let _ = has_code;
-            layout::status_row(&items.join(" · "), DIM, &info, cols)
+            hint_row(&items, cols)
         };
-        let mut zones: Vec<Zone> = items
+        let zones: Vec<Zone> = hint_items
             .into_iter()
             .filter_map(|(range, item)| binding(&item).map(|(key, mods)| (range, key, mods)))
             .collect();
-        let ctrl = Mods {
-            ctrl: true,
-            ..Mods::default()
-        };
-        // The right side is three controls: the session (ctrl+s), the model
-        // (ctrl+l) and its thinking level (ctrl+t). The context meter only
-        // reads out.
-        let mut at = right.start;
-        let mut part = |width: usize, gap: usize| {
-            let start = (at + gap).min(right.end);
-            let end = (start + width).min(right.end);
-            at = end;
-            start..end
-        };
-        let parts = [
-            (part(session.width(), 0), Key::Char('s')),
-            (
-                part(name.width(), 3 * usize::from(!name.is_empty())),
-                Key::Char('l'),
-            ),
-            (
-                part(effort.width(), 3 * usize::from(!effort.is_empty())),
-                Key::Char('t'),
-            ),
-        ];
-        for (range, key) in parts {
-            if !range.is_empty() {
-                zones.push((range, key, ctrl));
-            }
-        }
-        (row, zones)
+        (info, info_zones, hints_row, zones)
     }
 }
 
@@ -11090,7 +11369,7 @@ mod motion_tests {
         chat.agent_event(changed("a2", Status::Running));
         let frames = settle(&mut chat, &mut t, 60);
         let docked = frames.last().unwrap();
-        let dock_rows = ROWS - 2 - docked.viewport - 1;
+        let dock_rows = ROWS - 3 - docked.viewport - 1;
         assert_eq!(dock_rows, 5, "air + two agents, two rows each");
         let transcript = text(docked)[..docked.viewport].to_vec();
         let dock = text(docked)[docked.viewport + 1..docked.viewport + 5].to_vec();
@@ -11129,7 +11408,7 @@ mod motion_tests {
         chat.agent_event(changed("a1", Status::Idle));
         let frames = settle(&mut chat, &mut t, 60);
         let after = frames.last().unwrap();
-        assert_eq!(ROWS - 2 - after.viewport - 1, 3, "air + one agent left");
+        assert_eq!(ROWS - 3 - after.viewport - 1, 3, "air + one agent left");
         let all = text(after).join("\n");
         assert!(
             all.contains("▸ Title of a1") && all.contains("1 agent"),
@@ -12228,8 +12507,8 @@ mod motion_tests {
             let frame = chat.frame_at(COLS, ROWS, t);
             let status: String = frame
                 .rows
-                .last()
-                .unwrap()
+                .get(frame.info)
+                .expect("the info row")
                 .iter()
                 .map(|r| r.text.as_str())
                 .collect();
@@ -12305,7 +12584,7 @@ mod motion_tests {
 
     #[test]
     fn the_spinner_line_stays_inside_the_column() {
-        use super::{AgentUpdate, COLUMN, waiting_row, working_row};
+        use super::{AgentUpdate, COLUMN, waiting_rows, working_rows};
         use shroom_harness::ai::Usage;
         let (mut chat, dir) = chat();
         let doc = chat.client.app().selected().unwrap().id;
@@ -12337,12 +12616,26 @@ mod motion_tests {
         }
         let frame = chat.frame_at(40, 40, t + FRAME);
         let at = frame.busy.unwrap();
-        let line: String = frame.rows[at].iter().map(|run| run.text.as_str()).collect();
-        assert!(line.contains("esc to stop"), "{line:?}");
-        assert!(!line.contains("reused"), "{line:?}");
-        assert!(!line.contains("tokens written"), "{line:?}");
+        let tail: String = frame.rows[at..]
+            .iter()
+            .take_while(|row| {
+                let line: String = row.iter().map(|run| run.text.as_str()).collect();
+                line.starts_with("✻ ") || line.starts_with("  ")
+            })
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for want in [
+            "esc to stop",
+            "reused",
+            "tokens written",
+            "no data 30s",
+            "try 2",
+        ] {
+            assert!(tail.contains(want), "{want:?} missing from {tail:?}");
+        }
         for word in crate::SPINNER {
-            let row = working_row(
+            let rows = working_rows(
                 word,
                 123.0,
                 123456,
@@ -12350,10 +12643,98 @@ mod motion_tests {
                 Some("no data 30s · try 2"),
                 20,
             );
-            assert!(crate::layout::width(&row) <= 20, "{word}: {row:?}");
+            assert!(!rows.is_empty(), "{word}");
+            for row in rows {
+                assert!(crate::layout::width(&row) <= 20, "{word}: {row:?}");
+            }
         }
-        let retry = waiting_row("↻ rate limited · retry 1/3 in 5s ", 12.0, 24);
-        assert!(crate::layout::width(&retry) <= 24, "{retry:?}");
+        for row in waiting_rows("↻ rate limited · retry 1/3 in 5s ", 12.0, 24) {
+            assert!(crate::layout::width(&row) <= 24, "{row:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_bottom_section_keeps_its_data_and_fits() {
+        use super::{AgentUpdate, COLUMN};
+        use shroom_harness::ai::Usage;
+        let (mut chat, dir) = chat();
+        chat.dispatch(Action::Append("hello\n".into()));
+        chat.paste("one\ntwo\nthree\nfour\nfive");
+        let doc = chat.client.app().selected().unwrap().id;
+        let levels = chat.effort_levels();
+        chat.set_effort_at(levels.len().saturating_sub(1));
+        chat.context.insert(doc, 0.84);
+        chat.live_doc = Some(doc);
+        chat.clock.start();
+        chat.apply(AgentUpdate::Usage(Usage {
+            input: 1_000,
+            output: 12_345,
+            cache_read: 800,
+            cache_write: 0,
+        }));
+        chat.last_data = Instant::now() - std::time::Duration::from_secs(20);
+        chat.attempt_no = 2;
+        let t = Instant::now();
+        for (window, rows) in [
+            (100, 24),
+            (80, 24),
+            (60, 16),
+            (48, 12),
+            (40, 12),
+            (30, 10),
+            (20, 10),
+        ] {
+            let frame = chat.frame_at(window, rows, t + FRAME);
+            assert_eq!(frame.rows.len(), rows, "{window}x{rows}");
+            for row in &frame.rows {
+                assert!(
+                    crate::layout::width(row) <= window,
+                    "{window}x{rows}: {row:?}"
+                );
+            }
+            let info: String = frame.rows[frame.info]
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            assert!(info.contains('%'), "{window}: no context in {info:?}");
+            if window >= 30 {
+                assert!(
+                    info.matches(" · ").count() >= 2,
+                    "{window}: session, model and thinking all shown: {info:?}"
+                );
+            }
+            if window >= 48 {
+                assert!(info.contains("untitled-1"), "{window}: {info:?}");
+                assert!(info.contains("deepseek-flash"), "{window}: {info:?}");
+                assert!(
+                    info.contains("thinking") || info.contains("max"),
+                    "{window}: thinking level shown: {info:?}"
+                );
+                assert!(info.contains("context 84%"), "{window}: {info:?}");
+                let at = frame.busy.expect("the spinner lead is visible");
+                let tail: String = frame.rows[at..frame.viewport]
+                    .iter()
+                    .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for want in [
+                    "tokens written",
+                    "reused",
+                    "no data 20s",
+                    "try 2",
+                    "esc to stop",
+                ] {
+                    assert!(
+                        tail.contains(want),
+                        "{window}: {want:?} missing from {tail:?}"
+                    );
+                }
+            }
+            // The hint/notice line is always on screen, last.
+            assert!(frame.status + 1 == rows, "{window}x{rows}");
+            let _ = COLUMN;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12367,7 +12748,7 @@ mod motion_tests {
         for _ in 0..30 {
             t += FRAME;
             let frame = chat.frame_at(COLS, ROWS, t);
-            heights.push(ROWS - 2 - frame.viewport);
+            heights.push(ROWS - 3 - frame.viewport);
         }
         assert_eq!(heights[0], 1, "starts at its old height: {heights:?}");
         assert!(
@@ -14120,9 +14501,9 @@ mod ux_tests {
         let (mut chat, dir) = chat();
         chat.dispatch(Action::Append("hello\n".into()));
         let frame = chat.frame(100, 24);
-        let line = text(&frame.rows[frame.status]);
-        let Some(Some(Hit::Zones(zones))) = chat.hits.get(frame.status).cloned() else {
-            panic!("the status row has zones: {line:?}");
+        let line = text(&frame.rows[frame.info]);
+        let Some(Some(Hit::Zones(zones))) = chat.hits.get(frame.info).cloned() else {
+            panic!("the info row has zones: {line:?}");
         };
         // The right side's, after any hint with the same key.
         let zone = |want: char| {
