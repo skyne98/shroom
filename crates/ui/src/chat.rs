@@ -1340,8 +1340,10 @@ fn save_key(app: &shroom_mesh::AppStore, name: &str, value: &str) -> Result<(), 
     Ok(())
 }
 
-/// One-time import of legacy app files into Mycelium state, removing the
-/// old files once imported. Existing Mycelium values win.
+/// One-time import of legacy app files into Mycelium state, removing each
+/// old file only after its value is durably saved. Existing Mycelium values
+/// win. Legacy `images/` stay on disk (old transcripts point at them) and
+/// the old global `sessions/` logs are left alone: nothing reads them.
 fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
     let _ = std::fs::remove_file(dir.join("mesh.json"));
     let import_text = |file: &str, key: &str| {
@@ -1349,22 +1351,25 @@ fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        if app.get(key).is_none() {
-            app.set(key, &text);
+        if app.get(key).is_none() && app.set_checked(key, &text).is_err() {
+            return; // keep the file for the next start
         }
         let _ = std::fs::remove_file(&path);
     };
     if let Ok(text) = std::fs::read_to_string(dir.join("keys.env")) {
-        if app.get("keys").is_none() {
+        let mut saved = app.get("keys").is_some();
+        if !saved {
             let mut keys = HashMap::new();
             for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
                 keys.insert(name.trim().to_string(), value.trim().to_string());
             }
             if let Ok(json) = serde_json::to_string(&keys) {
-                app.set("keys", &json);
+                saved = app.set_checked("keys", &json).is_ok();
             }
         }
-        let _ = std::fs::remove_file(dir.join("keys.env"));
+        if saved {
+            let _ = std::fs::remove_file(dir.join("keys.env"));
+        }
     }
     import_text("settings.json", "settings");
     import_text("limits.json", "limits");
@@ -1384,10 +1389,12 @@ fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
             };
             if path.is_file() && name.ends_with(".wasm") {
                 let key = format!("ext/{name}");
-                if app.get_bytes(&key).is_none()
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    app.set_bytes(&key, &bytes);
+                let saved = app.get_bytes(&key).is_some()
+                    || std::fs::read(&path)
+                        .ok()
+                        .is_some_and(|bytes| app.set_bytes_checked(&key, &bytes).is_ok());
+                if saved {
+                    let _ = std::fs::remove_file(&path);
                 }
             } else if name == "state" && path.is_dir() {
                 if let Ok(states) = std::fs::read_dir(&path) {
@@ -1397,61 +1404,61 @@ fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
                             continue;
                         };
                         let key = format!("ext-state/{stem}");
-                        if app.get(&key).is_none()
-                            && let Ok(text) = std::fs::read_to_string(&file)
-                        {
-                            app.set(&key, &text);
+                        let saved = app.get(&key).is_some()
+                            || std::fs::read_to_string(&file)
+                                .ok()
+                                .is_some_and(|text| app.set_checked(&key, &text).is_ok());
+                        if saved {
+                            let _ = std::fs::remove_file(&file);
                         }
                     }
                 }
+                let _ = std::fs::remove_dir(&path);
             }
         }
-        let _ = std::fs::remove_dir_all(&extensions);
-    }
-
-    let images = dir.join("images");
-    if let Ok(entries) = std::fs::read_dir(&images) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let key = format!("image/{name}");
-            if app.get_bytes(&key).is_none()
-                && let Ok(bytes) = std::fs::read(&path)
-            {
-                app.set_bytes(&key, &bytes);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&images);
-    }
-
-    let sessions = dir.join("sessions");
-    if let Ok(entries) = std::fs::read_dir(&sessions) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let key = format!("legacy-session/{name}");
-            if app.get_bytes(&key).is_none()
-                && let Ok(bytes) = std::fs::read(&path)
-            {
-                app.set_bytes(&key, &bytes);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&sessions);
+        let _ = std::fs::remove_dir(&extensions);
     }
 }
 
-/// Import legacy file-backed subagents into app state, then remove the old
-/// directory once copied.
+/// Older builds copied every `images/` file into the app map, where each
+/// write rewrote a whole-document snapshot (hundreds of MB). Put back any
+/// missing file under `images/`, drop those keys in one edit, and compact
+/// the map's history away.
+fn release_state_images(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
+    let keys = app.keys_with_prefix("image/").unwrap_or_default();
+    if keys.is_empty() {
+        return;
+    }
+    let images = dir.join("images");
+    let mut removable = Vec::new();
+    for key in &keys {
+        let Some(name) = key.strip_prefix("image/") else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            continue;
+        }
+        let path = images.join(name);
+        if !path.exists() {
+            let Some(bytes) = app.get_bytes(key) else {
+                continue;
+            };
+            if std::fs::create_dir_all(&images).is_err() || std::fs::write(&path, bytes).is_err() {
+                continue;
+            }
+        }
+        removable.push(key.clone());
+    }
+    if removable.is_empty() {
+        return;
+    }
+    if app.remove_many(&removable).is_ok() {
+        let _ = app.compact();
+    }
+}
+
+/// Import legacy file-backed subagents into app state, removing each file
+/// once its value is saved.
 fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
     let agents = project.join("agents");
     let Ok(scopes) = std::fs::read_dir(&agents) else {
@@ -1476,50 +1483,18 @@ fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                app.set(&format!("agent/{scope}/{id}"), &text);
+            let key = format!("agent/{scope}/{id}");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if app.get(&key).is_none() && app.set_checked(&key, &text).is_err() {
+                continue;
             }
+            let _ = std::fs::remove_file(&path);
         }
+        let _ = std::fs::remove_dir(&scope_path);
     }
-    let _ = std::fs::remove_dir_all(&agents);
-}
-
-/// Put every persisted image in this app's state into the process cache.
-fn preload_images(app: &shroom_mesh::AppStore) {
-    for key in app.keys_with_prefix("image/").unwrap_or_default() {
-        if let Some(name) = key.strip_prefix("image/")
-            && let Some(bytes) = app.get_bytes(&key)
-        {
-            shroom_harness::ai::image::remember(name, &bytes);
-        }
-    }
-}
-
-/// Store an image's prepared bytes (and its saved original) in this app's
-/// Mycelium state, so other devices receive it over the mesh.
-fn persist_image(app: &shroom_mesh::AppStore, image: &shroom_harness::ai::Image) {
-    use base64::Engine;
-    if let Some(data) = &image.data
-        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
-        && let Some(name) = image
-            .path
-            .to_string_lossy()
-            .strip_prefix("mycelium://image/")
-            .map(str::to_string)
-    {
-        app.set_bytes(&format!("image/{name}"), &bytes);
-        shroom_harness::ai::image::remember(&name, &bytes);
-    }
-    if let Some(file) = &image.file
-        && let Some(name) = file
-            .to_string_lossy()
-            .strip_prefix("mycelium://image/")
-            .map(str::to_string)
-        && let Some(bytes) = shroom_harness::ai::image::load_bytes(file)
-    {
-        app.set_bytes(&format!("image/{name}"), &bytes);
-        shroom_harness::ai::image::remember(&name, &bytes);
-    }
+    let _ = std::fs::remove_dir(&agents);
 }
 
 /// Build the extension host from Mycelium state (wasm under `ext/<id>.wasm`,
@@ -2929,6 +2904,7 @@ impl Chat {
             }
         }
         let app = local.app();
+        release_state_images(&app, &dir);
         migrate_app_files(&app, &dir);
         migrate_agents(&app, &project);
         if let Err(err) = shroom_mesh::migrate_project(&local, &project) {
@@ -2948,8 +2924,6 @@ impl Chat {
                 move |text| claude_save.set_checked("claude", text).map(|_| ()),
             );
         }
-        shroom_harness::ai::image::set_memory_store();
-        preload_images(&app);
         load_keys(&app);
         let settings = Settings::load(&app);
         let limits = app
@@ -2965,11 +2939,7 @@ impl Chat {
         let (prepare_tx, preparing) = mpsc::channel();
         let mut chat = Self {
             client,
-            worker: Worker::spawn(
-                compactor.clone(),
-                app.clone(),
-                dir.join("mycelium").join("images"),
-            ),
+            worker: Worker::spawn(compactor.clone(), app.clone(), dir.join("images")),
             compactor,
             context: HashMap::new(),
             steer: None,
@@ -3266,7 +3236,6 @@ impl Chat {
     fn prepared(&mut self, number: usize, prepared: Result<shroom_harness::ai::Image, String>) {
         match prepared {
             Ok(image) => {
-                persist_image(&self.app, &image);
                 self.attached.push((number, image));
             }
             Err(why) => {
@@ -3359,7 +3328,7 @@ impl Chat {
     }
 
     fn image_store(&self) -> PathBuf {
-        self.data_dir.join("mycelium").join("images")
+        self.data_dir.join("images")
     }
 
     /// `▣ shot.png 1280×720   ▣ mock.jpg 900×600   ◌ preparing…` or None.
@@ -4342,12 +4311,7 @@ impl Chat {
                 .live
                 .push(Segment::User(text, std::time::SystemTime::now())),
             AgentUpdate::Job(text) => self.live.push(job_segment(&text)),
-            AgentUpdate::Shown(images) => {
-                for image in &images {
-                    persist_image(&self.app, image);
-                }
-                self.live.push(Segment::Images(images));
-            }
+            AgentUpdate::Shown(images) => self.live.push(Segment::Images(images)),
             AgentUpdate::Compacting => self.live.push(Segment::Note {
                 title: COMPACTING.into(),
                 summary: "summarizing".into(),
@@ -7858,10 +7822,7 @@ impl Chat {
         let (prompt, mut images) = self.placed_prompt(&prompt);
         for path in mentioned_images(&prompt, &self.cwd()) {
             match shroom_harness::ai::image::prepare_file(&path, &self.image_store()) {
-                Ok(image) => {
-                    persist_image(&self.app, &image);
-                    images.push(image);
-                }
+                Ok(image) => images.push(image),
                 Err(why) => {
                     self.notice = Some(format!("can't attach {}: {why}", path.display()));
                     return;
@@ -10000,6 +9961,33 @@ fn spawn_writer(
 #[cfg(test)]
 mod tests {
     use super::{Key, Mods, binding, history};
+
+    #[test]
+    fn legacy_files_are_kept_until_saved_and_bulk_dirs_stay() {
+        let dir = std::env::temp_dir().join(format!("shroom-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::write(dir.join("images/old.png"), b"png").unwrap();
+        std::fs::write(dir.join("sessions/a.jsonl"), b"log").unwrap();
+        std::fs::write(dir.join("settings.json"), b"{\"a\":1}").unwrap();
+        let local = shroom_mesh::Local::open(dir.join("mycelium")).unwrap();
+        let app = local.app();
+        // An image that only exists in app state is put back before its key goes.
+        app.set_bytes("image/only.png", b"bytes");
+        super::release_state_images(&app, &dir);
+        assert_eq!(
+            std::fs::read(dir.join("images/only.png")).unwrap(),
+            b"bytes"
+        );
+        assert!(app.keys_with_prefix("image/").unwrap().is_empty());
+        super::migrate_app_files(&app, &dir);
+        assert!(dir.join("images/old.png").exists(), "images stay");
+        assert!(dir.join("sessions/a.jsonl").exists(), "legacy sessions stay");
+        assert!(!dir.join("settings.json").exists(), "saved file removed");
+        assert_eq!(app.get("settings").as_deref(), Some("{\"a\":1}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_writer_lands_the_last_text_and_waits_when_asked() {
@@ -14794,16 +14782,15 @@ mod image_tests {
         let file = pasted
             .file
             .clone()
-            .expect("a pasted image is kept in Mycelium state");
-        let file_text = file.to_string_lossy().into_owned();
-        let name = file_text
-            .strip_prefix("mycelium://image/")
-            .unwrap_or_else(|| panic!("{}", file.display()))
-            .to_string();
+            .expect("a pasted image is kept in the image store");
         assert_eq!(
-            chat.app.get_bytes(&format!("image/{name}")).as_deref(),
-            Some(std::fs::read(&png).unwrap().as_slice()),
-            "the original is in the app's shared state"
+            std::fs::read(&file).unwrap(),
+            std::fs::read(&png).unwrap(),
+            "the original is saved as a file"
+        );
+        assert!(
+            chat.app.keys_with_prefix("image/").unwrap().is_empty(),
+            "not in the app map"
         );
         assert!(
             pasted
@@ -15397,7 +15384,7 @@ mod workdir {
     /// Everything the app keeps is shared over the mesh: settings, keys,
     /// every session, each session's model pick, plugin wasm and images.
     #[test]
-    fn app_state_extensions_images_and_all_sessions_follow_the_mesh() {
+    fn app_state_extensions_and_all_sessions_follow_the_mesh() {
         let root = std::env::temp_dir().join(format!("shroom-mesh-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (here, there) = (root.join("here"), root.join("there"));
@@ -15482,7 +15469,7 @@ mod workdir {
             "extension state follows"
         );
 
-        // Images: bytes land in the other app's shared state.
+        // Images stay files under the app's images dir, not in shared state.
         let mut png = Vec::new();
         ::image::DynamicImage::ImageRgb8(::image::RgbImage::from_pixel(
             4,
@@ -15494,21 +15481,13 @@ mod workdir {
             ::image::ImageFormat::Png,
         )
         .unwrap();
-        a.attach_image(png, "clipboard");
+        a.attach_image(png.clone(), "clipboard");
         a.settle_attachments(std::time::Duration::from_secs(5));
-        let key = a
-            .app
-            .keys_with_prefix("image/")
-            .unwrap()
-            .into_iter()
-            .next()
-            .expect("the sender stored the image");
-        let bytes = a.app.get_bytes(&key).unwrap();
+        let file = a.attachments()[0].file.clone().expect("original saved");
+        assert_eq!(std::fs::read(&file).unwrap(), png);
         assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.app.get_bytes(&key).as_deref() == Some(bytes.as_slice())
-            }),
-            "the image follows"
+            a.app.keys_with_prefix("image/").unwrap().is_empty(),
+            "images stay out of the shared app map"
         );
 
         let _ = std::fs::remove_dir_all(root);

@@ -31,6 +31,15 @@ enum Job {
         key: String,
         reply: Sender<Result<(), String>>,
     },
+    RemoveMany {
+        map: String,
+        keys: Vec<String>,
+        reply: Sender<Result<(), String>>,
+    },
+    Compact {
+        map: String,
+        reply: Sender<Result<(), String>>,
+    },
     Entries {
         map: String,
         reply: Sender<Result<Vec<(String, String)>, String>>,
@@ -126,6 +135,19 @@ impl Local {
                             Job::Remove { map, key, reply } => {
                                 let m = db.map::<String, String>(&map);
                                 let result = m.remove(&key).await.map_err(|e| e.to_string());
+                                let _ = reply.send(result);
+                            }
+                            Job::RemoveMany { map, keys, reply } => {
+                                let m = db.map::<String, String>(&map);
+                                let result = m
+                                    .remove_many(&keys)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = reply.send(result);
+                            }
+                            Job::Compact { map, reply } => {
+                                let m = db.map::<String, String>(&map);
+                                let result = m.compact().await.map_err(|e| e.to_string());
                                 let _ = reply.send(result);
                             }
                             Job::Entries { map, reply } => {
@@ -524,6 +546,42 @@ impl AppStore {
         use base64::Engine;
         let text = base64::engine::general_purpose::STANDARD.encode(bytes);
         self.set(key, &text)
+    }
+
+    pub fn set_bytes_checked(&self, key: &str, bytes: &[u8]) -> Result<String, String> {
+        use base64::Engine;
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        self.set_checked(key, &text)
+    }
+
+    /// Remove several keys in one edit and one flush to disk.
+    pub fn remove_many(&self, keys: &[String]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::RemoveMany {
+                map: APP_MAP.to_string(),
+                keys: keys.to_vec(),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())??;
+        Ok(())
+    }
+
+    /// Drop deleted values from the app map's history.
+    pub fn compact(&self) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Compact {
+                map: APP_MAP.to_string(),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())??;
+        Ok(())
     }
 
     /// Visible entries (tombstones omitted), sorted by key.
