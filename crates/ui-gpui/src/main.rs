@@ -1978,7 +1978,11 @@ fn chat_body(
     });
     let field = m3_text_field::TextField::new(COMPOSER, "Message")
         .multiline()
-        .placeholder(shroom_ui::chat::PLACEHOLDER)
+        .placeholder(if generating {
+            shroom_ui::chat::STEER_PLACEHOLDER
+        } else {
+            shroom_ui::chat::PLACEHOLDER
+        })
         .leading(attach)
         .trailing(send_button(generating, can_send, ui, cx))
         .rows(input_rows)

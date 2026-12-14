@@ -2302,13 +2302,18 @@ fn info_row(
     }
     for (index, part) in fitted.iter().enumerate() {
         if index > 0 {
-            row.push(run(" · ", DIM));
+            row.push(run(" · ", Paint::fg(NIGHT.muted)));
             at += 3;
         }
         let start = at;
         let part_width = part.text.width();
         if !part.text.is_empty() {
-            row.push(run(part.text.clone(), DIM));
+            let paint = if part.key == Some('s') {
+                Paint::fg(NIGHT.dim).bold()
+            } else {
+                Paint::fg(NIGHT.muted)
+            };
+            row.push(run(part.text.clone(), paint));
             at += part_width;
             if let Some(key) = part.key {
                 zones.push((
@@ -2324,7 +2329,7 @@ fn info_row(
     }
     if let Some((text, paint)) = context {
         if left_width > 0 {
-            row.push(run(" · ", DIM));
+            row.push(run(" · ", Paint::fg(NIGHT.muted)));
         }
         row.push(run(text, paint));
     }
@@ -2334,8 +2339,9 @@ fn info_row(
 
 /// The hint row: whole hints only, at most the width; when even the first does
 /// not fit, it is clipped with an ellipsis rather than leaving a blank row.
+/// Key chords are brighter than their actions, so the row scans by keys.
 fn hint_row(items: &[&str], width: usize) -> (Row, Vec<(Range<usize>, String)>) {
-    let mut row = String::new();
+    let mut row: Row = Vec::new();
     let mut items_shown = Vec::new();
     let mut at = 0;
     for item in items.iter().filter(|item| !item.is_empty()) {
@@ -2345,11 +2351,11 @@ fn hint_row(items: &[&str], width: usize) -> (Row, Vec<(Range<usize>, String)>) 
             break;
         }
         if !sep.is_empty() {
-            row.push_str(sep);
+            row.push(run(sep, Paint::fg(NIGHT.muted)));
             at += sep.width();
         }
         let start = at;
-        row.push_str(item);
+        row.extend(hint_words(item));
         at += item.width();
         items_shown.push((start..at, (*item).to_string()));
     }
@@ -2359,12 +2365,52 @@ fn hint_row(items: &[&str], width: usize) -> (Row, Vec<(Range<usize>, String)>) 
             if !text.is_empty() {
                 let end = text.width();
                 items_shown.push((0..end, (*first).to_string()));
-                return (vec![run(text, DIM)], items_shown);
+                return (hint_words(&text), items_shown);
             }
         }
         return (Row::new(), items_shown);
     }
-    (vec![run(row, DIM)], items_shown)
+    (row, items_shown)
+}
+
+/// A hint's key chord and action, styled by their role. Instructions that
+/// name no key stay one quiet run.
+fn hint_words(item: &str) -> Row {
+    let Some((key, action)) = item.split_once(' ') else {
+        return vec![run(item.to_string(), DIM)];
+    };
+    let keyed = binding(item).is_some()
+        || key.contains('+')
+        || matches!(
+            key,
+            "enter" | "esc" | "tab" | "del" | "f1" | "f2" | "↑" | "↓" | "↑/↓" | "y"
+        );
+    if !keyed {
+        return vec![run(item.to_string(), DIM)];
+    }
+    let mut row = vec![run(key.to_string(), Paint::fg(NIGHT.text).bold())];
+    if !action.is_empty() {
+        row.push(run(format!(" {action}"), DIM));
+    }
+    row
+}
+
+/// Lift a terminal composer row onto the input bar's surface and fill the
+/// column, so chips and prompt rows read as one continuous field. Pixel
+/// clients draw their own Material card around the same rows instead.
+fn input_bar(row: &mut Row, cols: usize) {
+    for part in row.iter_mut() {
+        if part.paint.bg.is_none() {
+            part.paint.bg = Some(NIGHT.surface);
+        }
+    }
+    let fill = cols.saturating_sub(layout::width(row));
+    if fill > 0 {
+        row.push(run(
+            " ".repeat(fill),
+            Paint::fg(NIGHT.text).on(NIGHT.surface),
+        ));
+    }
 }
 
 /// What a click on a screen row does.
@@ -2490,6 +2536,8 @@ const USAGE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 const INPUT_ROWS: usize = 6;
 /// What the empty prompt suggests.
 pub const PLACEHOLDER: &str = "Do anything…";
+/// What the empty prompt suggests while an answer is in flight.
+pub const STEER_PLACEHOLDER: &str = "Steer the running answer…";
 
 /// Which list the picker popup is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3502,7 +3550,7 @@ impl Chat {
         if placed.is_empty() && self.pending_images == 0 {
             return None;
         }
-        let mut row = vec![run(" ", layout::TEXT)];
+        let mut row = vec![run("  ", layout::TEXT)];
         for (number, image) in &placed {
             row.push(run(format!("▣ #{number} "), layout::IMAGE_INK));
             row.push(run(short_name(&image.name), layout::TEXT));
@@ -8582,9 +8630,14 @@ impl Chat {
 
         // Prompt box: at most INPUT_ROWS, scrolled so the caret stays visible.
         let input_width = width.saturating_sub(self.input_room).max(12);
+        let placeholder = if self.clock.generating() {
+            STEER_PLACEHOLDER
+        } else {
+            PLACEHOLDER
+        };
         let (input, caret) = layout::input(
             &self.editor,
-            PLACEHOLDER,
+            placeholder,
             input_width,
             self.mode == Mode::Chat,
         );
@@ -8602,7 +8655,7 @@ impl Chat {
             .clamp((caret + 1).saturating_sub(shown), caret)
             .min(max_top);
         let input_total = input.len();
-        let input: Vec<_> = input.into_iter().skip(self.input_top).take(shown).collect();
+        let mut input: Vec<_> = input.into_iter().skip(self.input_top).take(shown).collect();
         // Running subagents get a dock above the prompt with a fixed height
         // per agent (badge + newest call), so their progress never shifts
         // the transcript; its size only changes when one starts or ends.
@@ -8656,6 +8709,16 @@ impl Chat {
         };
         let queued_more = queued.len() > queued_visible;
         let queued_shown = queued_visible + usize::from(queued_more);
+        // The terminal has no Material card to hold the composer together:
+        // chips and prompt rows share the input bar's surface instead.
+        if !self.pixels {
+            if let Some(chips) = chips.as_mut() {
+                input_bar(chips, cols);
+            }
+            for row in &mut input {
+                input_bar(&mut row.row, cols);
+            }
+        }
         let viewport = rows.saturating_sub(
             3 + shown + dock_shown + usize::from(chips.is_some()) + queued_shown + progress.len(),
         );
@@ -15345,6 +15408,121 @@ mod ux_tests {
         );
         let lines: Vec<String> = body.lines().map(String::from).collect();
         assert_eq!(crate::prompts(&lines), vec!["one\ntwo lines", "three"]);
+    }
+
+    #[test]
+    fn the_terminal_input_bar_is_one_surface_field() {
+        let (mut chat, dir) = chat();
+        chat.paste("one\ntwo");
+        let frame = chat.frame(100, 24);
+        assert!(frame.composer.len() >= 2, "the prompt wraps");
+        for at in frame.composer.clone() {
+            let visible =
+                crate::layout::slice(&frame.rows[at], frame.column.start..frame.column.end);
+            assert_eq!(
+                crate::layout::width(&visible),
+                frame.column.len(),
+                "the input bar fills the column"
+            );
+            for run in visible.iter().filter(|run| !run.text.is_empty()) {
+                assert!(
+                    run.paint.bg == Some(crate::NIGHT.surface)
+                        || run.paint == crate::layout::CARET
+                        || run.paint == crate::layout::SELECT,
+                    "the whole row sits on the input surface: {run:?}"
+                );
+            }
+        }
+        let marker = frame.rows[frame.composer.start]
+            .iter()
+            .find(|run| run.text.starts_with("> "))
+            .expect("the prompt marker");
+        assert_eq!(marker.paint.fg, crate::layout::ACCENT.fg);
+        assert_eq!(marker.paint.bg, Some(crate::NIGHT.surface));
+
+        // Pixel clients draw their own Material card instead of painting the
+        // grid band.
+        let (pixels, dir2) = super::motion_tests::chat_in_dir();
+        let mut pixels = pixels.with_pixels();
+        pixels.paste("one");
+        let frame = pixels.frame(100, 24);
+        let text_run = frame.rows[frame.composer.start]
+            .iter()
+            .find(|run| run.text.contains("one"))
+            .expect("typed text");
+        assert!(text_run.paint.bg.is_none(), "the window keeps its card");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn footer_hints_put_keys_before_actions() {
+        let (mut chat, dir) = chat();
+        let frame = chat.frame(100, 24);
+        let row = &frame.rows[frame.status];
+        let key = row
+            .iter()
+            .find(|run| run.text == "ctrl+p")
+            .expect("the key chord is its own run");
+        assert!(key.paint.bold);
+        assert_eq!(key.paint.fg, crate::NIGHT.text);
+        let action = row
+            .iter()
+            .find(|run| run.text.trim() == "commands")
+            .expect("the action is its own run");
+        assert!(!action.paint.bold);
+        assert_eq!(action.paint.fg, crate::NIGHT.dim);
+        assert!(
+            row.iter()
+                .any(|run| run.text == " · " && run.paint.fg == crate::NIGHT.muted),
+            "separators recede: {row:?}"
+        );
+        let Some(Some(Hit::Zones(zones))) = chat.hits.get(frame.status).cloned() else {
+            panic!("the hints stay clickable");
+        };
+        assert!(
+            zones
+                .iter()
+                .any(|(_, key, mods)| *key == Key::Char('p') && *mods == CTRL),
+            "the whole hint still binds: {zones:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_info_row_ranks_the_session_above_metadata() {
+        let (mut chat, dir) = chat();
+        chat.dispatch(Action::Append("hello\n".into()));
+        let frame = chat.frame(100, 24);
+        let row = &frame.rows[frame.info];
+        let session = row
+            .iter()
+            .find(|run| run.text.contains("untitled-1"))
+            .expect("the session name");
+        let model = row
+            .iter()
+            .find(|run| run.text.contains("deepseek-flash"))
+            .expect("the model");
+        assert!(session.paint.bold);
+        assert_eq!(session.paint.fg, crate::NIGHT.dim);
+        assert!(!model.paint.bold);
+        assert_eq!(model.paint.fg, crate::NIGHT.muted);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_answer_turns_the_empty_prompt_into_steering() {
+        let (mut chat, dir) = chat();
+        let prompt = |chat: &mut Chat| {
+            let frame = chat.frame(100, 24);
+            text(&frame.rows[frame.composer.start])
+        };
+        assert!(prompt(&mut chat).contains(super::PLACEHOLDER));
+        chat.clock.start();
+        assert!(prompt(&mut chat).contains(super::STEER_PLACEHOLDER));
+        chat.clock.finish();
+        assert!(prompt(&mut chat).contains(super::PLACEHOLDER));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
