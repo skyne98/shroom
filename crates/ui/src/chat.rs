@@ -2081,9 +2081,9 @@ fn info_row(
         };
         (clip_text(&text, width), paint)
     });
-    let right_width = context.as_ref().map_or(0, |(text, _)| text.width());
-    let gap = usize::from(right_width > 0) * 2;
-    let left_room = width.saturating_sub(right_width + gap);
+    let context_width = context.as_ref().map_or(0, |(text, _)| text.width());
+    let context_sep = 3 * usize::from(context_width > 0);
+    let left_room = width.saturating_sub(context_width + context_sep);
     let mut parts: Vec<(&str, &str)> = vec![(session, "s")];
     if !model.is_empty() {
         parts.push((model, "l"));
@@ -2094,14 +2094,14 @@ fn info_row(
     let fitted = fit_parts(&parts, left_room);
     let left_width: usize = fitted.iter().map(|part| part.text.width()).sum::<usize>()
         + 3 * fitted.len().saturating_sub(1);
-    if fitted.is_empty() || left_room == 0 {
-        let row = context.map_or_else(Vec::new, |(text, paint)| vec![run(text, paint)]);
-        return (layout::slice(&row, 0..width), Vec::new());
-    }
-    let gap = width.saturating_sub(left_width + right_width);
+    let total = left_width + 3 * usize::from(left_width > 0 && context_width > 0) + context_width;
+    let pad = width.saturating_sub(total);
     let mut row = Vec::new();
     let mut zones = Vec::new();
-    let mut at = 0;
+    let mut at = pad;
+    if pad > 0 {
+        row.push(run(" ".repeat(pad), DIM));
+    }
     for (index, part) in fitted.iter().enumerate() {
         if index > 0 {
             row.push(run(" · ", DIM));
@@ -2125,11 +2125,12 @@ fn info_row(
         }
     }
     if let Some((text, paint)) = context {
-        if gap > 0 {
-            row.push(run(" ".repeat(gap), DIM));
+        if left_width > 0 {
+            row.push(run(" · ", DIM));
         }
         row.push(run(text, paint));
     }
+    let _ = at;
     (layout::slice(&row, 0..width), zones)
 }
 
@@ -12698,6 +12699,10 @@ mod motion_tests {
                 .map(|run| run.text.as_str())
                 .collect();
             assert!(info.contains('%'), "{window}: no context in {info:?}");
+            if window >= 80 {
+                let lead = info.len() - info.trim_start().len();
+                assert!(lead >= 15, "{window}: info stays on the right: {info:?}");
+            }
             if window >= 30 {
                 assert!(
                     info.matches(" · ").count() >= 2,
