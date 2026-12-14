@@ -4,7 +4,7 @@
 //! Code's headers and its identity as the first system block.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,13 @@ const USER_AGENT: &str = "claude-cli/2.1.322";
 pub(crate) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 static STORE: RwLock<Option<PathBuf>> = RwLock::new(None);
+type LoadFn = Box<dyn Fn() -> Option<String> + Send + Sync>;
+type SaveFn = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+struct Cloud {
+    load: LoadFn,
+    save: SaveFn,
+}
+static CLOUD: RwLock<Option<Cloud>> = RwLock::new(None);
 /// Refresh tokens are single use: one refresh at a time.
 /// ponytail: per process; two shroom windows refreshing at once log one out.
 static REFRESH: LazyLock<futures_util::lock::Mutex<()>> =
@@ -38,15 +45,64 @@ struct Tokens {
     expires: u64,
 }
 
-/// Where the login is kept (`<data>/claude.json`); set at start.
+/// Where the login is kept when no cloud store is set (file fallback for
+/// tests and legacy callers).
 pub fn set_store(path: PathBuf) {
     if let Ok(mut store) = STORE.write() {
         *store = Some(path);
     }
 }
 
-fn store() -> Option<PathBuf> {
-    STORE.read().ok()?.clone()
+/// Keep the login in the app's Mycelium state instead of a file.
+pub fn set_cloud_store(
+    load: impl Fn() -> Option<String> + Send + Sync + 'static,
+    save: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) {
+    if let Ok(mut cloud) = CLOUD.write() {
+        *cloud = Some(Cloud {
+            load: Box::new(load),
+            save: Box::new(save),
+        });
+    }
+}
+
+fn load_text() -> Option<String> {
+    if let Ok(cloud) = CLOUD.read()
+        && let Some(cloud) = cloud.as_ref()
+    {
+        return (cloud.load)();
+    }
+    let path = STORE.read().ok()?.clone()?;
+    std::fs::read_to_string(path).ok()
+}
+
+fn write_text(text: &str) -> Result<(), String> {
+    if let Ok(cloud) = CLOUD.read()
+        && let Some(cloud) = cloud.as_ref()
+    {
+        return (cloud.save)(text);
+    }
+    let path = STORE
+        .read()
+        .ok()
+        .and_then(|store| store.clone())
+        .ok_or_else(|| "no data dir for the login".to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    let partial = path.with_extension("part");
+    std::fs::write(&partial, text).map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&partial, &path).map_err(|err| err.to_string())
+}
+
+fn save_tokens(tokens: &Tokens) -> Result<(), String> {
+    let text = serde_json::to_string(tokens).map_err(|err| err.to_string())?;
+    write_text(&text)
 }
 
 fn var(name: &str) -> Option<String> {
@@ -65,8 +121,7 @@ fn env_token() -> Option<String> {
 /// Anthropic calls go through the subscription: a token is in the
 /// environment, or the user logged in and set no API key (a key wins).
 pub fn active() -> bool {
-    env_token().is_some()
-        || (var("ANTHROPIC_API_KEY").is_none() && store().is_some_and(|path| path.exists()))
+    env_token().is_some() || (var("ANTHROPIC_API_KEY").is_none() && load_text().is_some())
 }
 
 /// A login waiting for the code the browser shows.
@@ -126,7 +181,7 @@ impl Login {
             "code_verifier": self.verifier,
         }))
         .await?;
-        save(&store().ok_or("no data dir for the login")?, &tokens)
+        save_tokens(&tokens)
     }
 }
 
@@ -179,30 +234,13 @@ async fn post(body: serde_json::Value) -> Result<Tokens, String> {
     })
 }
 
-/// Write-then-rename, readable by the user only.
-fn save(path: &Path, tokens: &Tokens) -> Result<(), String> {
-    let text = serde_json::to_string(tokens).map_err(|err| err.to_string())?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    }
-    let partial = path.with_extension("part");
-    std::fs::write(&partial, text).map_err(|err| err.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&partial, path).map_err(|err| err.to_string())
-}
-
 /// The bearer token for the next call, refreshed first when it expired.
 pub(crate) async fn token() -> Result<String, String> {
     if let Some(token) = env_token() {
         return Ok(token);
     }
-    let path = store().ok_or("not logged in to Claude")?;
     let _one = REFRESH.lock().await;
-    let text = std::fs::read_to_string(&path).map_err(|_| "not logged in to Claude".to_string())?;
+    let text = load_text().ok_or_else(|| "not logged in to Claude".to_string())?;
     let tokens: Tokens = serde_json::from_str(&text).map_err(|err| err.to_string())?;
     if tokens.expires > now_ms() {
         return Ok(tokens.access);
@@ -214,7 +252,7 @@ pub(crate) async fn token() -> Result<String, String> {
     }))
     .await
     .map_err(|err| format!("the Claude login expired, log in again (ctrl+p): {err}"))?;
-    save(&path, &fresh)?;
+    save_tokens(&fresh)?;
     Ok(fresh.access)
 }
 

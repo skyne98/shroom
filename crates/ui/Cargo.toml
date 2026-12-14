@@ -14,7 +14,7 @@ shroom-js = { path = "../js" }
 shroom-client = { workspace = true }
 shroom-harness = { workspace = true }
 shroom-ext = { workspace = true }
-shroom-session = { workspace = true }
+base64 = "0.22"
 shroom-mesh = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }

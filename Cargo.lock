@@ -7438,10 +7438,12 @@ dependencies = [
 name = "shroom-mesh"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "mycelium",
  "serde",
  "serde_json",
  "shroom-backend",
+ "shroom-core",
  "tokio",
 ]
 
@@ -7473,6 +7475,7 @@ dependencies = [
 name = "shroom-ui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "clap",
  "image",
@@ -7486,7 +7489,6 @@ dependencies = [
  "shroom-harness",
  "shroom-js",
  "shroom-mesh",
- "shroom-session",
  "syntect",
  "tokio",
  "tui-term",

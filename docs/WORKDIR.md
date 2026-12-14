@@ -29,7 +29,7 @@ migrated to another checkout, or the session's focus moved to another repo.
   updates only for the rows it shows).
 - **The session**: the app moves it. `Chat::switch_project(cwd)` sets the process cwd
   (the header, the empty screen and the next worker job read it), points `project`
-  and the store at `projects/<key(cwd)>`, moves the session's files there, and
+  and the store at `projects/<key(cwd)>`, moves the session's slots there, and
   reloads the client from that directory, so the sidebar shows where the session now
   lives. The moved session is selected again afterwards.
 - **What stays**: the session's checkpoints and subagent files (they are snapshots of
@@ -39,8 +39,9 @@ migrated to another checkout, or the session's focus moved to another repo.
 
 ## Names
 
-Session files are named by a number per project (`<id>.json`, `conversations/<id>.*`),
-so the target project may already have a session with the moved one's id. The moved
+Sessions are named by a number per project (`<id>.doc`, `<id>.json`, `<id>.log`,
+and the rest of the slots in the project's Mycelium map), so the target project may
+already have a session with the moved one's id. The moved
 session then takes the next free id and the app re-keys what it keeps per session
 (`Chat::rekey`), so a switch never overwrites anyone. The run that is still going
 when the session moves keeps naming the old id in its messages, so the app remembers

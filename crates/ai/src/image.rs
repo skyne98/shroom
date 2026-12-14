@@ -10,8 +10,10 @@
 //! - anything unreadable becomes an error string, which callers turn into a
 //!   text placeholder: a bad image never fails a turn.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -35,7 +37,73 @@ pub const MAX_SOURCE: usize = 50 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 40;
 pub const MAX_REQUEST_BYTES: usize = 20 * 1024 * 1024;
 
-/// A prepared image. Messages carry this (a path), never the bytes.
+type ImageLoad = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+type ImageSave = Box<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+static CLOUD: RwLock<Option<(ImageLoad, ImageSave)>> = RwLock::new(None);
+/// Process-wide content-addressed bytes: paths name their hash, so another
+/// app in the same process can safely hand over a synced image.
+static MEMORY: LazyLock<Mutex<HashMap<String, Vec<u8>>>> = LazyLock::new(Default::default);
+
+/// Keep prepared images in this process's shared content addressee cache.
+pub fn set_memory_store() {
+    set_cloud_store(
+        |name| MEMORY.lock().ok()?.get(name).cloned(),
+        |name, bytes| {
+            MEMORY
+                .lock()
+                .map_err(|_| "image cache poisoned".to_string())?
+                .insert(name.to_string(), bytes.to_vec());
+            Ok(())
+        },
+    );
+}
+
+/// Remember bytes under an image name (the part after `mycelium://image/`).
+pub fn remember(name: &str, bytes: &[u8]) {
+    if let Ok(mut memory) = MEMORY.lock() {
+        memory.insert(name.to_string(), bytes.to_vec());
+    }
+}
+
+/// Keep image bytes in the app's Mycelium state instead of files. `load`
+/// gets the content-addressed name (`<hash>.<ext>`), `save` writes it.
+pub fn set_cloud_store(
+    load: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    save: impl Fn(&str, &[u8]) -> Result<(), String> + Send + Sync + 'static,
+) {
+    if let Ok(mut cloud) = CLOUD.write() {
+        *cloud = Some((Box::new(load), Box::new(save)));
+    }
+}
+
+fn cloud_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix("mycelium://image/")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+}
+
+/// Bytes of an image held in Mycelium state (or a legacy file).
+pub fn load_bytes(path: &Path) -> Option<Vec<u8>> {
+    if let Ok(cloud) = CLOUD.read()
+        && let Some((load, _)) = cloud.as_ref()
+        && let Some(bytes) = load(&cloud_key(path))
+    {
+        return Some(bytes);
+    }
+    std::fs::read(path).ok()
+}
+
+pub fn exists(path: &Path) -> bool {
+    load_bytes(path).is_some()
+}
+
+/// A prepared image. Messages carry this (bytes inline, plus the
+/// content-addressed Mycelium path), never bytes only in a local file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     /// The prepared file in the image store: what is sent.
@@ -54,6 +122,10 @@ pub struct Image {
     /// re-read it. Images from files have their source path as `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<PathBuf>,
+    /// Prepared bytes, base64: inline so a synced conversation carries its
+    /// images to other devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 impl Image {
@@ -83,7 +155,7 @@ impl Image {
     /// file size. The file is content-addressed and never changes, so this
     /// text is the same on every request.
     pub fn metadata(&self, number: usize) -> String {
-        let size = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        let size = self.bytes().map_or(0, |bytes| bytes.len());
         let size = if size >= 1024 * 1024 {
             format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
         } else {
@@ -106,8 +178,23 @@ impl Image {
     }
 
     /// The prepared bytes, base64-encoded for a request.
+    pub fn bytes(&self) -> std::io::Result<Vec<u8>> {
+        if let Some(data) = &self.data {
+            return base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(std::io::Error::other);
+        }
+        if let Ok(cloud) = CLOUD.read()
+            && let Some((load, _)) = cloud.as_ref()
+            && let Some(bytes) = load(&cloud_key(&self.path))
+        {
+            return Ok(bytes);
+        }
+        std::fs::read(&self.path)
+    }
+
     pub fn base64(&self) -> std::io::Result<String> {
-        let bytes = std::fs::read(&self.path)?;
+        let bytes = self.bytes()?;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 }
@@ -180,6 +267,7 @@ pub fn prepare(bytes: &[u8], name: &str, store: &Path) -> Result<Image, String> 
         original,
         name: name.to_string(),
         file: None,
+        data: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
     })
 }
 
@@ -188,7 +276,7 @@ pub fn prepare(bytes: &[u8], name: &str, store: &Path) -> Result<Image, String> 
 /// can work with the file like any other.
 pub fn prepare_kept(bytes: &[u8], name: &str, store: &Path) -> Result<Image, String> {
     let mut image = prepare(bytes, name, store)?;
-    let original = if std::fs::read(&image.path).is_ok_and(|sent| sent == bytes) {
+    let original = if load_bytes(&image.path).is_some_and(|sent| sent == bytes) {
         image.path.clone()
     } else {
         let mime = image::guess_format(bytes).map_or("image/png", |format| format.to_mime_type());
@@ -271,7 +359,14 @@ fn store_bytes(data: &[u8], mime: &str, store: &Path) -> Result<PathBuf, String>
         "image/webp" => "webp",
         _ => "img",
     };
-    let path = store.join(format!("{hex}.{ext}"));
+    let name = format!("{hex}.{ext}");
+    if let Ok(cloud) = CLOUD.read()
+        && let Some((_, save)) = cloud.as_ref()
+    {
+        save(&name, data)?;
+        return Ok(PathBuf::from(format!("mycelium://image/{name}")));
+    }
+    let path = store.join(name);
     if !path.exists() {
         std::fs::create_dir_all(store).map_err(|err| format!("cannot save it: {err}"))?;
         std::fs::write(&path, data).map_err(|err| format!("cannot save it: {err}"))?;
@@ -298,7 +393,7 @@ pub fn numbered(messages: &[Message]) -> impl Iterator<Item = (usize, &Image)> {
 /// Returns how many were replaced.
 pub fn drop_oldest(messages: &mut [Message], keep: usize, why: &str) -> usize {
     let sizes: Vec<u64> = numbered(messages)
-        .map(|(_, image)| std::fs::metadata(&image.path).map_or(0, |meta| meta.len()))
+        .map(|(_, image)| image.bytes().map_or(0, |bytes| bytes.len() as u64))
         .collect();
     let mut total: u64 = sizes.iter().sum();
     let mut excess = sizes.len().saturating_sub(keep);

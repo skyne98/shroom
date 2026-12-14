@@ -52,8 +52,8 @@ pub enum Record {
     /// The conversation from here is exactly these records: a rewind, or a
     /// compaction that folded the earlier turns into a summary. Never written
     /// to a session's own file (which holds one snapshot); it is how a shared
-    /// log says a snapshot replaced what came before it. `mycelium-agents`
-    /// skips the line rather than failing the session.
+    /// log says a snapshot replaced what came before it. Readers that predate
+    /// it skip the line; `mycelium-agents` folds it like shroom does.
     Rewrite {
         records: Vec<Record>,
     },

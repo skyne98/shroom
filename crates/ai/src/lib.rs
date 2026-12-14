@@ -1551,6 +1551,7 @@ mod tests {
         let shot = crate::image::prepare(&png, "shot.png", &dir).unwrap();
         let mut gone = shot.clone();
         gone.path = dir.join("missing.png");
+        gone.data = None;
         let ctx = Context {
             messages: vec![
                 crate::image::user_message("first", vec![shot.clone()]),

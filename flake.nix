@@ -15,7 +15,7 @@
       # The crates directory, not the whole checkout: a path input is copied
       # whole, and mycelium's target directory is 8 GB. cargo resolves the
       # mesh crates as ../mycelium/crates/mycelium.
-      url = "path:/home/fox/Project/mycelium/crates";
+      url = "path:../mycelium/crates";
       flake = false;
     };
   };

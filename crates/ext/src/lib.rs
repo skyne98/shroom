@@ -103,6 +103,12 @@ pub struct Ext {
     /// The state of plugins that are not running (a build that did not load,
     /// or whose init failed), by file: the next build of it starts from it.
     stash: HashMap<PathBuf, Vec<u8>>,
+    /// Mycelium-backed plugins (id -> wasm bytes); None means a directory.
+    memory: Option<HashMap<String, Vec<u8>>>,
+    /// Mycelium-backed saved states (id -> JSON bytes).
+    memory_states: HashMap<String, Vec<u8>>,
+    /// Where Mycelium-backed plugin state is written.
+    state_sink: Option<Arc<dyn Fn(&str, &[u8]) + Send + Sync>>,
 }
 
 /// A loaded plugin with the file it came from: its state is its wasm memory
@@ -128,8 +134,26 @@ impl Loaded {
     /// Instantiates `path`'s module and starts it from `old` (None: from
     /// nothing). None when it does not load, or its init refuses.
     fn build(path: PathBuf, old: Option<&[u8]>) -> Option<Self> {
-        let (_, changed, len) = file_stamp(&path);
-        let manifest = Manifest::new([Wasm::file(&path)]).with_timeout(CALL_TIMEOUT);
+        let bytes = std::fs::read(&path).ok()?;
+        let stamp = file_stamp(&path);
+        Self::instantiate(
+            Manifest::new([Wasm::data(bytes)]).with_timeout(CALL_TIMEOUT),
+            stamp,
+            old,
+        )
+    }
+
+    /// Same from wasm bytes held in Mycelium state, keyed by plugin id.
+    fn build_bytes(id: &str, bytes: &[u8], old: Option<&[u8]>) -> Option<Self> {
+        let stamp = bytes_stamp(id, bytes);
+        Self::instantiate(
+            Manifest::new([Wasm::data(bytes.to_vec())]).with_timeout(CALL_TIMEOUT),
+            stamp,
+            old,
+        )
+    }
+
+    fn instantiate(manifest: Manifest, stamp: Stamp, old: Option<&[u8]>) -> Option<Self> {
         let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
         if plugin.function_exists(INIT_HOOK) {
             let old: &[u8] = old.unwrap_or(b"null");
@@ -156,7 +180,7 @@ impl Loaded {
         #[cfg(test)]
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
-            stamp: (path, changed, len),
+            stamp,
             plugin,
             saved: None,
             commands,
@@ -261,6 +285,75 @@ impl Ext {
         Self::default()
     }
 
+    /// Plugins and their states held in Mycelium state: `entries` are
+    /// (id, wasm bytes), `states` are (id, saved JSON).
+    pub fn from_entries(entries: Vec<(String, Vec<u8>)>, states: Vec<(String, Vec<u8>)>) -> Self {
+        let mut ext = Self::default();
+        ext.memory = Some(entries.into_iter().collect());
+        ext.memory_states = states.into_iter().collect();
+        ext.reload_memory();
+        ext.saved = Some(Instant::now());
+        ext.dirty = true;
+        ext
+    }
+
+    /// Where state changes go when plugins are Mycelium-backed.
+    pub fn set_state_sink(&mut self, sink: Arc<dyn Fn(&str, &[u8]) + Send + Sync>) {
+        self.state_sink = Some(sink);
+    }
+
+    /// Replace the Mycelium-held wasm and saved states, reloading changes.
+    pub fn sync_entries(
+        &mut self,
+        entries: Vec<(String, Vec<u8>)>,
+        states: Vec<(String, Vec<u8>)>,
+    ) {
+        self.memory = Some(entries.into_iter().collect());
+        self.memory_states.extend(states);
+        self.reload_memory();
+    }
+
+    fn reload_memory(&mut self) {
+        self.checked = Some(Instant::now());
+        let entries = self.memory.clone().unwrap_or_default();
+        let mut names: Vec<String> = entries.keys().cloned().collect();
+        names.sort();
+        let mut old: HashMap<PathBuf, Loaded> = std::mem::take(&mut self.plugins)
+            .into_iter()
+            .map(|loaded| (loaded.stamp.0.clone(), loaded))
+            .collect();
+        let mut plugins = Vec::new();
+        for name in names {
+            let bytes = &entries[&name];
+            let stamp = bytes_stamp(&name, bytes);
+            let path = PathBuf::from(&name);
+            let state = match old.remove(&path) {
+                Some(loaded) if loaded.stamp == stamp => {
+                    plugins.push(loaded);
+                    continue;
+                }
+                Some(loaded) => self.retire(loaded),
+                None => self.old_state(&path),
+            };
+            match Loaded::build_bytes(&name, bytes, state.as_deref()) {
+                Some(mut loaded) => {
+                    loaded.saved = state;
+                    plugins.push(loaded);
+                }
+                None => {
+                    if let Some(state) = state {
+                        self.stash.insert(path, state);
+                    }
+                }
+            }
+        }
+        for (_, loaded) in old {
+            self.retire(loaded);
+        }
+        self.plugins = plugins;
+        self.dirty = true;
+    }
+
     /// Loads every `*.wasm` in `dir`, in name order, each from its saved state,
     /// and keeps watching it: a rebuilt or added plugin takes effect on the
     /// next action or frame, with no restart and no session lost. One that
@@ -348,18 +441,34 @@ impl Ext {
         let state = loaded.state().or_else(|| self.old_state(&path));
         if let Some(state) = &state
             && loaded.saved.as_ref() != Some(state)
-            && let Some(to) = self.state_path(&path)
         {
-            write_state(&to, state);
+            self.write_plugin_state(&path, state);
         }
         state
     }
 
+    fn write_plugin_state(&self, path: &Path, state: &[u8]) {
+        if let Some(sink) = &self.state_sink {
+            sink(&path.to_string_lossy(), state);
+        } else if let Some(to) = self.state_path(path) {
+            write_state(&to, state);
+        }
+    }
+
     /// The state a plugin left behind: kept from a build that could not
-    /// start, else saved on disk.
+    /// start, else saved in Mycelium state or on disk.
     fn old_state(&mut self, path: &Path) -> Option<Vec<u8>> {
         if let Some(state) = self.stash.remove(path) {
             return Some(state);
+        }
+        let id = path.to_string_lossy().into_owned();
+        if let Some(state) = self.memory_states.get(&id).cloned() {
+            return sonic_rs::from_slice::<sonic_rs::Value>(&state)
+                .ok()
+                .map(|_| state);
+        }
+        if self.memory.is_some() {
+            return None;
         }
         let state = std::fs::read(self.state_path(path)?).ok()?;
         sonic_rs::from_slice::<sonic_rs::Value>(&state).ok()?;
@@ -390,11 +499,13 @@ impl Ext {
             if self.plugins[index].saved.as_ref() == Some(&state) {
                 continue;
             }
-            let Some(to) = self.state_path(&self.plugins[index].stamp.0) else {
-                continue;
-            };
+            let path = self.plugins[index].stamp.0.clone();
             self.plugins[index].saved = Some(state.clone());
-            writes.push((to, state));
+            if let Some(sink) = &self.state_sink {
+                sink(&path.to_string_lossy(), &state);
+            } else if let Some(to) = self.state_path(&path) {
+                writes.push((to, state));
+            }
         }
         writes
     }
@@ -423,7 +534,7 @@ impl Ext {
     /// saved by [`Self::save_if_due`] on a thread of its own, never here: a
     /// frame must not wait on a plugin call.
     fn refresh(&mut self) {
-        if self.dir.as_os_str().is_empty() {
+        if self.dir.as_os_str().is_empty() || self.memory.is_some() {
             return;
         }
         if self.checked.is_some_and(|at| at.elapsed() < RELOAD_EVERY) {
@@ -647,6 +758,15 @@ fn file_stamp(path: &Path) -> Stamp {
     (path.to_path_buf(), changed, len)
 }
 
+fn bytes_stamp(id: &str, bytes: &[u8]) -> Stamp {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (PathBuf::from(id), None, hash)
+}
+
 impl Hooks for Ext {
     fn action(&mut self, action: Action) -> Option<Action> {
         // A rebuilt plugin is picked up here, before it is asked anything.
@@ -750,6 +870,14 @@ impl Shared {
 
     /// The plugins, for one call (a poisoned lock still works: a panic in
     /// one call leaves the plugins as they were).
+    /// Swap in a freshly loaded Ext (Mycelium plugins changed remotely).
+    pub fn replace(&self, next: Ext) {
+        let mut inner = self.ext.lock().unwrap_or_else(|err| err.into_inner());
+        *inner = next;
+        *self.commands.lock().unwrap_or_else(|err| err.into_inner()) = inner.commands_snapshot();
+        *self.functions.lock().unwrap_or_else(|err| err.into_inner()) = inner.functions_snapshot();
+    }
+
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Ext> {
         self.ext.lock().unwrap_or_else(|err| err.into_inner())
     }

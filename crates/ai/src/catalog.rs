@@ -214,7 +214,7 @@ impl Catalog {
         Self::from_bytes(json.as_bytes())
     }
 
-    fn from_bytes(json: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(json: &[u8]) -> Result<Self, String> {
         let providers: BTreeMap<String, Option<RawProvider>> =
             serde_json::from_slice(json).map_err(|err| err.to_string())?;
         let mut entries = Vec::new();
@@ -295,6 +295,28 @@ impl Catalog {
             self.entries.extend(local.entries);
         }
         self
+    }
+
+    /// Like `with_local`, with the providers JSON held in memory/Mycelium.
+    pub fn with_local_bytes(mut self, bytes: Option<&[u8]>) -> Self {
+        if let Some(local) = bytes.and_then(|bytes| Self::from_bytes(bytes).ok()) {
+            self.entries.extend(local.entries);
+        }
+        self
+    }
+
+    /// Download and parse models.dev without touching the filesystem.
+    pub async fn fetch() -> Result<(Self, String), String> {
+        crate::tls();
+        let body = reqwest::get(URL)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| err.to_string())?
+            .text()
+            .await
+            .map_err(|err| err.to_string())?;
+        let catalog = Self::parse(&body)?;
+        Ok((catalog, body))
     }
 
     /// The Gemini subscription models agy offers, from its own list (`agy

@@ -637,8 +637,10 @@ pub struct Picture {
     pub col: usize,
     pub cols: usize,
     pub rows: usize,
-    /// A PNG of the image.
-    pub png: std::path::PathBuf,
+    /// A PNG of the image, in memory (from Mycelium/network state).
+    pub png: std::sync::Arc<Vec<u8>>,
+    /// Where the image lives (its content-addressed `mycelium://image/` path).
+    pub path: std::path::PathBuf,
 }
 
 impl Laid {
@@ -1873,7 +1875,7 @@ pub fn image_rows(text: &str, width: usize) -> Laid {
         return laid;
     };
     let path = std::path::Path::new(path);
-    if !path.exists() {
+    if !shroom_harness::ai::image::exists(path) {
         return laid;
     }
     // Under the caption's name, past its "  ▣ " marker.
@@ -1887,6 +1889,7 @@ pub fn image_rows(text: &str, width: usize) -> Laid {
                 cols,
                 rows,
                 png: thumb.png.clone(),
+                path: path.to_path_buf(),
             });
             thumb.rows.clone()
         }

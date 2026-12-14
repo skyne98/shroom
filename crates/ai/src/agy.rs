@@ -1023,6 +1023,7 @@ mod lane_tests {
             original: None,
             name: "a.png".into(),
             file: None,
+            data: None,
         };
         let mut turn = Message::user("look");
         turn.content.push(Content::Image(image.clone()));
@@ -1224,6 +1225,7 @@ mod lane_tests {
             original: None,
             name: "shot.png".into(),
             file: None,
+            data: None,
         };
         let mut messages = vec![Message {
             role: Role::User,

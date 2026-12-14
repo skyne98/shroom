@@ -13,8 +13,10 @@ use std::path::PathBuf;
 use mycelium::{Mycelium, Node, Running, Stream};
 use shroom_backend::transcript::Record;
 
+pub mod store;
 mod sync;
 
+pub use store::{AppStore, Local, Merge, SessionStore, migrate_project};
 pub use sync::{Ask, Heard, Link, View, Where};
 
 /// The tag a log's entries carry. A stream's default is the name of the Rust
@@ -37,6 +39,22 @@ pub fn key(device: &str, doc: u64) -> String {
     format!("{device}.{doc}")
 }
 
+/// A session's name on the mesh when project is part of it: document ids are
+/// per project, so the same device can have a `1` in two projects at once.
+pub fn key_in(device: &str, project: &str, doc: u64) -> String {
+    let project: String = project
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{device}.{project}.{doc}")
+}
+
 pub fn log_name(key: &str) -> String {
     format!("session/{key}/log")
 }
@@ -45,25 +63,18 @@ pub fn view_name(key: &str) -> String {
     format!("session/{key}/view")
 }
 
-/// This device's name on the mesh, made once and kept in `dir`: 16 hex
-/// digits, so two devices never claim the same session key.
+/// This device's name on the mesh, made once and kept in the local
+/// Mycelium node under `dir`: 16 hex digits, so two devices never claim the
+/// same session key.
 pub fn device(dir: impl Into<PathBuf>) -> String {
-    let path = dir.into().join("device");
-    if let Ok(name) = std::fs::read_to_string(&path) {
-        let name = name.trim().to_string();
-        if !name.is_empty() && name.len() <= 32 {
-            return name;
-        }
+    let dir = dir.into();
+    if let Ok(local) = Local::open(dir.join("mycelium")) {
+        return local.device();
     }
-    let name = random_hex();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, &name);
-    name
+    random_hex()
 }
 
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -81,8 +92,8 @@ fn random_hex() -> String {
 pub struct Announce {
     pub key: String,
     pub title: String,
-    /// The working directory the session belongs to, so another device opens
-    /// it in the same project.
+    /// The project directory the sender keeps the session in. Informational:
+    /// another device opens a discovered session in its own current project.
     pub project: String,
 }
 

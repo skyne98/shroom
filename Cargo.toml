@@ -13,7 +13,6 @@ shroom-client = { path = "crates/client" }
 shroom-backend = { path = "crates/backend" }
 shroom-harness = { path = "crates/harness" }
 shroom-ext = { path = "crates/ext" }
-shroom-session = { path = "crates/session" }
 shroom-mesh = { path = "crates/mesh" }
 shroom-ui = { path = "crates/ui" }
 # The mesh: sessions another app can read. Its crates live beside this

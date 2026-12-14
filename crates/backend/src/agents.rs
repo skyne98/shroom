@@ -168,6 +168,10 @@ impl Child {
 pub struct Agents {
     /// `dir/<scope>/<id>.json`; None = memory only.
     dir: Option<PathBuf>,
+    /// Mycelium-backed persistence: loads every saved JSON text for a scope.
+    load_store: Option<Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>>,
+    /// Mycelium-backed persistence: saves one subagent's JSON text.
+    save_store: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
     scopes: Mutex<HashMap<String, Vec<Arc<Child>>>>,
     events: Option<UnboundedSender<Event>>,
     /// How a subagent gets its own place to work (git worktrees by default).
@@ -178,6 +182,24 @@ impl Agents {
     pub fn new(dir: Option<PathBuf>, events: Option<UnboundedSender<Event>>) -> Self {
         Self {
             dir,
+            load_store: None,
+            save_store: None,
+            scopes: Mutex::default(),
+            events,
+            workspace: crate::workspace::default_workspace(),
+        }
+    }
+
+    /// Subagents persisted through app state instead of files.
+    pub fn with_store(
+        load: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+        save: impl Fn(&str, &str, &str) + Send + Sync + 'static,
+        events: Option<UnboundedSender<Event>>,
+    ) -> Self {
+        Self {
+            dir: None,
+            load_store: Some(Arc::new(load)),
+            save_store: Some(Arc::new(save)),
             scopes: Mutex::default(),
             events,
             workspace: crate::workspace::default_workspace(),
@@ -235,14 +257,20 @@ impl Agents {
     }
 
     fn load(&self, scope: &str) -> Vec<Arc<Child>> {
-        let Some(dir) = &self.dir else {
+        let texts: Vec<String> = if let Some(load) = &self.load_store {
+            load(scope)
+        } else if let Some(dir) = &self.dir {
+            std::fs::read_dir(dir.join(scope))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect()
+        } else {
             return Vec::new();
         };
-        let mut saved: Vec<Saved> = std::fs::read_dir(dir.join(scope))
+        let mut saved: Vec<Saved> = texts
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
             .filter_map(|text| serde_json::from_str::<Saved>(&text).ok())
             .collect();
         saved.sort_by_key(|saved| number(&saved.info.id));
@@ -269,23 +297,28 @@ impl Agents {
     }
 
     fn save(&self, scope: &str, child: &Child) {
-        let Some(dir) = &self.dir else {
+        if self.dir.is_none() && self.save_store.is_none() {
             return;
-        };
+        }
         let Ok(state) = child.state.lock() else {
             return;
         };
-        let dir = dir.join(scope);
         let saved = Saved {
             info: state.info.clone(),
             messages: state.messages.clone(),
         };
-        // ponytail: whole file rewritten per change; append-only log if
+        let Ok(text) = serde_json::to_string(&saved) else {
+            return;
+        };
+        // ponytail: whole snapshot rewritten per change; append-only log if
         // subagent histories grow large.
-        if std::fs::create_dir_all(&dir).is_ok()
-            && let Ok(text) = serde_json::to_string(&saved)
-        {
-            let _ = std::fs::write(dir.join(format!("{}.json", saved.info.id)), text);
+        if let Some(save) = &self.save_store {
+            save(scope, &saved.info.id, &text);
+        } else if let Some(dir) = &self.dir {
+            let dir = dir.join(scope);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(dir.join(format!("{}.json", saved.info.id)), text);
+            }
         }
     }
 

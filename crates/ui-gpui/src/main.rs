@@ -836,7 +836,13 @@ fn picture(shown: &shroom_ui::chat::Shown, shift: Pixels, m: Metrics) -> impl In
         .bg(color(PANE))
         .overflow_hidden()
         .opacity(shown.fade)
-        .child(img(p.png.clone()).size_full().object_fit(ObjectFit::Fill))
+        .child(
+            img(gpui::ImageSource::Image(std::sync::Arc::new(
+                gpui::Image::from_bytes(gpui::ImageFormat::Png, p.png.as_ref().clone()),
+            )))
+            .size_full()
+            .object_fit(ObjectFit::Fill),
+        )
 }
 
 /// Scrollbar overlay. Collapsed (the pointer elsewhere) it is a thin faint

@@ -35,7 +35,7 @@ pub struct Thumb {
     /// Exactly the requested rows × cols of half-block cells.
     pub rows: Vec<Row>,
     /// The image as PNG (itself when it already is one), for real drawing.
-    pub png: PathBuf,
+    pub png: Arc<Vec<u8>>,
 }
 
 type Key = (PathBuf, usize, usize);
@@ -128,25 +128,19 @@ pub fn pending(cols: usize, rows: usize) -> Vec<Row> {
 }
 
 fn make(path: &Path, cols: usize, rows: usize) -> Result<Thumb, String> {
-    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let bytes = shroom_harness::ai::image::load_bytes(path)
+        .ok_or_else(|| "the image is not available".to_string())?;
     let format = image::guess_format(&bytes).map_err(|err| err.to_string())?;
     let picture =
         image::load_from_memory_with_format(&bytes, format).map_err(|err| err.to_string())?;
     let png = if format == ImageFormat::Png {
-        path.to_path_buf()
+        bytes
     } else {
-        let dir = std::env::temp_dir().join("shroom-thumbs");
-        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-        let stem = path
-            .file_stem()
-            .map_or_else(|| "image".into(), |s| s.to_string_lossy().into_owned());
-        let png = dir.join(format!("{stem}.png"));
-        if !png.exists() {
-            picture
-                .save_with_format(&png, ImageFormat::Png)
-                .map_err(|err| err.to_string())?;
-        }
-        png
+        let mut out = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut out, ImageFormat::Png)
+            .map_err(|err| err.to_string())?;
+        out.into_inner()
     };
     let small = picture.resize_exact(cols as u32, (rows * 2) as u32, FilterType::Triangle);
     let bg = NIGHT.bg;
@@ -171,7 +165,10 @@ fn make(path: &Path, cols: usize, rows: usize) -> Result<Thumb, String> {
                 .collect()
         })
         .collect();
-    Ok(Thumb { rows, png })
+    Ok(Thumb {
+        rows,
+        png: Arc::new(png),
+    })
 }
 
 #[cfg(test)]
@@ -226,12 +223,7 @@ mod tests {
         );
         let bottom = thumb.rows[1][0].paint;
         assert!(bottom.bg.unwrap() & 0xff > 0xc0, "bottom pixel blue");
-        assert_eq!(
-            thumb.png.extension().unwrap(),
-            "png",
-            "a JPEG gets a PNG twin"
-        );
-        assert!(image::open(&thumb.png).is_ok());
+        assert!(image::load_from_memory(&thumb.png).is_ok());
         // "Something finished" is one process-wide flag (other tests' previews
         // and Chat::poll share it), so only check that it reads as a one-shot.
         READY.store(true, Ordering::Release);

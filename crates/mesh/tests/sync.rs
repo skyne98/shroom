@@ -131,18 +131,28 @@ async fn two_apps_share_a_session_and_a_late_one_catches_up() {
         transcript::messages(std::slice::from_ref(&first))
     );
 
-    // A device that opens the session now hears it whole, from zero.
+    // A device that opens the session now hears it whole, from zero. View
+    // and log are separate streams, so they may arrive in either order.
     let late = Link::start(there.clone(), vec![session.clone()]);
-    let body = hear(
-        &late,
-        |heard| matches!(heard, Heard::Body { text, .. } if text == "hello, world!"),
-    )
-    .await;
-    assert!(matches!(body, Heard::Body { ref text, .. } if text == "hello, world!"));
-    let log = hear(&late, |heard| matches!(heard, Heard::Log { .. })).await;
-    let Heard::Log { records, .. } = log else {
-        unreachable!()
-    };
+    let mut body = None;
+    let mut log = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while body.is_none() || log.is_none() {
+        while let Some(heard) = late.poll() {
+            match heard {
+                Heard::Body { text, .. } if text == "hello, world!" => body = Some(text),
+                Heard::Log { records, .. } => log = Some(records),
+                _ => {}
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the late device never caught up"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(body.as_deref(), Some("hello, world!"));
+    let records = log.unwrap();
     assert_eq!(
         transcript::messages(&records),
         transcript::messages(std::slice::from_ref(&first))
@@ -181,6 +191,123 @@ async fn a_device_never_hears_its_own_ops_back() {
     )
     .await;
     assert!(matches!(body, Heard::Body { ref text, .. } if text == "one two"));
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wait until the mesh log satisfies `check`, returning it.
+async fn wait_log(mesh: &Mesh, key: &str, mut check: impl FnMut(&[Record]) -> bool) -> Vec<Record> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(records) = mesh.read(key).await
+            && check(&records)
+        {
+            return records;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log never reached the expected state"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A rewrite keeps the stream at one rewrite, not one more on every save
+/// after it; a later append is still a single appended record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_is_not_repeated_by_every_later_save() {
+    let dir = temp("rewrite-once");
+    let addr = free_addr();
+    let (node, mesh) = Mesh::serve(addr, &dir).await.unwrap();
+    let session = key("dev-a", 11);
+    let a = Link::start(mesh.clone(), vec![session.clone()]);
+    let first = prompt("first");
+    let second = prompt("second");
+    let third = prompt("third");
+
+    a.log(&session, std::slice::from_ref(&first));
+    wait_log(&mesh, &session, |records| records.len() == 1).await;
+    a.log(&session, &[first.clone(), second.clone()]);
+    wait_log(&mesh, &session, |records| records.len() == 2).await;
+    a.log(&session, std::slice::from_ref(&first));
+    let after_rewind = wait_log(&mesh, &session, |records| records.len() == 3).await;
+    assert!(matches!(after_rewind[2], Record::Rewrite { .. }));
+
+    // Saving the same conversation again must append nothing.
+    a.log(&session, std::slice::from_ref(&first));
+    a.log(&session, std::slice::from_ref(&first));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let unchanged = mesh.read(&session).await.unwrap();
+    assert_eq!(
+        unchanged.len(),
+        3,
+        "a repeated save appended: {unchanged:?}"
+    );
+
+    // Extending the conversation appends only the new record, even though
+    // the stream still holds the older rewrite.
+    a.log(&session, &[first.clone(), third.clone()]);
+    let records = wait_log(&mesh, &session, |records| records.len() == 4).await;
+    assert!(
+        matches!(records.last(), Some(Record::UserMessage { text, .. }) if text == "third"),
+        "the append was not a plain record: {records:?}"
+    );
+    assert_eq!(
+        transcript::messages(&records),
+        transcript::messages(&[first, third])
+    );
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A device does not hear its own log entries replayed, but does hear the
+/// other device's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_never_hears_its_own_log_back() {
+    let dir = temp("log-echo");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+    let there = Mesh::connect(addr).await.unwrap();
+    let session = key("dev-a", 12);
+    let a = Link::start(here, vec![session.clone()]);
+    let b = Link::start(there, vec![session.clone()]);
+    let first = prompt("one");
+    let second = prompt("two");
+
+    a.log(&session, std::slice::from_ref(&first));
+    let heard = hear(
+        &b,
+        |heard| matches!(heard, Heard::Log { records, .. } if records == std::slice::from_ref(&first)),
+    )
+    .await;
+    assert!(matches!(heard, Heard::Log { .. }));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Some(heard) = a.poll() {
+        assert!(
+            !matches!(heard, Heard::Log { .. }),
+            "its own log came back: {heard:?}"
+        );
+    }
+
+    // The other device's append does reach a.
+    b.log(&session, &[first.clone(), second.clone()]);
+    let heard = hear(
+        &a,
+        |heard| matches!(heard, Heard::Log { records, .. }
+            if transcript::messages(records) == transcript::messages(&[first.clone(), second.clone()])),
+    )
+    .await;
+    assert!(matches!(heard, Heard::Log { .. }));
+
+    // And b's own save is not echoed either.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Some(heard) = b.poll() {
+        assert!(
+            !matches!(heard, Heard::Log { .. }),
+            "b's own log came back: {heard:?}"
+        );
+    }
     node.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

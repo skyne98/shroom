@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::provider::{Provider, Shared};
 use futures_util::StreamExt;
@@ -128,6 +128,7 @@ pub struct Compactor {
     pending: Mutex<Vec<Pending>>,
     limits: Mutex<HashMap<String, u64>>,
     path: Option<PathBuf>,
+    save: Option<Arc<dyn Fn(&HashMap<String, u64>) + Send + Sync>>,
 }
 
 impl Compactor {
@@ -142,6 +143,20 @@ impl Compactor {
             pending: Mutex::default(),
             limits: Mutex::new(limits),
             path,
+            save: None,
+        }
+    }
+
+    /// Learned limits kept by the app (Mycelium state, no file).
+    pub fn with_state(
+        limits: HashMap<String, u64>,
+        save: impl Fn(&HashMap<String, u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            pending: Mutex::default(),
+            limits: Mutex::new(limits),
+            path: None,
+            save: Some(Arc::new(save)),
         }
     }
 
@@ -168,10 +183,19 @@ impl Compactor {
         };
         let entry = limits.entry(key.to_string()).or_insert(limit);
         *entry = (*entry).min(limit);
-        if let Some(path) = &self.path
+        if let Some(save) = &self.save {
+            save(&limits);
+        } else if let Some(path) = &self.path
             && let Ok(text) = serde_json::to_string_pretty(&*limits)
         {
             let _ = std::fs::write(path, text);
+        }
+    }
+
+    /// Replace learned limits (e.g. another device updated them).
+    pub fn replace_limits(&self, next: HashMap<String, u64>) {
+        if let Ok(mut limits) = self.limits.lock() {
+            *limits = next;
         }
     }
 

@@ -25,6 +25,10 @@ pub enum Slot {
     /// The session's key on the mesh, for a session shared with another app.
     /// Its presence is what makes a session shared.
     Shared,
+    /// The rendered document (title and transcript) as JSON.
+    Document,
+    /// The model and thinking level this session last used, as JSON.
+    Model,
 }
 
 impl Slot {
@@ -35,6 +39,8 @@ impl Slot {
             Slot::Live => "live",
             Slot::Log => "log",
             Slot::Shared => "shared",
+            Slot::Document => "doc",
+            Slot::Model => "model",
         }
     }
 }
@@ -48,6 +54,12 @@ pub trait Store: Send + Sync {
     fn remove(&self, doc: DocId, slot: Slot);
     /// Every doc with something in `slot`, ascending.
     fn docs(&self, slot: Slot) -> Vec<DocId>;
+    /// When the session was last used; defaults to the document file's mtime
+    /// for file stores, and is stored beside the document for stream stores.
+    fn used(&self, _doc: DocId) -> Option<std::time::SystemTime> {
+        None
+    }
+    fn set_used(&self, _doc: DocId, _at: std::time::SystemTime) {}
 }
 
 /// One file per slot under `dir`, written durably (the layout sessions have
@@ -100,12 +112,18 @@ impl Store for Directory {
         found.sort_unstable();
         found
     }
+
+    fn used(&self, doc: DocId) -> Option<std::time::SystemTime> {
+        let path = self.dir.join(format!("{doc}.json"));
+        std::fs::metadata(path).ok()?.modified().ok()
+    }
 }
 
 /// In memory: tests, and the shape a stream-backed store takes.
 #[derive(Default)]
 pub struct Memory {
     slots: Mutex<HashMap<(DocId, Slot), String>>,
+    used: Mutex<HashMap<DocId, std::time::SystemTime>>,
 }
 
 impl Memory {
@@ -142,5 +160,15 @@ impl Store for Memory {
             .collect();
         found.sort_unstable();
         found
+    }
+
+    fn used(&self, doc: DocId) -> Option<std::time::SystemTime> {
+        self.used.lock().ok()?.get(&doc).copied()
+    }
+
+    fn set_used(&self, doc: DocId, at: std::time::SystemTime) {
+        if let Ok(mut used) = self.used.lock() {
+            used.insert(doc, at);
+        }
     }
 }

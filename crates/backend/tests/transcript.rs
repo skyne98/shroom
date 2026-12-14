@@ -46,6 +46,7 @@ fn thinking_signatures_survive_and_prompts_keep_their_images() {
         original: Some((80, 60)),
         name: "clipboard".into(),
         file: None,
+        data: None,
     };
     let messages = vec![
         Message {

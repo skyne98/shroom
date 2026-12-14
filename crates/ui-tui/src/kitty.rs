@@ -3,13 +3,13 @@
 //! The frame already holds a half-block rendering of every image, so the
 //! terminal shows something sensible on its own. Here, when the terminal
 //! speaks the kitty graphics protocol, each visible picture is drawn over its
-//! cells as the real image: transmitted once (by file path, so no image bytes
-//! cross the pty), then placed per frame. Placements are replaced, never
-//! stacked, and cleared when a picture leaves the screen.
+//! cells as the real image: transmitted once (from memory, in chunks), then
+//! placed per frame. Placements are replaced, never stacked, and cleared when
+//! a picture leaves the screen.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use shroom_ui::chat::Shown;
 
@@ -36,8 +36,8 @@ pub fn supported() -> bool {
 
 #[derive(Default)]
 pub struct Kitty {
-    /// Image id per transmitted file.
-    ids: HashMap<PathBuf, u32>,
+    /// Image id per transmitted PNG (content in memory).
+    ids: HashMap<Arc<Vec<u8>>, u32>,
     next: u32,
     /// What the last frame placed: (id, x, y, cols, rows, skip).
     placed: HashSet<(u32, u16, u16, usize, usize, usize)>,
@@ -65,9 +65,23 @@ impl Kitty {
                 None => {
                     self.next += 1;
                     let id = self.next;
-                    let path = base64(p.png.display().to_string().as_bytes());
-                    // t=f: the terminal reads the file itself. q=2: no replies.
-                    commands.push_str(&format!("\x1b_Ga=t,t=f,f=100,i={id},q=2;{path}\x1b\\"));
+                    // t=d: bytes travel inline, chunked to the protocol's 4096
+                    // byte payload limit. q=2: no replies.
+                    let data = base64(&p.png);
+                    let bytes = data.as_bytes();
+                    let chunks: Vec<&[u8]> = bytes.chunks(4096).collect();
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        let more = usize::from(index + 1 < chunks.len());
+                        let header = if index == 0 {
+                            format!("a=t,t=d,f=100,i={id},q=2,m={more}")
+                        } else {
+                            format!("m={more}")
+                        };
+                        commands.push_str(&format!(
+                            "\x1b_G{header};{}\x1b\\",
+                            std::str::from_utf8(chunk).unwrap_or_default()
+                        ));
+                    }
                     self.ids.insert(p.png.clone(), id);
                     id
                 }
@@ -123,14 +137,12 @@ impl Kitty {
 }
 
 /// A PNG's width and height in pixels, from its header.
-fn png_size(path: &std::path::Path) -> Option<(u32, u32)> {
-    use std::io::Read;
-    let mut head = [0u8; 24];
-    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    if &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }
-    let word = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let word =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Some((word(16), word(20)))
 }
 
@@ -151,7 +163,8 @@ mod tests {
                 col: 4,
                 cols: 20,
                 rows: 8,
-                png: PathBuf::from("/nonexistent/shroom-a.png"),
+                png: Arc::new(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec()),
+                path: std::path::PathBuf::from("mycelium://image/test.png"),
             },
             skip,
             visible: 8 - skip,
@@ -167,8 +180,8 @@ mod tests {
             .draw(&[shown(3, 0)], (10, 0), (8, 16), &mut out)
             .unwrap();
         let first = String::from_utf8(out.clone()).unwrap();
-        assert!(first.contains("a=t,t=f,f=100,i=1"), "transmitted by path");
-        assert!(first.contains(&base64(b"/nonexistent/shroom-a.png")));
+        assert!(first.contains("a=t,t=d,f=100,i=1"), "transmitted inline");
+        assert!(first.contains(&base64(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")));
         assert!(
             first.contains("\x1b[4;15H"),
             "placed at row 4, col 15: {first:?}"
@@ -206,18 +219,15 @@ mod tests {
     fn a_cut_picture_crops_in_the_image_s_own_pixels() {
         // A 400×800 image over 8 rows: each row is 100 of its pixels,
         // whatever the cell size.
-        let path = std::env::temp_dir().join(format!("shroom-kitty-{}.png", std::process::id()));
         let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         head.extend(400u32.to_be_bytes());
         head.extend(800u32.to_be_bytes());
-        std::fs::write(&path, &head).unwrap();
-        assert_eq!(png_size(&path), Some((400, 800)));
+        assert_eq!(png_size(&head), Some((400, 800)));
         let mut cut = shown(0, 3);
-        cut.picture.png = path.clone();
+        cut.picture.png = Arc::new(head);
         let mut kitty = Kitty::default();
         let mut out = Vec::new();
         kitty.draw(&[cut], (0, 0), (8, 16), &mut out).unwrap();
-        let _ = std::fs::remove_file(&path);
         let written = String::from_utf8(out).unwrap();
         assert!(written.contains("y=300,h=500"), "{written:?}");
     }
