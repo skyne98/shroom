@@ -810,10 +810,16 @@ impl Settings {
         })
     }
 
-    fn save(&self, path: &std::path::Path) {
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = shroom_harness::engine::write_durably(path, text.as_bytes());
-        }
+    /// Serializes now and writes on the file queue: the UI never waits for
+    /// the fsync.
+    fn save(&self, path: &std::path::Path, files: &shroom_session::FileQueue) {
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let path = path.to_path_buf();
+        files.work(move || {
+            let _ = shroom_harness::engine::write_durably(&path, text.as_bytes());
+        });
     }
 }
 
@@ -2087,12 +2093,23 @@ pub struct Chat {
     /// The store's writer thread, started on its first write (see
     /// [`spawn_writer`]).
     writes: std::sync::OnceLock<Sender<Save>>,
+    /// Store writes queued or being written, per session: reading one
+    /// session's record waits for its own writes, never for another's fsync.
+    pending_writes: Arc<std::sync::Mutex<HashMap<DocId, usize>>>,
+    /// File work off the UI thread: settings, session model picks,
+    /// deletions and the session log (shared with `Session`). A session
+    /// switch, a move or quitting flushes it.
+    files: shroom_session::FileQueue,
     /// The mesh, when this app shares its sessions with others: the same
     /// session, open in another app, live.
     mesh: Option<Sharing>,
     /// Whether the mesh has been looked for (once: a data directory without a
     /// mesh.json stays offline).
     mesh_tried: bool,
+    /// When this app last wrote each session (at dispatch): the picker's
+    /// recency uses it until the async save lands and the file's own mtime
+    /// catches up, so opening the list never waits for a fsync.
+    used_at: HashMap<DocId, std::time::SystemTime>,
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
@@ -2115,6 +2132,8 @@ pub struct Chat {
     /// dropped.
     precompacted: HashMap<DocId, Precompacted>,
     usage: Usage,
+    /// Usage of the latest model call alone, for the live spinner's cache share.
+    call_usage: Usage,
     cost: f64,
     catalog: Catalog,
     catalogs: Receiver<Catalog>,
@@ -2318,8 +2337,9 @@ impl Chat {
 
     fn open_at(dir: PathBuf, project: PathBuf) -> Self {
         let ext = shroom_ext::Shared::new(shroom_ext::Ext::load_dir(dir.join("extensions")));
+        let files = shroom_session::FileQueue::spawn();
         let hooks: Box<dyn shroom_core::Hooks> =
-            match shroom_session::Session::create(dir.join("sessions")) {
+            match shroom_session::Session::create_with(dir.join("sessions"), files.clone()) {
                 Ok(session) => Box::new((session, ext.clone())),
                 Err(_) => Box::new(ext.clone()),
             };
@@ -2360,6 +2380,7 @@ impl Chat {
             live: Vec::new(),
             live_doc: None,
             cancel: None,
+            used_at: HashMap::new(),
             conversations: HashMap::new(),
             renamed: HashMap::new(),
             mesh: None,
@@ -2373,8 +2394,11 @@ impl Chat {
             data_dir: dir.clone(),
             store: Arc::new(SessionFiles::new(project.join("conversations"))),
             writes: std::sync::OnceLock::new(),
+            pending_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            files,
             project,
             usage: Usage::default(),
+            call_usage: Usage::default(),
             catalog: Catalog::default(),
             catalogs: catalog_feed(dir.join("models.json")),
             settings,
@@ -2529,6 +2553,7 @@ impl Chat {
     /// plugins write their state down so the new binary starts from it.
     pub fn flush(&mut self) {
         self.client.flush();
+        self.files.flush();
         self.flush_writes();
     }
 
@@ -3681,7 +3706,18 @@ impl Chat {
                     *summary = Some(text);
                 }
             }
-            AgentUpdate::Usage(usage) => self.usage = usage,
+            AgentUpdate::Usage(usage) => {
+                // The event carries the run's total so far; keep this call's
+                // own share so the cache read updates with every model call
+                // instead of averaging the whole run.
+                self.call_usage = Usage {
+                    input: usage.input.saturating_sub(self.usage.input),
+                    output: usage.output.saturating_sub(self.usage.output),
+                    cache_read: usage.cache_read.saturating_sub(self.usage.cache_read),
+                    cache_write: usage.cache_write.saturating_sub(self.usage.cache_write),
+                };
+                self.usage = usage;
+            }
             AgentUpdate::Checkpoint(messages) => self.checkpoint_run(messages),
             AgentUpdate::Steered(text) => self
                 .live
@@ -4036,15 +4072,8 @@ impl Chat {
             self.append_to(doc, &format!("{clock}{body}\n"));
         }
         // The answer is in the session now: nothing left to recover.
-        let _ = self.writes().send(Save::Remove(doc, Slot::Live));
-        let limit = self.compactor.limit(
-            &self.settings.model,
-            self.entry().map_or(0, |entry| entry.context),
-        );
-        self.context.insert(
-            doc,
-            shroom_harness::engine::compact::estimate(&messages) as f64 / limit as f64,
-        );
+        self.queue(Save::Remove(doc, Slot::Live));
+        self.show_context(doc, &messages);
         // The agent leaves `messages` valid even after an error (every tool
         // call answered), so a continue picks up with full tool context.
         self.save_conversation(doc, &messages);
@@ -4091,7 +4120,9 @@ impl Chat {
         extra.insert("auto".into(), auto.into());
         extra.insert("can_continue".into(), can.into());
         let ctx = plugin_ctx(&self.session_key(doc), extra);
-        let next = self.ext.lock().settled(&ctx);
+        // Never wait on the plugins from a frame: if they are busy (a state
+        // save, an agent's call), the run simply settles without a follow-up.
+        let next = self.ext.try_lock().and_then(|mut ext| ext.settled(&ctx));
         self.stale_panel();
         if let Some(next) = next.filter(|_| can) {
             self.plugin_run(doc, next, true);
@@ -4251,9 +4282,7 @@ impl Chat {
                 if known.as_ref() == Some(&messages) {
                     return false;
                 }
-                let _ = self
-                    .writes()
-                    .send(Save::Put(doc, Slot::Log, transcript::write(&messages)));
+                self.queue(Save::Put(doc, Slot::Log, transcript::write(&messages)));
                 self.conversations.insert(doc, messages);
                 true
             }
@@ -4328,7 +4357,38 @@ impl Chat {
     /// the event loop those froze the window for as long as the disk took:
     /// minutes, with a nix build filling the write queue.
     fn writes(&self) -> &Sender<Save> {
-        self.writes.get_or_init(|| spawn_writer(self.store.clone()))
+        self.writes
+            .get_or_init(|| spawn_writer(self.store.clone(), self.pending_writes.clone()))
+    }
+
+    /// Queues a store write, counting it against its session until the
+    /// writer has landed it (see `flush_writes_for`).
+    fn queue(&self, save: Save) {
+        let doc = match &save {
+            Save::Put(doc, ..) | Save::Remove(doc, _) => Some(*doc),
+            Save::Flush(_) => None,
+        };
+        if let Some(doc) = doc {
+            let mut pending = self
+                .pending_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *pending.entry(doc).or_insert(0) += 1;
+        }
+        if self.writes().send(save).is_err()
+            && let Some(doc) = doc
+        {
+            let mut pending = self
+                .pending_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(left) = pending.get_mut(&doc) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    pending.remove(&doc);
+                }
+            }
+        }
     }
 
     /// Waits for everything queued to land: quitting, or restarting into a
@@ -4343,10 +4403,30 @@ impl Chat {
         }
     }
 
+    /// Waits for this session's queued writes to land, and no other's:
+    /// reading its last checkpoint must see it, without waiting behind
+    /// another session's fsync on a busy disk.
+    fn flush_writes_for(&self, doc: DocId) {
+        {
+            let pending = self
+                .pending_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.get(&doc).is_none_or(|left| *left == 0) {
+                return;
+            }
+        }
+        let Some(writer) = self.writes.get() else {
+            return;
+        };
+        let (ack, done) = mpsc::channel();
+        if writer.send(Save::Flush(ack)).is_ok() {
+            let _ = done.recv();
+        }
+    }
+
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
-        let _ = self
-            .writes()
-            .send(Save::Put(doc, Slot::Log, transcript::write(messages)));
+        self.queue(Save::Put(doc, Slot::Log, transcript::write(messages)));
         // Shared: the other apps read the same records. The sync thread
         // appends what the log already has, or says what replaced it.
         if let Some(mesh) = self.mesh.as_ref()
@@ -4354,6 +4434,17 @@ impl Chat {
         {
             mesh.link.log(key, &transcript::records(messages));
         }
+    }
+
+    /// How full `doc`'s context window is, by the same estimate the
+    /// compaction threshold uses; shown on the status line as it changes.
+    fn show_context(&mut self, doc: DocId, messages: &[Message]) {
+        let limit = self.compactor.limit(
+            &self.settings.model,
+            self.entry().map_or(0, |entry| entry.context),
+        );
+        let share = shroom_harness::engine::compact::estimate(messages) as f64 / limit as f64;
+        self.context.insert(doc, share);
     }
 
     /// A round of tool calls is done: save the run so far, so a crash or a
@@ -4364,9 +4455,10 @@ impl Chat {
         let Some(doc) = self.live_doc else {
             return;
         };
+        self.show_context(doc, &messages);
         self.save_conversation(doc, &messages);
         let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
-        let _ = self.writes().send(Save::Put(doc, Slot::Live, body));
+        self.queue(Save::Put(doc, Slot::Live, body));
         self.conversations.insert(doc, messages);
     }
 
@@ -4388,14 +4480,15 @@ impl Chat {
                 let clock = crate::clock_line(std::time::SystemTime::now());
                 self.append_to(doc, &format!("{clock}{body}*(stopped)*\n\n"));
             }
-            let _ = self.writes().send(Save::Remove(doc, Slot::Live));
+            self.queue(Save::Remove(doc, Slot::Live));
         }
     }
 
     fn load_conversation(&self, doc: DocId) -> Option<Vec<Message>> {
-        // Reading the last checkpoint means waiting for it: it may still be
-        // on the writer's thread.
-        self.flush_writes();
+        // Reading the last checkpoint means waiting for this session's own
+        // queued writes (it may still be on the writer's thread); another
+        // session's pending save must not hold this read up.
+        self.flush_writes_for(doc);
         if let Some(text) = self.store.read(doc, Slot::Log) {
             let records = transcript::parse(&text);
             if !records.is_empty() {
@@ -4650,7 +4743,7 @@ impl Chat {
         } else {
             "✓ finished work folded · ctrl+o shows it".into()
         });
-        self.settings.save(&self.settings_path);
+        self.settings.save(&self.settings_path, &self.files);
         self.invalidate_layout();
     }
 
@@ -4769,10 +4862,37 @@ impl Chat {
         // are what the mesh said, and publishing those would echo them back.
         let changing = matches!(action, Action::Append(_) | Action::Truncate(_));
         let renaming = matches!(action, Action::Rename(_));
+        let fresh = matches!(action, Action::New);
+        let named = match &action {
+            Action::AppendTo(doc, _) | Action::TruncateTo(doc, _) => Some(*doc),
+            _ => None,
+        };
+        let closed = match &action {
+            Action::Close(doc) => Some(*doc),
+            _ => None,
+        };
         self.client.dispatch(action);
         self.version += 1;
         let after = self.client.app().selected().map(|doc| doc.id);
+        // The file's mtime catches up once the writer lands the save; until
+        // then this stands in for it (see `sessions`).
+        let now = std::time::SystemTime::now();
+        if let Some(doc) = closed {
+            self.used_at.remove(&doc);
+        } else if fresh {
+            if let Some(doc) = after {
+                self.used_at.insert(doc, now);
+            }
+        } else if let Some(doc) = named {
+            self.used_at.insert(doc, now);
+        } else if changing && let Some(doc) = before {
+            self.used_at.insert(doc, now);
+        }
         if let Some(doc) = after.filter(|doc| Some(*doc) != before) {
+            // A session switch is a boundary: let the file queue land
+            // (settings, model picks, deletions and the log up to this
+            // action) so the session being opened reads what was written.
+            self.files.flush();
             self.restore_model(doc);
         }
         if let Some(doc) = after {
@@ -4792,7 +4912,7 @@ impl Chat {
     /// Save the picked model and thinking: as the default for new sessions,
     /// and as the selected session's own.
     fn remember_model(&self) {
-        self.settings.save(&self.settings_path);
+        self.settings.save(&self.settings_path, &self.files);
         if let Some(doc) = self.client.app().selected().map(|doc| doc.id) {
             self.save_session_model(doc);
         }
@@ -4804,12 +4924,16 @@ impl Chat {
             model: self.settings.model.clone(),
             effort: self.settings.effort,
         };
-        if let Some(dir) = path.parent()
-            && std::fs::create_dir_all(dir).is_ok()
-            && let Ok(text) = serde_json::to_string(&pick)
-        {
-            let _ = std::fs::write(path, text);
-        }
+        let Ok(text) = serde_json::to_string(&pick) else {
+            return;
+        };
+        self.files.work(move || {
+            if let Some(dir) = path.parent()
+                && std::fs::create_dir_all(dir).is_ok()
+            {
+                let _ = std::fs::write(path, &text);
+            }
+        });
     }
 
     /// Switch to the model and thinking session `doc` last used, if it saved
@@ -4823,7 +4947,7 @@ impl Chat {
         {
             self.settings.model = saved.model;
             self.settings.effort = saved.effort;
-            self.settings.save(&self.settings_path);
+            self.settings.save(&self.settings_path, &self.files);
         }
     }
 
@@ -4862,9 +4986,10 @@ impl Chat {
     /// The session list: most recent first, each with what it is doing,
     /// how long it is and when it was last used; the current one selected.
     fn open_picker(&mut self) {
-        // Recency is file mtime: land queued saves (in dispatch order)
-        // so the newest session sorts first, not the last one to flush.
-        self.client.flush();
+        // No waiting for the writer here: under a busy disk its fsync can
+        // take seconds, and the list must open at once. `sessions` takes the
+        // newer of the file's mtime and this app's in-memory write time, so
+        // a save that has not landed yet still sorts its session first.
         let sessions = self.sessions();
         let current = self.client.app().selected().map(|doc| doc.id);
         let items = self
@@ -4899,9 +5024,15 @@ impl Chat {
                 id: doc.id,
                 title: doc.title.clone(),
                 turns: count_turns(&doc.body),
-                used: std::fs::metadata(self.project.join(format!("{}.json", doc.id)))
-                    .and_then(|meta| meta.modified())
-                    .ok(),
+                used: {
+                    let on_disk = std::fs::metadata(self.project.join(format!("{}.json", doc.id)))
+                        .and_then(|meta| meta.modified())
+                        .ok();
+                    match (on_disk, self.used_at.get(&doc.id).copied()) {
+                        (Some(disk), Some(memory)) => Some(disk.max(memory)),
+                        (disk, memory) => disk.or(memory),
+                    }
+                },
             })
             .collect();
         sessions.sort_by(|a, b| b.used.cmp(&a.used).then(b.id.cmp(&a.id)));
@@ -5234,7 +5365,13 @@ impl Chat {
         let ctx = doc.map_or_else(String::new, |doc| {
             plugin_ctx(&self.session_key(doc), serde_json::Map::new())
         });
-        let reply = self.ext.lock().command_in(&command.name, args, &ctx);
+        let reply = match self.ext.try_lock() {
+            Some(mut ext) => ext.command_in(&command.name, args, &ctx),
+            None => {
+                self.notice = Some(format!("/{}: plugins are busy · try again", command.name));
+                return;
+            }
+        };
         self.stale_panel();
         let Some(mut dialog) = reply else {
             self.notice = Some(format!("/{}: nothing to show", command.name));
@@ -5650,14 +5787,7 @@ impl Chat {
             );
             return;
         }
-        let limit = self.compactor.limit(
-            &self.settings.model,
-            self.entry().map_or(0, |entry| entry.context),
-        );
-        self.context.insert(
-            doc,
-            shroom_harness::engine::compact::estimate(&messages) as f64 / limit as f64,
-        );
+        self.show_context(doc, &messages);
         self.save_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
         let note = compaction_note(before, after, &by, trigger);
@@ -5970,14 +6100,14 @@ impl Chat {
     /// remembered.
     fn cycle_density(&mut self) {
         self.settings.density = next_density(self.settings.density);
-        self.settings.save(&self.settings_path);
+        self.settings.save(&self.settings_path, &self.files);
         self.notice(format!("✓ density {}", density_name(self.settings.density)));
     }
 
     /// Show or hide the window's session sidebar (ctrl+b); remembered.
     fn toggle_sidebar(&mut self) {
         self.settings.sidebar = !self.settings.sidebar;
-        self.settings.save(&self.settings_path);
+        self.settings.save(&self.settings_path, &self.files);
     }
 
     /// A narrower content column (the window sets prose in a wider font).
@@ -6325,8 +6455,8 @@ impl Chat {
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
-        let _ = self.writes().send(Save::Remove(id, Slot::Conversation));
-        let _ = self.writes().send(Save::Remove(id, Slot::Log));
+        self.queue(Save::Remove(id, Slot::Conversation));
+        self.queue(Save::Remove(id, Slot::Log));
         // Unshared: the other apps keep their copy, this one asks for none.
         self.store.remove(id, Slot::Shared);
         if let Some(mesh) = self.mesh.as_mut()
@@ -6334,16 +6464,25 @@ impl Chat {
         {
             mesh.docs.remove(&key);
         }
-        let _ = std::fs::remove_file(self.model_path(id));
-        let _ = std::fs::remove_dir_all(self.project.join("agy").join(id.to_string()));
-        // ponytail: subagents still running keep going and may save once
-        // more; stop them through the worker if that ever matters.
-        let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
-        let _ = std::fs::remove_dir_all(self.checkpoints(id));
         self.dispatch(Action::Close(id));
         if self.client.app().selected().is_none() {
             self.dispatch(Action::New);
         }
+        // Removing a session's files can take a while (checkpoint repos,
+        // agent logs): it runs on the file queue and lands on the next
+        // switch or quit.
+        let model = self.model_path(id);
+        let agy = self.project.join("agy").join(id.to_string());
+        // ponytail: subagents still running keep going and may save once
+        // more; stop them through the worker if that ever matters.
+        let agents = self.project.join("agents").join(id.to_string());
+        let checkpoints = self.checkpoints(id);
+        self.files.work(move || {
+            let _ = std::fs::remove_file(model);
+            let _ = std::fs::remove_dir_all(agy);
+            let _ = std::fs::remove_dir_all(agents);
+            let _ = std::fs::remove_dir_all(checkpoints);
+        });
         self.scroll = 0;
     }
 
@@ -6385,10 +6524,11 @@ impl Chat {
     /// conversation, under its own id when that is free, else the next one
     /// (ids are per project, so two projects both have a `1.json`).
     fn move_session(&mut self, doc: DocId, target: &std::path::Path) -> DocId {
-        // The files are about to move: queued saves land first, or the
-        // copy below reads a stale document (and the remove would be
-        // undone by a save landing after it).
+        // The files are about to move: queued saves and file work land
+        // first, or the copy below reads a stale document (and the remove
+        // would be undone by a save landing after it).
         self.client.flush();
+        self.files.flush();
         let id = self.free_id(target, doc);
         let conversations = target.join("conversations");
         let _ = std::fs::create_dir_all(&conversations);
@@ -6525,7 +6665,7 @@ impl Chat {
                 true
             }
         };
-        self.settings.save(&self.settings_path);
+        self.settings.save(&self.settings_path, &self.files);
         // Order numbers shift for every model in the list.
         let entries: Option<Vec<&Entry>> = self
             .model_keys
@@ -7025,11 +7165,13 @@ impl Chat {
         self.save_session_model(doc);
         let session = self.session_key(doc);
         // What the plugins want the model to keep in mind, with this turn's
-        // message (never the system prompt: its cache stays warm).
-        let reminders = self
-            .ext
-            .lock()
-            .remind(&plugin_ctx(&session, serde_json::Map::new()));
+        // message (never the system prompt: its cache stays warm). If the
+        // plugins are busy (a state save), go ahead without reminders rather
+        // than make the user's message wait on the UI thread.
+        let reminders = match self.ext.try_lock() {
+            Some(mut ext) => ext.remind(&plugin_ctx(&session, serde_json::Map::new())),
+            None => Vec::new(),
+        };
         if !reminders.is_empty() {
             let text = reminders.join("\n\n");
             match messages.last_mut() {
@@ -7041,7 +7183,9 @@ impl Chat {
                 _ => messages.push(Message::user(text)),
             }
         }
-        let functions = self.ext.lock().functions();
+        // Fresh when the plugins are free, else their last snapshot: never
+        // a wait on the UI thread.
+        let functions = self.ext.functions();
         let plugins = (!functions.is_empty()).then(|| {
             let names = functions
                 .iter()
@@ -7059,6 +7203,7 @@ impl Chat {
             };
             (Arc::new(tools) as Arc<dyn shroom_harness::js::Host>, docs)
         });
+        self.show_context(doc, &messages);
         let cancel = CancellationToken::new();
         let inbox = Inbox::default();
         let job = Job {
@@ -7086,6 +7231,7 @@ impl Chat {
         self.live.clear();
         self.live_version = self.live_version.wrapping_add(1);
         self.usage = Usage::default();
+        self.call_usage = Usage::default();
         self.clock.start();
         true
     }
@@ -7528,9 +7674,9 @@ impl Chat {
             } else {
                 String::new()
             };
-            // How much of what this run sent came from the prompt cache
+            // How much of the latest call's prompt came from the cache
             // (cheaper and faster); nothing to say before it reuses any.
-            let tokens = match cached_share(&self.usage) {
+            let tokens = match cached_share(&self.call_usage) {
                 Some(share) if share >= 1.0 => format!("{tokens} · {share:.0}% reused"),
                 _ => tokens,
             };
@@ -8956,7 +9102,9 @@ impl Chat {
 impl Drop for Chat {
     /// A checkpoint queued but not yet written must not die with the chat:
     /// quitting, or a test that drops one and opens the next, waits for it.
+    /// Queued file work (log, settings, picks, deletions) lands too.
     fn drop(&mut self) {
+        self.files.flush();
         self.flush_writes();
     }
 }
@@ -8976,7 +9124,10 @@ enum Save {
 ///
 /// Reads stay direct on the calling thread; they happen at start and when a
 /// session is opened, never in the middle of a run's writes.
-fn spawn_writer(store: Arc<dyn Store>) -> Sender<Save> {
+fn spawn_writer(
+    store: Arc<dyn Store>,
+    pending: Arc<std::sync::Mutex<HashMap<DocId, usize>>>,
+) -> Sender<Save> {
     let (tx, rx) = mpsc::channel::<Save>();
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
@@ -8989,17 +9140,37 @@ fn spawn_writer(store: Arc<dyn Store>) -> Sender<Save> {
                 }
             }
             let mut latest: HashMap<(DocId, Slot), Option<String>> = HashMap::new();
+            let mut taken: HashMap<DocId, usize> = HashMap::new();
             for save in batch {
                 match save {
-                    Save::Put(doc, slot, text) => latest.insert((doc, slot), Some(text)),
-                    Save::Remove(doc, slot) => latest.insert((doc, slot), None),
-                    Save::Flush(_) => None,
+                    Save::Put(doc, slot, text) => {
+                        *taken.entry(doc).or_insert(0) += 1;
+                        latest.insert((doc, slot), Some(text));
+                    }
+                    Save::Remove(doc, slot) => {
+                        *taken.entry(doc).or_insert(0) += 1;
+                        latest.insert((doc, slot), None);
+                    }
+                    Save::Flush(_) => {}
                 };
             }
             for ((doc, slot), text) in latest {
                 match text {
                     Some(text) => store.write(doc, slot, &text),
                     None => store.remove(doc, slot),
+                }
+            }
+            // Landed: clear these before telling a waiter, so the waiter
+            // sees nothing pending when it wakes.
+            {
+                let mut waiting = pending.lock().unwrap_or_else(|e| e.into_inner());
+                for (doc, count) in taken {
+                    if let Some(left) = waiting.get_mut(&doc) {
+                        *left = left.saturating_sub(count);
+                        if *left == 0 {
+                            waiting.remove(&doc);
+                        }
+                    }
                 }
             }
             for ack in acks {
@@ -9018,7 +9189,7 @@ mod tests {
     fn the_writer_lands_the_last_text_and_waits_when_asked() {
         use shroom_harness::engine::store::{Memory, Store};
         let store = Memory::new();
-        let writer = super::spawn_writer(store.clone());
+        let writer = super::spawn_writer(store.clone(), Default::default());
         let ack = || {
             let (tx, done) = std::sync::mpsc::channel();
             writer.send(super::Save::Flush(tx)).unwrap();
@@ -10987,6 +11158,44 @@ mod motion_tests {
     }
 
     #[test]
+    fn queued_file_writes_land_on_switch_close_and_delete() {
+        let (mut chat, dir) = chat();
+        let a = chat.client.app().selected().unwrap().id;
+        chat.dispatch(Action::Append("❯ hi\nhello\n".into()));
+        chat.settings.model = "anthropic/claude-opus".into();
+        chat.save_session_model(a);
+        // The pick is queued; switching sessions flushes it first.
+        chat.dispatch(Action::New);
+        assert!(
+            chat.model_path(a).exists(),
+            "the pick landed before the switch"
+        );
+
+        // Removing a session's files can be slow: it is queued, and a flush
+        // waits for it.
+        let b = chat.client.app().selected().unwrap().id;
+        chat.save_session_model(b);
+        let path = chat.model_path(b);
+        chat.files.flush();
+        assert!(path.exists());
+        let agents = chat.project.join("agents").join(b.to_string());
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("agent.log"), "x").unwrap();
+        chat.delete_session(b);
+        chat.files.flush();
+        assert!(!path.exists(), "deleted session's pick is gone");
+        assert!(!agents.exists(), "deleted session's files are gone");
+
+        // A queued write still lands when the chat is dropped (quit).
+        let c = chat.client.app().selected().unwrap().id;
+        chat.save_session_model(c);
+        let path = chat.model_path(c);
+        drop(chat);
+        assert!(path.exists(), "drop flushed the queue");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn exact_conversations_survive_a_restart() {
         use shroom_harness::ai::{Content, Message};
         let (chat, dir) = chat();
@@ -11012,6 +11221,71 @@ mod motion_tests {
             "tool calls and results kept"
         );
         assert_eq!(reopened.load_conversation(doc + 99), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reading_a_session_does_not_wait_for_another_sessions_save() {
+        use shroom_harness::ai::Message;
+        use shroom_harness::engine::store::{Memory, Store};
+
+        /// Holds writes until opened, standing in for a disk under load.
+        struct Gated {
+            inner: Arc<Memory>,
+            open: std::sync::Mutex<bool>,
+            cv: std::sync::Condvar,
+        }
+        impl Store for Gated {
+            fn read(&self, doc: super::DocId, slot: super::Slot) -> Option<String> {
+                self.inner.read(doc, slot)
+            }
+            fn write(&self, doc: super::DocId, slot: super::Slot, text: &str) {
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cv.wait(open).unwrap();
+                }
+                drop(open);
+                self.inner.write(doc, slot, text);
+            }
+            fn remove(&self, doc: super::DocId, slot: super::Slot) {
+                self.inner.remove(doc, slot);
+            }
+            fn docs(&self, slot: super::Slot) -> Vec<super::DocId> {
+                self.inner.docs(slot)
+            }
+        }
+
+        let (_, dir) = chat();
+        let store = Arc::new(Gated {
+            inner: Memory::new(),
+            open: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        });
+        let chat = Chat::open_with_store(dir.clone(), dir.clone(), store.clone());
+        let doc = chat.client.app().selected().unwrap().id;
+        chat.save_conversation(doc, &[Message::user("kept")]);
+        let release = store.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            *release.open.lock().unwrap() = true;
+            release.cv.notify_all();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Another session's read must not wait for doc's blocked write.
+        let started = Instant::now();
+        assert_eq!(chat.load_conversation(doc + 99), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "waited on another session's write: {:?}",
+            started.elapsed()
+        );
+        // Its own read still waits for and sees its pending write.
+        assert_eq!(
+            chat.load_conversation(doc).map(|m| m[0].text()),
+            Some("kept".into())
+        );
+        drop(chat);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11372,6 +11646,7 @@ mod motion_tests {
         assert_eq!(seen, [0, -1, -2]);
         // Remembered across restarts.
         chat.run_command(Command::Density);
+        chat.files.flush();
         let saved = Settings::load(&chat.settings_path);
         assert_eq!(saved.density, 0);
         let _ = std::fs::remove_dir_all(dir);
@@ -11902,6 +12177,62 @@ mod motion_tests {
         assert!(shown[2] > 20 && shown[2] < 80, "counts through: {shown:?}");
         assert!(shown.windows(2).all(|w| w[1] >= w[0]), "{shown:?}");
         assert_eq!(*shown.last().unwrap(), 80);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_context_meter_moves_with_each_tool_round() {
+        use super::AgentUpdate;
+        use shroom_harness::ai::Message;
+        let (mut chat, dir) = chat();
+        let doc = chat.client.app().selected().unwrap().id;
+        chat.live_doc = Some(doc);
+        chat.apply(AgentUpdate::Checkpoint(vec![Message::user("hi")]));
+        let before = chat.context[&doc];
+        chat.apply(AgentUpdate::Checkpoint(vec![
+            Message::user("hi"),
+            Message::assistant(Vec::new()),
+            Message::tool("call", "x".repeat(40_000)),
+        ]));
+        let after = chat.context[&doc];
+        assert!(
+            after > before,
+            "the meter grew during the run: {before} -> {after}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_spinner_reads_each_calls_cache_share() {
+        use super::AgentUpdate;
+        use shroom_harness::ai::Usage;
+        let (mut chat, dir) = chat();
+        let doc = chat.client.app().selected().unwrap().id;
+        chat.live_doc = Some(doc);
+        chat.clock.start();
+        let t = Instant::now();
+        let shown = |chat: &mut Chat, t: Instant| text(&chat.frame_at(140, 30, t)).join("\n");
+        chat.apply(AgentUpdate::Usage(Usage {
+            input: 1000,
+            output: 100,
+            cache_read: 800,
+            cache_write: 0,
+        }));
+        let first = shown(&mut chat, t);
+        assert!(first.contains("80% reused"), "{first}");
+        // The next model call: 1500 prompt tokens, 400 of them cached.
+        chat.apply(AgentUpdate::Usage(Usage {
+            input: 2500,
+            output: 150,
+            cache_read: 1200,
+            cache_write: 200,
+        }));
+        let second = shown(&mut chat, t + FRAME);
+        assert!(second.contains("27% reused"), "{second}");
+        assert!(
+            !second.contains("80% reused"),
+            "it replaced the old share: {second}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

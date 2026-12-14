@@ -8,10 +8,15 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use shroom_core::{Action, Event};
+
+mod queue;
+
+pub use queue::FileQueue;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -31,24 +36,37 @@ pub enum Body {
 }
 
 /// Open handle. Writes are append-only; a session file is never rewritten.
+/// Records are written on the file queue's thread, never on the UI thread.
 pub struct Session {
     path: PathBuf,
-    writer: BufWriter<File>,
     seq: u64,
+    queue: FileQueue,
+    writer: Arc<Mutex<BufWriter<File>>>,
 }
 
 impl Session {
     /// Creates `dir` and a new `<unix_ms>-<pid>.jsonl` file inside it.
     pub fn create(dir: impl AsRef<Path>) -> io::Result<Self> {
+        Self::create_with(dir, FileQueue::spawn())
+    }
+
+    /// [`Session::create`] with its appends going through `queue`: a caller
+    /// with a file queue of its own (the UI) shares it, so one flush lands
+    /// both the log and the other queued files.
+    pub fn create_with(dir: impl AsRef<Path>, queue: FileQueue) -> io::Result<Self> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
         let id = format!("{}-{}", now_ms(), std::process::id());
         let path = dir.join(format!("{id}.jsonl"));
-        Self::open(path)
+        Self::open_with(path, queue)
     }
 
     /// Opens an existing log and continues its sequence.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with(path, FileQueue::spawn())
+    }
+
+    fn open_with(path: impl Into<PathBuf>, queue: FileQueue) -> io::Result<Self> {
         let path = path.into();
         // A brand-new log does not exist yet; that is not an error.
         let next = match read(&path) {
@@ -59,8 +77,9 @@ impl Session {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             path,
-            writer: BufWriter::new(file),
             seq: next,
+            queue,
+            writer: Arc::new(Mutex::new(BufWriter::new(file))),
         })
     }
 
@@ -72,7 +91,9 @@ impl Session {
         self.seq
     }
 
-    /// Appends one record and flushes it, so a crash loses nothing already returned.
+    /// Queues one record on the file queue. The write happens in order on
+    /// the queue's thread; [`Session::flush`] waits for it (a crash loses at
+    /// most what is still queued since the last flush).
     pub fn append(&mut self, body: Body) -> io::Result<u64> {
         let seq = self.seq;
         let record = Record {
@@ -82,10 +103,25 @@ impl Session {
         };
         let mut line = sonic_rs::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        self.writer.write_all(&line)?;
-        self.writer.flush()?;
+        let writer = self.writer.clone();
+        self.queue.work(move || {
+            let mut writer = writer.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = writer.write_all(&line);
+            let _ = writer.flush();
+        });
         self.seq += 1;
         Ok(seq)
+    }
+
+    /// Waits until everything queued before this call has been written.
+    pub fn flush(&self) {
+        self.queue.flush();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -116,6 +152,10 @@ impl shroom_core::Hooks for Session {
 
     fn event(&mut self, event: &Event) {
         let _ = self.append(Body::Event(event.clone()));
+    }
+
+    fn flush(&mut self) {
+        Session::flush(self);
     }
 }
 
@@ -157,6 +197,7 @@ mod tests {
             2
         );
 
+        session.flush();
         let records = read(session.path()).unwrap();
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].body, Body::Action(Action::New));

@@ -6,8 +6,8 @@
 // Each session has its own list (the ctx names the session), kept in the
 // plugin's state, so it survives compaction, a reload and a restart.
 
-import { Json, parse, ARR, NUM, OBJ, STR } from "../sdk/json";
-import { inputJson, outputJson } from "../sdk/io";
+import { Json, parse, stringify, ARR, NUM, OBJ, STR } from "../sdk/json";
+import { inputJson, output, outputJson } from "../sdk/io";
 import { card, fail, nothing, ok, panel, remind } from "../sdk/reply";
 import { afterFirstWord, clip, firstWord, neutral, oneLine, plural } from "../sdk/text";
 
@@ -448,6 +448,7 @@ export function shroom_functions(): i32 {
 }
 
 export function shroom_call(): i32 {
+  stateChanged();
   const call = inputJson();
   const name = call.str("name");
   const args = call.get("args");
@@ -505,6 +506,7 @@ export function shroom_commands(): i32 {
 }
 
 export function shroom_command(): i32 {
+  stateChanged();
   const input = inputJson();
   const ctx = input.get("ctx");
   const args = input.str("args").trim();
@@ -578,6 +580,7 @@ export function shroom_panel(): i32 {
 // --- keeping the model on it ------------------------------------------------
 
 export function shroom_remind(): i32 {
+  stateChanged();
   const board = boardOf(inputJson());
   if (board == null || openCount(board) == 0) return nothing();
   let active = false;
@@ -616,6 +619,7 @@ export function shroom_remind(): i32 {
 }
 
 export function shroom_settled(): i32 {
+  stateChanged();
   const ctx = inputJson();
   const board = boardOf(ctx);
   if (board != null && ctx.str("outcome") == "done") board.idle++;
@@ -625,11 +629,27 @@ export function shroom_settled(): i32 {
 // --- state ------------------------------------------------------------------
 
 export function shroom_init(): i32 {
+  stateChanged();
   loadState(inputJson());
   return 0;
 }
 
+// The state is ~100 KB with a full board, and building + stringifying it in
+// AssemblyScript took ~200 ms. The host asks for it periodically to checkpoint
+// the plugins, so keep the text until something can have changed it: an
+// unchanged ask then only hands the cached string out.
+let stateCache: string = "";
+let stateValid: bool = false;
+
+function stateChanged(): void {
+  stateValid = false;
+}
+
 export function shroom_state(): i32 {
-  outputJson(stateJson());
+  if (!stateValid) {
+    stateCache = stringify(stateJson());
+    stateValid = true;
+  }
+  output(stateCache);
   return 0;
 }

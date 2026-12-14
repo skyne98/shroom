@@ -97,6 +97,9 @@ pub struct Ext {
     checked: Option<Instant>,
     /// When the running plugins' state was last written.
     saved: Option<Instant>,
+    /// A plugin was asked something that can change its state since the last
+    /// save. Periodic saves skip the plugin calls while this is false.
+    dirty: bool,
     /// The state of plugins that are not running (a build that did not load,
     /// or whose init failed), by file: the next build of it starts from it.
     stash: HashMap<PathBuf, Vec<u8>>,
@@ -115,6 +118,10 @@ struct Loaded {
     commands: Vec<PluginCommand>,
     /// What it added to the model's `js` tool when it started.
     functions: PluginFunctions,
+    /// Whether it exports the action and view hooks: most plugins do not, and
+    /// a frame must not serialize the view or call a missing export for them.
+    action: bool,
+    view: bool,
 }
 
 impl Loaded {
@@ -144,6 +151,8 @@ impl Loaded {
         } else {
             PluginFunctions::default()
         };
+        let action = plugin.function_exists(ACTION_HOOK);
+        let view = plugin.function_exists(VIEW_HOOK);
         #[cfg(test)]
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
@@ -152,6 +161,8 @@ impl Loaded {
             saved: None,
             commands,
             functions,
+            action,
+            view,
         })
     }
 
@@ -259,6 +270,7 @@ impl Ext {
         ext.dir = dir.as_ref().to_path_buf();
         ext.reload();
         ext.saved = Some(Instant::now());
+        ext.dirty = true;
         ext
     }
 
@@ -271,12 +283,16 @@ impl Ext {
         if plugin.function_exists(INIT_HOOK) {
             plugin.call::<&[u8], &[u8]>(INIT_HOOK, b"null")?;
         }
+        let action = plugin.function_exists(ACTION_HOOK);
+        let view = plugin.function_exists(VIEW_HOOK);
         self.plugins.push(Loaded {
             stamp: file_stamp(&path),
             plugin,
             saved: None,
             commands: Vec::new(),
             functions: PluginFunctions::default(),
+            action,
+            view,
         });
         Ok(())
     }
@@ -321,6 +337,8 @@ impl Ext {
             self.retire(loaded);
         }
         self.plugins = plugins;
+        // A rebuilt or new plugin may have migrated its state in init.
+        self.dirty = true;
     }
 
     /// Takes an instance out of service: its state now (else the last one
@@ -330,8 +348,9 @@ impl Ext {
         let state = loaded.state().or_else(|| self.old_state(&path));
         if let Some(state) = &state
             && loaded.saved.as_ref() != Some(state)
+            && let Some(to) = self.state_path(&path)
         {
-            self.write_state(&path, state);
+            write_state(&to, state);
         }
         state
     }
@@ -356,25 +375,14 @@ impl Ext {
         Some(self.dir.join("state").join(name).with_extension("json"))
     }
 
-    /// Writes a plugin's state, whole or not at all (through a temp file).
-    fn write_state(&self, path: &Path, state: &[u8]) {
-        let Some(to) = self.state_path(path) else {
-            return;
-        };
-        let Some(parent) = to.parent() else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(parent);
-        let tmp = to.with_extension("json.tmp");
-        if std::fs::write(&tmp, state).is_ok() {
-            let _ = std::fs::rename(&tmp, &to);
-        }
-    }
-
-    /// Writes every running plugin's state that changed since it was last
-    /// written.
-    pub fn save(&mut self) {
+    /// The state files to write for state that moved since it was last
+    /// written, updating the bookkeeping. The writing itself is the caller's,
+    /// after the lock is dropped: a busy disk must not hold up the plugins
+    /// for a frame, a command or an agent's call.
+    fn save_states(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
         self.saved = Some(Instant::now());
+        self.dirty = false;
+        let mut writes = Vec::new();
         for index in 0..self.plugins.len() {
             let Some(state) = self.plugins[index].state() else {
                 continue;
@@ -382,21 +390,41 @@ impl Ext {
             if self.plugins[index].saved.as_ref() == Some(&state) {
                 continue;
             }
-            let path = self.plugins[index].stamp.0.clone();
-            self.write_state(&path, &state);
-            self.plugins[index].saved = Some(state);
+            let Some(to) = self.state_path(&self.plugins[index].stamp.0) else {
+                continue;
+            };
+            self.plugins[index].saved = Some(state.clone());
+            writes.push((to, state));
+        }
+        writes
+    }
+
+    /// Writes every running plugin's state that changed since it was last
+    /// written.
+    pub fn save(&mut self) {
+        for (to, state) in self.save_states() {
+            write_state(&to, &state);
         }
     }
 
+    /// State that moved, at most every two seconds, when anything was asked
+    /// that could have changed it, as (path, bytes) to write. Runs on the
+    /// saver thread (never a frame): asking a plugin for its state can be
+    /// slow (the tasks plugin took ~200 ms with a full board).
+    fn take_saves_if_due(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
+        if !self.dirty || self.saved.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+            return Vec::new();
+        }
+        self.save_states()
+    }
+
     /// Reloads what changed, at most every 250 ms (editing a plugin is like
-    /// the binary swapping itself in: it should not need a restart), and
-    /// saves state that moved, at most every two seconds.
+    /// the binary swapping itself in: it should not need a restart). State is
+    /// saved by [`Self::save_if_due`] on a thread of its own, never here: a
+    /// frame must not wait on a plugin call.
     fn refresh(&mut self) {
         if self.dir.as_os_str().is_empty() {
             return;
-        }
-        if self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
-            self.save();
         }
         if self.checked.is_some_and(|at| at.elapsed() < RELOAD_EVERY) {
             return;
@@ -417,10 +445,24 @@ impl Ext {
     /// What every plugin adds to the model's `js` tool, in load order.
     pub fn functions(&mut self) -> Vec<PluginFunctions> {
         self.refresh();
+        self.functions_snapshot()
+    }
+
+    /// What the running plugins offer without refreshing: read and cached
+    /// off the lock, so starting a run never waits for a plugin state save.
+    fn functions_snapshot(&self) -> Vec<PluginFunctions> {
         self.plugins
             .iter()
             .filter(|loaded| !loaded.functions.names.is_empty())
             .map(|loaded| loaded.functions.clone())
+            .collect()
+    }
+
+    /// A plugin's declared commands without refreshing (see [`Self::commands`]).
+    fn commands_snapshot(&self) -> Vec<PluginCommand> {
+        self.plugins
+            .iter()
+            .flat_map(|loaded| loaded.commands.iter().cloned())
             .collect()
     }
 
@@ -433,10 +475,11 @@ impl Ext {
             .iter_mut()
             .find(|loaded| loaded.functions.names.iter().any(|n| n == name))
             .ok_or_else(|| format!("{name}: no plugin offers it (removed?)"))?;
-        loaded
+        let reply = loaded
             .plugin
-            .call::<&[u8], Vec<u8>>(CALL_HOOK, &call_payload(name, args, ctx))
-            .map_err(|err| format!("{name}: the plugin failed: {err}"))
+            .call::<&[u8], Vec<u8>>(CALL_HOOK, &call_payload(name, args, ctx));
+        self.dirty = true;
+        reply.map_err(|err| format!("{name}: the plugin failed: {err}"))
     }
 
     /// Runs a plugin's command in a session (`ctx`).
@@ -451,6 +494,7 @@ impl Ext {
             .plugin
             .call::<&[u8], Vec<u8>>(COMMAND_HOOK, &payload)
             .ok()?;
+        self.dirty = true;
         if reply.is_empty() {
             return None;
         }
@@ -461,16 +505,22 @@ impl Ext {
     fn ask(&mut self, hook: &str, payload: &[u8]) -> Vec<Vec<u8>> {
         self.refresh();
         let mut replies = Vec::new();
+        let mut called = false;
         for loaded in &mut self.plugins {
             if !loaded.plugin.function_exists(hook) {
                 continue;
             }
+            called = true;
             if let Ok(reply) = loaded.plugin.call::<&[u8], Vec<u8>>(hook, payload)
                 && !reply.is_empty()
                 && reply != b"null"
             {
                 replies.push(reply);
             }
+        }
+        // Hooks asked here (a run starting or ending) can move a plugin's state.
+        if called {
+            self.dirty = true;
         }
         replies
     }
@@ -534,6 +584,14 @@ impl Ext {
     /// through the chain. Errors and empty replies leave the payload alone.
     fn call(&mut self, hook: &str, mut payload: Vec<u8>) -> Vec<u8> {
         for loaded in &mut self.plugins {
+            let asked = match hook {
+                ACTION_HOOK => loaded.action,
+                VIEW_HOOK => loaded.view,
+                _ => true,
+            };
+            if !asked {
+                continue;
+            }
             if let Ok(reply) = loaded.plugin.call::<&[u8], Vec<u8>>(hook, &payload)
                 && !reply.is_empty()
             {
@@ -550,6 +608,18 @@ impl Drop for Ext {
         if !self.dir.as_os_str().is_empty() {
             self.save();
         }
+    }
+}
+
+/// Writes a plugin's state, whole or not at all (through a temp file).
+fn write_state(to: &Path, state: &[u8]) {
+    let Some(parent) = to.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    let tmp = to.with_extension("json.tmp");
+    if std::fs::write(&tmp, state).is_ok() {
+        let _ = std::fs::rename(&tmp, to);
     }
 }
 
@@ -581,11 +651,12 @@ impl Hooks for Ext {
     fn action(&mut self, action: Action) -> Option<Action> {
         // A rebuilt plugin is picked up here, before it is asked anything.
         self.refresh();
-        // No plugin, no JSON - the common path costs nothing.
-        if self.plugins.is_empty() {
+        // No plugin with the hook, no JSON - the common path costs nothing.
+        if !self.plugins.iter().any(|loaded| loaded.action) {
             return Some(action);
         }
         let payload = self.call(ACTION_HOOK, sonic_rs::to_vec(&action).ok()?);
+        self.dirty = true;
         sonic_rs::from_slice(&payload).ok()
     }
 
@@ -595,12 +666,15 @@ impl Hooks for Ext {
         // win comes from borrowed `&str` fields, not from SIMD, so large
         // payloads should deserialize borrowed.
         self.refresh();
-        if self.plugins.is_empty() {
+        // No plugin with the hook: the view is not even serialized (it holds
+        // the whole transcript, and this runs every frame).
+        if !self.plugins.iter().any(|loaded| loaded.view) {
             return;
         }
         let Ok(payload) = sonic_rs::to_vec(&*view) else {
             return;
         };
+        self.dirty = true;
         if let Ok(decorated) = sonic_rs::from_slice(&self.call(VIEW_HOOK, payload)) {
             *view = decorated;
         }
@@ -612,10 +686,7 @@ impl Hooks for Ext {
 
     fn commands(&mut self) -> Vec<PluginCommand> {
         self.refresh();
-        self.plugins
-            .iter()
-            .flat_map(|loaded| loaded.commands.iter().cloned())
-            .collect()
+        self.commands_snapshot()
     }
 
     /// The plugin that declared the name runs it; its reply is the card.
@@ -634,45 +705,120 @@ impl Hooks for Ext {
 /// clone, the agent thread calls the plugins' functions through another.
 /// Each use holds the lock for one plugin call.
 #[derive(Clone, Default)]
-pub struct Shared(Arc<Mutex<Ext>>);
+pub struct Shared {
+    ext: Arc<Mutex<Ext>>,
+    /// The last commands and model functions the plugins offered, kept
+    /// outside the lock: opening the menu or starting a run uses them while
+    /// the plugins are busy (a state save, an agent's plugin call).
+    commands: Arc<Mutex<Vec<PluginCommand>>>,
+    functions: Arc<Mutex<Vec<PluginFunctions>>>,
+}
 
 impl Shared {
     pub fn new(ext: Ext) -> Self {
-        Self(Arc::new(Mutex::new(ext)))
+        let shared = Self {
+            commands: Arc::new(Mutex::new(ext.commands_snapshot())),
+            functions: Arc::new(Mutex::new(ext.functions_snapshot())),
+            ext: Arc::new(Mutex::new(ext)),
+        };
+        // State is saved here, off the UI and agent threads. try_lock keeps a
+        // slow plugin state call from ever holding up a frame (the client
+        // skips plugin decoration while the saver has the lock) or an agent
+        // call longer than one state extraction; the state files are written
+        // after the lock is dropped, so a busy disk holds nobody up either.
+        let weak = Arc::downgrade(&shared.ext);
+        let _ = std::thread::Builder::new()
+            .name("shroom-ext-save".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let writes = match inner.try_lock() {
+                        Ok(mut ext) => ext.take_saves_if_due(),
+                        Err(_) => Vec::new(),
+                    };
+                    drop(inner);
+                    for (to, state) in writes {
+                        write_state(&to, &state);
+                    }
+                }
+            });
+        shared
     }
 
     /// The plugins, for one call (a poisoned lock still works: a panic in
     /// one call leaves the plugins as they were).
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Ext> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.ext.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// The plugins if nobody is using them (a frame must not wait on a
     /// plugin call the agent thread is making).
     pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Ext>> {
-        match self.0.try_lock() {
+        match self.ext.try_lock() {
             Ok(guard) => Some(guard),
             Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The model's plugin functions: fresh if the plugins are free, else the
+    /// last snapshot. Starting a run never waits for a state save.
+    pub fn functions(&self) -> Vec<PluginFunctions> {
+        match self.try_lock() {
+            Some(mut ext) => {
+                let functions = ext.functions();
+                *self.functions.lock().unwrap_or_else(|err| err.into_inner()) = functions.clone();
+                functions
+            }
+            None => self
+                .functions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
         }
     }
 }
 
 impl Hooks for Shared {
     fn action(&mut self, action: Action) -> Option<Action> {
-        self.lock().action(action)
+        // Never wait on a plugin call from the UI thread: if the plugins are
+        // busy (a plugin call on the agent thread, the saver), this action
+        // goes through untouched, as if no plugin had the hook.
+        match self.try_lock() {
+            Some(mut ext) => ext.action(action),
+            None => Some(action),
+        }
     }
 
     fn view(&mut self, view: &mut View) {
-        self.lock().view(view);
+        if let Some(mut ext) = self.try_lock() {
+            ext.view(view);
+        }
     }
 
     fn event(&mut self, event: &shroom_core::Event) {
-        self.lock().event(event);
+        if let Some(mut ext) = self.try_lock() {
+            ext.event(event);
+        }
     }
 
     fn commands(&mut self) -> Vec<PluginCommand> {
-        self.lock().commands()
+        // The menu opens now, with the last snapshot if the plugins are busy.
+        match self.try_lock() {
+            Some(mut ext) => {
+                let commands = ext.commands();
+                *self.commands.lock().unwrap_or_else(|err| err.into_inner()) = commands.clone();
+                commands
+            }
+            None => self
+                .commands
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
+        }
     }
 
     fn command(&mut self, name: &str, args: &str) -> Option<Dialog> {
@@ -1087,6 +1233,63 @@ mod tests {
         ext.checked = None;
         ext.view(&mut View::default());
         assert_eq!(ext.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commands_come_from_the_snapshot_while_the_plugins_are_busy() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        std::fs::write(dir.join("demo.wasm"), wat::parse_str(COMMANDS).unwrap()).unwrap();
+        let shared = Shared::new(Ext::load_dir(&dir));
+        let _busy = shared.lock();
+        // Another thread (or a lock held by a state save) must not keep the
+        // menu waiting: the last snapshot answers.
+        let commands = Hooks::commands(&mut shared.clone());
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "demo");
+        drop(_busy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_saver_writes_state_the_frame_never_asks_for() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir();
+        let saved = dir.join("state").join("keeper.json");
+        std::fs::write(dir.join("keeper.wasm"), keeper("", "", 0)).unwrap();
+        let mut ext = Ext::load_dir(&dir);
+
+        ext.view(&mut titled("changed"));
+        assert!(!saved.exists(), "a frame does not write state");
+        // Even past the interval, refresh only looks at the directory.
+        ext.saved = Some(Instant::now() - Duration::from_secs(10));
+        ext.checked = None;
+        ext.refresh();
+        assert!(!saved.exists(), "refresh does not ask for state");
+        for (to, state) in ext.take_saves_if_due() {
+            super::write_state(&to, &state);
+        }
+        let on_disk = std::fs::read_to_string(&saved).expect("saved");
+        assert!(on_disk.contains("changed"), "{on_disk}");
+
+        // Nothing moved since: the next due check asks nothing.
+        std::fs::remove_file(&saved).unwrap();
+        ext.saved = Some(Instant::now() - Duration::from_secs(10));
+        ext.plugins[0].saved = None;
+        assert!(
+            ext.take_saves_if_due().is_empty(),
+            "clean plugins are left alone"
+        );
+        assert!(!saved.exists(), "clean plugins are left alone");
+
+        // A view that changes state is saved again once due.
+        ext.view(&mut titled("again"));
+        for (to, state) in ext.take_saves_if_due() {
+            super::write_state(&to, &state);
+        }
+        let on_disk = std::fs::read_to_string(&saved).expect("saved again");
+        assert!(on_disk.contains("again"), "{on_disk}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
