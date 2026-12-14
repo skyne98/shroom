@@ -54,8 +54,11 @@ pub(crate) fn now_line() -> String {
 /// last message (no new turn, no broken alternation), or, when the last
 /// message is a tool result, as its own user turn after it. The result
 /// is only ever applied to a clone about to be sent, never to the
-/// stored history, so nothing already cached is rewritten.
-#[allow(dead_code)]
+/// stored history, so nothing already cached is rewritten. The stamp
+/// must ride at the tail, past the cached history: the system prompt
+/// is the first message on the wire, so a fresh timestamp there
+/// diverges before the history and busts the prompt cache every turn
+/// (on DeepSeek a cached token costs a fiftieth of a fresh one).
 pub(crate) fn stamp(messages: &mut Vec<Message>) {
     let line = now_line();
     match messages.last_mut() {
@@ -733,14 +736,19 @@ impl Agent {
         }
     }
 
-    /// What one model call sends: the history plus the current time in the
-    /// system prompt, stamped fresh on the outgoing copy so every call knows
-    /// what day (and hour) it is. The stored history is never rewritten.
+    /// What one model call sends: the history plus the current time,
+    /// stamped fresh on the outgoing copy so every call knows what day
+    /// (and hour) it is. The stored history is never rewritten: the stamp
+    /// sits past everything cached, and the system prompt stays static.
+    /// Putting the stamp in the system prompt instead would diverge
+    /// before the history (it is the first message sent) and bust the
+    /// prompt cache on every turn.
     fn request(&self, messages: &[Message]) -> Context {
-        let system = format!("{}\n\n{}", self.system, now_line());
+        let mut sent = messages.to_vec();
+        stamp(&mut sent);
         Context {
-            system: Some(system),
-            messages: messages.to_vec(),
+            system: Some(self.system.clone()),
+            messages: sent,
             tools: vec![js_tool()],
             max_tokens: self.max_tokens,
             temperature: None,
@@ -1662,21 +1670,30 @@ mod tests {
             Message::tool("1", "1"),
         ];
         let sent = agent.request(&history);
-        // Timestamp now rides in the system prompt, not as a user turn.
-        assert_eq!(sent.messages, history, "history is sent unchanged");
+        // The system prompt is static: a fresh stamp there would sit
+        // before the whole history and bust the prompt cache every turn.
         let system = sent.system.as_deref().expect("system");
-        assert!(system.contains("[Current time: "), "{system}");
-        assert!(system.contains("UTC"), "offset named: {system}");
+        assert_eq!(system, agent.system, "system prompt is never restamped");
+        assert!(!system.contains("Current time:"), "{system}");
+        // The stamp rides at the tail: the last message is a tool
+        // result, so it comes as its own user turn after it, and
+        // everything before it is the stored history unchanged.
+        assert_eq!(sent.messages.len(), history.len() + 1);
+        assert_eq!(sent.messages[..history.len()], history[..]);
+        let stamp = sent.messages.last().expect("stamped");
+        assert_eq!(stamp.role, Role::User);
+        let line = stamp.text();
+        assert!(line.starts_with("[Current time: "), "{line}");
+        assert!(line.contains("UTC"), "offset named: {line}");
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        assert!(system.contains(&today), "today is {today}: {system}");
+        assert!(line.contains(&today), "today is {today}: {line}");
         // What was stored did not change: no stamp in the history itself.
         assert!(!history.iter().any(|m| m.text().contains("Current time:")));
     }
 
     #[test]
     fn stamp_joins_a_user_tail_and_starts_an_empty_history() {
-        // Old stamp() still appends to messages for backwards compat,
-        // but request() now puts the time in system; both are checked.
+        // stamp() appends to the tail, whatever ends the history.
         let mut tail = vec![Message::user("last")];
         stamp(&mut tail);
         assert_eq!(tail.len(), 1, "no new turn after a user message");
@@ -1687,11 +1704,13 @@ mod tests {
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].role, Role::User);
 
-        // New behavior: request() puts the stamp in system, not messages.
+        // request() stamps the outgoing copy the same way, and leaves
+        // the system prompt (the first message on the wire) unmarked.
         let agent = Agent::new(Model::openai("unused"));
         let sent = agent.request(&[Message::user("last")]);
         assert_eq!(sent.messages.len(), 1);
-        assert!(sent.system.as_deref().unwrap().contains("Current time:"));
+        assert!(sent.messages[0].text().contains("Current time:"));
+        assert!(!sent.system.as_deref().unwrap().contains("Current time:"));
     }
 
     #[test]

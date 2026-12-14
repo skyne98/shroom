@@ -731,13 +731,13 @@ async fn complete(
     model: &Model,
     context: &Context,
 ) -> Result<String, Error> {
-    // The summarizer is a model turn too: it gets the current time on a
-    // clone, past the cached prefix, never written back.
+    // The summarizer is a model turn too: it gets the current time
+    // stamped on a clone of the messages, past the cached prefix,
+    // never written back. The system prompt stays static (see
+    // Agent::request): restamping it would diverge before the
+    // history and bust the very cache this call exists to reuse.
     let mut stamped = context.clone();
-    stamped.system = Some(match &stamped.system {
-        Some(s) => format!("{}\n\n{}", s, crate::agent::now_line()),
-        None => crate::agent::now_line(),
-    });
+    crate::agent::stamp(&mut stamped.messages);
     // A summarizer can be silent for minutes before its first byte (agy
     // thinks server-side), so a stall retries with a growing wait — the
     // same policy as a model call — instead of failing compaction at the

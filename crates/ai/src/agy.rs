@@ -770,20 +770,17 @@ pub fn prompt_blocks(ctx: &Context, start: usize) -> Vec<Value> {
     let new = &ctx.messages[start..];
     let (history, turn) = new.split_at(turn_start(new));
     let mut text = String::new();
-    if let Some(system) = ctx.system.as_deref().filter(|s| !s.trim().is_empty()) {
-        let stamp = match system.rfind(crate::CURRENT_TIME_PREFIX) {
-            Some(at) => Some(&system[at..]),
-            None => None,
-        };
-        if start == 0 {
-            text.push_str(&format!(
-                "<shroom_instructions>\n{}\n</shroom_instructions>\n\n",
-                system.trim()
-            ));
-        } else if let Some(stamp) = stamp {
-            text.push_str(stamp.trim());
-            text.push_str("\n\n");
-        }
+    // Only a fresh session gets the system prompt, and it is static:
+    // the current-time stamp is not part of it (the backend stamps the
+    // tail of the messages), so a known session receives the fresh
+    // stamp simply as the last of its new messages, below.
+    if start == 0
+        && let Some(system) = ctx.system.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        text.push_str(&format!(
+            "<shroom_instructions>\n{}\n</shroom_instructions>\n\n",
+            system.trim()
+        ));
     }
     // Images are numbered across the conversation, as the other providers see them.
     let mut number = crate::image::numbered(&ctx.messages[..start]).count();

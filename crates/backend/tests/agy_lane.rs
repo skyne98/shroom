@@ -330,11 +330,12 @@ async fn a_stopped_turn_is_cancelled_in_agy_and_does_not_leak() {
         1,
         "the stopped turn kept its session: {log_text:?}"
     );
-    // The last prompt is the new message (with its time stamp, which every
-    // continuing turn carries) and nothing from the stopped turn leaks in.
+    // The last prompt is the new message (with its time stamp stamped
+    // onto its tail, as every continuing turn carries) and nothing
+    // from the stopped turn leaks in.
     let last_prompt = log_text.rsplit("prompt ").next().unwrap_or_default();
     assert!(
-        last_prompt.ends_with("hello again\n") && !last_prompt.contains("long js"),
+        last_prompt.contains("hello again\n[Current time: ") && !last_prompt.contains("long js"),
         "the next turn sent only the new message as its turn: {log_text:?}"
     );
 }
