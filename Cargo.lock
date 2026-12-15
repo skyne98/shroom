@@ -7377,6 +7377,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shroom-bridge"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shroom-ai",
+ "shroom-backend",
+ "shroom-core",
+ "shroom-mesh",
+ "tokio",
+]
+
+[[package]]
 name = "shroom-client"
 version = "0.1.0"
 dependencies = [
