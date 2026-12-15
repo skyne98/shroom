@@ -932,6 +932,7 @@ mod tests {
                     "title": format!("Read part {i}"),
                     "code": "return await read('a')",
                 }),
+                thought_signatures: Vec::new(),
             }]));
             messages.push(Message::tool(format!("c{i}"), "x".repeat(3_000)));
         }
@@ -966,6 +967,7 @@ mod tests {
                     id: format!("c{i}"),
                     name: "js".into(),
                     arguments: serde_json::json!({ "code": "return 1" }),
+                    thought_signatures: Vec::new(),
                 },
             ]));
             messages.push(Message::tool(format!("c{i}"), "y".repeat(4_000)));
@@ -1090,6 +1092,7 @@ mod tests {
             id: "1".into(),
             name: "js".into(),
             arguments: serde_json::json!({"code": "// read the auth files\nawait read('a')"}),
+            thought_signatures: Vec::new(),
         }]);
         let summary = digest(&[Message::user("go"), call, assistant("auth uses JWT")]);
         assert_eq!(summary.by, "digest");

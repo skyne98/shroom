@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use shroom_ai::{Content, Image, Message, Role};
+use shroom_ai::{Content, Image, Message, Origin, Role};
 
 /// One entry in a session's log.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,6 +40,11 @@ pub enum Record {
         message_id: String,
         #[serde(default)]
         model: String,
+        /// Where the turn came from (provider/api/model): replay keeps
+        /// its thinking only for that exact origin. Not in
+        /// mycelium-agents yet: an extra field its parser ignores.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
         content: Vec<Block>,
         #[serde(default)]
         stop_reason: Stop,
@@ -97,6 +102,10 @@ pub enum Block {
         id: String,
         name: String,
         input: Value,
+        /// The provider's thought signatures for this call, kept so a
+        /// reloaded session can replay them to the same provider.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        thought_signatures: Vec<String>,
     },
     /// Not in `mycelium-agents` yet: a picture the model was shown.
     Image {
@@ -198,10 +207,12 @@ pub fn records(messages: &[Message]) -> Vec<Record> {
                             id,
                             name,
                             arguments,
+                            thought_signatures,
                         } => Block::ToolUse {
                             id: id.clone(),
                             name: name.clone(),
                             input: arguments.clone(),
+                            thought_signatures: thought_signatures.clone(),
                         },
                         Content::Image(image) => Block::Image {
                             image: image.clone(),
@@ -213,7 +224,12 @@ pub fn records(messages: &[Message]) -> Vec<Record> {
                     .collect();
                 records.push(Record::AssistantMessage {
                     message_id: String::new(),
-                    model: String::new(),
+                    model: message
+                        .origin
+                        .as_ref()
+                        .map(|origin| origin.model.clone())
+                        .unwrap_or_default(),
+                    origin: message.origin.clone(),
                     content,
                     stop_reason: Stop::default(),
                     usage: Usage::default(),
@@ -257,12 +273,15 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                     role: Role::User,
                     content,
                     tool_call_id: None,
+                    origin: None,
                 });
             }
             Record::MidSystemMessage { text, .. } => {
                 messages.push(Message::user(text.clone()));
             }
-            Record::AssistantMessage { content, .. } => {
+            Record::AssistantMessage {
+                content, origin, ..
+            } => {
                 let content = content
                     .iter()
                     .filter_map(|block| match block {
@@ -274,10 +293,16 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                             text: thinking.clone(),
                             signature: (!signature.is_empty()).then(|| signature.clone()),
                         }),
-                        Block::ToolUse { id, name, input } => Some(Content::ToolCall {
+                        Block::ToolUse {
+                            id,
+                            name,
+                            input,
+                            thought_signatures,
+                        } => Some(Content::ToolCall {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: input.clone(),
+                            thought_signatures: thought_signatures.clone(),
                         }),
                         Block::Image { image } => Some(Content::Image(image.clone())),
                         Block::ReasoningDetail { data } => {
@@ -291,7 +316,9 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                         Block::RedactedThinking { .. } => None,
                     })
                     .collect();
-                messages.push(Message::assistant(content));
+                let mut message = Message::assistant(content);
+                message.origin = origin.clone();
+                messages.push(message);
             }
             // A snapshot replaces everything read so far.
             Record::Rewrite { records } => messages = self::messages(records),
@@ -313,6 +340,7 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
                             text: result.content.clone(),
                         }],
                         tool_call_id: Some(result.tool_use_id.clone()),
+                        origin: None,
                     });
                 }
             }

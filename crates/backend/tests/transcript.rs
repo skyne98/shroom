@@ -18,6 +18,7 @@ fn conversation() -> Vec<Message> {
                 id: "t1".into(),
                 name: "read".into(),
                 arguments: json!({ "path": "a.txt" }),
+                thought_signatures: Vec::new(),
             },
         ]),
         Message::tool("t1", "one\ntwo\n"),
@@ -58,6 +59,7 @@ fn thinking_signatures_survive_and_prompts_keep_their_images() {
                 Content::Image(image.clone()),
             ],
             tool_call_id: None,
+            origin: None,
         },
         Message::assistant(vec![Content::Thinking {
             text: "a picture".into(),
@@ -147,6 +149,7 @@ fn another_apps_log_reads_back_here() {
                 id: "t1".into(),
                 name: "ls".into(),
                 arguments: json!({ "path": "." }),
+                thought_signatures: Vec::new(),
             },
         ]
     );
@@ -167,6 +170,7 @@ fn what_another_app_cannot_read_yet_is_kept_in_extra_fields() {
     let assistant = Record::AssistantMessage {
         message_id: String::new(),
         model: String::new(),
+        origin: None,
         content: vec![Block::Text {
             text: "hello".into(),
         }],

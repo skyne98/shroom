@@ -432,6 +432,7 @@ fn append_mcp(messages: &mut Vec<Message>, mut assistant: Message, ran: &[McpCal
             id: call.id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
+            thought_signatures: Vec::new(),
         });
     }
     messages.push(assistant.clone());
@@ -1442,6 +1443,8 @@ fn reason(error: &Error) -> String {
         Kind::Network => "network error".into(),
         Kind::Stalled => "provider went silent".into(),
         Kind::Empty => "empty reply".into(),
+        Kind::NotFound => format!("model not found{status}"),
+        Kind::Refused => "content refused by the provider".into(),
         _ => error.message.clone(),
     }
 }
@@ -1666,6 +1669,7 @@ mod tests {
                 id: "1".into(),
                 name: "js".into(),
                 arguments: json!({"code": "return 1"}),
+                thought_signatures: Vec::new(),
             }]),
             Message::tool("1", "1"),
         ];

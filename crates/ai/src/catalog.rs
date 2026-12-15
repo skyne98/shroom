@@ -3,7 +3,8 @@
 //! in the background; a missing network never blocks startup.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
 use genai::resolver::{AuthData, Endpoint};
@@ -15,6 +16,8 @@ use crate::{AdapterKind, Effort, Model, Price};
 pub const URL: &str = "https://models.dev/api.json";
 /// Older caches are refreshed (in the background) on the next start.
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// How often a spawned refresher checks models.dev again.
+const REFRESH_EVERY: Duration = Duration::from_secs(3600);
 
 /// One usable model.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +101,10 @@ impl Entry {
             }
             (None, None) => return None,
         };
+        // Provenance is the catalog provider (the gateway), not the wire
+        // adapter: the same model id served by opencode-go and by OpenAI
+        // proper are different origins, and thinking replays only to its own.
+        model.origin.provider = self.provider.clone();
         // OpenRouter documents `reasoning_content` as an alias of `reasoning`;
         // DeepSeek and the Kimi-style interleaved field need it. OpenAI proper
         // takes no such message field, so a reasoning model alone is not enough.
@@ -139,7 +146,7 @@ impl Entry {
 
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
-    pub entries: Vec<Entry>,
+    entries: Arc<RwLock<Vec<Entry>>>,
 }
 
 /// models.dev's document, as far as a model choice reads it: typed all the
@@ -280,7 +287,9 @@ impl Catalog {
         }
         entries.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
         trim();
-        Ok(Self { entries })
+        Ok(Self {
+            entries: Arc::new(RwLock::new(entries)),
+        })
     }
 
     /// The cached list, if there is one.
@@ -290,17 +299,17 @@ impl Catalog {
 
     /// Plus the user's own providers at `path` (models.dev's format), e.g. a
     /// local gateway; one without `env` takes no key.
-    pub fn with_local(mut self, path: &Path) -> Self {
+    pub fn with_local(self, path: &Path) -> Self {
         if let Some(local) = Self::load(path) {
-            self.entries.extend(local.entries);
+            self.write_entries().extend(local.entries().iter().cloned());
         }
         self
     }
 
     /// Like `with_local`, with the providers JSON held in memory/Mycelium.
-    pub fn with_local_bytes(mut self, bytes: Option<&[u8]>) -> Self {
+    pub fn with_local_bytes(self, bytes: Option<&[u8]>) -> Self {
         if let Some(local) = bytes.and_then(|bytes| Self::from_bytes(bytes).ok()) {
-            self.entries.extend(local.entries);
+            self.write_entries().extend(local.entries().iter().cloned());
         }
         self
     }
@@ -330,10 +339,10 @@ impl Catalog {
     }
 
     /// Adds one subscription entry per (id, name), without checking the login.
-    pub fn with_agy_models(mut self, models: &[(String, String)]) -> Self {
+    pub fn with_agy_models(self, models: &[(String, String)]) -> Self {
         for (id, name) in models {
             let (id, name) = (id.clone(), name.clone());
-            self.entries.push(Entry {
+            self.write_entries().push(Entry {
                 provider: crate::agy::PROVIDER.into(),
                 provider_name: crate::agy::PROVIDER_NAME.into(),
                 id,
@@ -378,26 +387,92 @@ impl Catalog {
         Ok(catalog)
     }
 
+    /// The current entries, as a live view: a refresher thread replacing
+    /// them shows up here without the caller rebuilding its catalog.
+    /// Clones of a Catalog share the one list.
+    pub fn entries(&self) -> RwLockReadGuard<'_, Vec<Entry>> {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_entries(&self) -> RwLockWriteGuard<'_, Vec<Entry>> {
+        self.entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Swap in a freshly fetched list. True when it actually changed (the
+    /// refresher uses that to decide whether the cache is worth a write).
+    /// Every clone of this catalog sees the new list at once.
+    pub fn replace_with(&self, fresh: Catalog) -> bool {
+        let fresh = fresh.entries().clone();
+        let mut mine = self.write_entries();
+        if *mine == fresh {
+            return false;
+        }
+        *mine = fresh;
+        true
+    }
+
+    /// Keep this catalog current for as long as the process lives: fetch
+    /// whenever the cache is stale, then hourly. `merge` folds the fresh
+    /// list together with whatever extras this catalog was built with (a
+    /// user's own providers, say), so a refresh never drops them. With a
+    /// cache path, a changed list is written through to it, the way
+    /// `refresh` does. The thread is detached; it ends with the process.
+    pub fn spawn_refresher(
+        &self,
+        cache: Option<PathBuf>,
+        merge: impl Fn(Catalog) -> Catalog + Send + Sync + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let catalog = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                let due = cache.as_deref().map_or(true, Self::stale);
+                if due
+                    && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    && let Ok((fresh, body)) = runtime.block_on(Self::fetch())
+                    && catalog.replace_with(merge(fresh))
+                    && let Some(cache) = &cache
+                {
+                    if let Some(dir) = cache.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let partial = cache.with_extension("part");
+                    if std::fs::write(&partial, &body).is_ok() {
+                        let _ = std::fs::rename(&partial, cache);
+                    }
+                }
+                std::thread::sleep(REFRESH_EVERY);
+            }
+        })
+    }
+
     /// By `provider/model`, or by bare model id (first usable match wins).
-    pub fn find(&self, key: &str) -> Option<&Entry> {
+    pub fn find(&self, key: &str) -> Option<Entry> {
+        let entries = self.entries();
         match key.split_once('/') {
-            Some((provider, id)) => self
-                .entries
+            Some((provider, id)) => entries
                 .iter()
-                .find(|entry| entry.provider == provider && entry.id == id),
-            None => self
-                .entries
+                .find(|entry| entry.provider == provider && entry.id == id)
+                .cloned(),
+            None => entries
                 .iter()
                 .filter(|entry| entry.id == key)
-                .max_by_key(|entry| entry.available()),
+                .max_by_key(|entry| entry.available())
+                .cloned(),
         }
     }
 
     /// Models whose API key is set: what a picker should offer.
-    pub fn available(&self) -> Vec<&Entry> {
-        self.entries
+    pub fn available(&self) -> Vec<Entry> {
+        self.entries()
             .iter()
             .filter(|entry| entry.available())
+            .cloned()
             .collect()
     }
 }
@@ -479,10 +554,28 @@ mod tests {
         assert!(
             Catalog::default()
                 .with_local(&dir.join("none.json"))
-                .entries
+                .entries()
                 .is_empty()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_replaces_entries_in_place() {
+        let catalog = Catalog::parse(SAMPLE).unwrap();
+        assert!(catalog.find("deepseek/deepseek-flash").is_some());
+        let other = Catalog::parse(
+            r#"{"solo": {"id": "solo", "env": ["X"], "api": "https://x.test",
+                "models": {"only": {"id": "only", "tool_call": true}}}}"#,
+        )
+        .unwrap();
+        // A catalog cloned before the refresh (as the UI holds) sees it.
+        let held = catalog.clone();
+        assert!(catalog.replace_with(other.clone()));
+        assert!(held.find("solo/only").is_some());
+        assert!(held.find("deepseek/deepseek-flash").is_none());
+        // Replacing with the same list again changes nothing.
+        assert!(!catalog.replace_with(other));
     }
 
     const SAMPLE: &str = r#"{
@@ -515,7 +608,7 @@ mod tests {
         let catalog = Catalog::parse(json).unwrap();
         let env = |provider: &str| {
             catalog
-                .entries
+                .entries()
                 .iter()
                 .find(|e| e.provider == provider)
                 .unwrap()
@@ -532,7 +625,7 @@ mod tests {
     #[test]
     fn parses_what_we_can_call() {
         let catalog = Catalog::parse(SAMPLE).unwrap();
-        let keys: Vec<String> = catalog.entries.iter().map(Entry::key).collect();
+        let keys: Vec<String> = catalog.entries().iter().map(Entry::key).collect();
         assert_eq!(
             keys,
             [

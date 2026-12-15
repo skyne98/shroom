@@ -37,6 +37,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![Content::Text { text: text.into() }],
         tool_call_id: None,
+        origin: None,
     }
 }
 
@@ -101,6 +102,7 @@ async fn a_turn_calls_js_over_mcp_and_returns_the_answer() {
                 id,
                 name,
                 arguments,
+                ..
             } if name == "js" => Some((id.clone(), arguments.clone())),
             _ => None,
         })

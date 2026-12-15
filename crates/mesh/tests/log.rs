@@ -33,6 +33,7 @@ fn answer(text: &str) -> Record {
     Record::AssistantMessage {
         message_id: "msg-1".into(),
         model: "fake".into(),
+        origin: None,
         content: vec![Block::Text { text: text.into() }],
         stop_reason: Stop::EndTurn,
         usage: Usage::default(),
@@ -48,10 +49,12 @@ async fn two_apps_read_one_session_and_one_sees_it_live() {
     let calls = Record::AssistantMessage {
         message_id: "msg-2".into(),
         model: "fake".into(),
+        origin: None,
         content: vec![Block::ToolUse {
             id: "t1".into(),
             name: "ls".into(),
             input: json!({ "path": "." }),
+            thought_signatures: Vec::new(),
         }],
         stop_reason: Stop::ToolUse,
         usage: Usage::default(),

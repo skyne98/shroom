@@ -11,7 +11,7 @@ fn main() {
     let available = catalog.available();
     println!(
         "{} usable models ({} KB) parsed in {took:?}; {} have a key set",
-        catalog.entries.len(),
+        catalog.entries().len(),
         json.len() / 1024,
         available.len()
     );

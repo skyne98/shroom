@@ -742,8 +742,20 @@ fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
             .get("models")
             .and_then(|text| Catalog::parse(&text).ok());
         let catalog = with_extras(cached.unwrap_or_default(), &app);
-        if !catalog.entries.is_empty() {
-            let _ = tx.send(catalog);
+        // Keep the list current in place: the catalog the UI holds shares
+        // these entries, so an hourly refresh shows up without a resend.
+        // Extras (the user's providers, agy's list) are folded back in on
+        // every refresh, as at launch.
+        let refresh_app = app.clone();
+        let _ = catalog.spawn_refresher(None, move |fresh: Catalog| {
+            let providers = refresh_app.get("providers");
+            fresh
+                .with_local_bytes(providers.as_deref().map(str::as_bytes))
+                .with_agy(&agy_models())
+        });
+        let mut sent = false;
+        if !catalog.entries().is_empty() {
+            sent = tx.send(catalog.clone()).is_ok();
         }
         // Always check models.dev on launch in the background; the cached
         // list is already on screen and stays if the network is unavailable.
@@ -754,11 +766,14 @@ fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
         if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            && let Ok((catalog, body)) = runtime.block_on(Catalog::fetch())
+            && let Ok((fresh, body)) = runtime.block_on(Catalog::fetch())
         {
             app.set("models", &body);
             app.set("models_at", &now.to_string());
-            let _ = tx.send(with_extras(catalog, &app));
+            catalog.replace_with(with_extras(fresh, &app));
+            if !sent {
+                let _ = tx.send(catalog);
+            }
         }
     });
     rx
@@ -1957,6 +1972,12 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
         }
         Kind::Empty => {
             "the model kept answering with nothing · enter retries · ctrl+l other model".into()
+        }
+        Kind::NotFound => {
+            format!("{provider} doesn't accept this model · ctrl+l pick another · {detail}")
+        }
+        Kind::Refused => {
+            format!("{provider} refused this content · rephrase it, or ctrl+l other model")
         }
         Kind::Request if err.status == Some(404) || detail.contains("model") => {
             format!("{provider} doesn't accept this model · ctrl+l pick another · {detail}")
@@ -4350,7 +4371,7 @@ impl Chat {
             changed = true;
         }
         // Asked for the model list while it was loading: here it is.
-        if self.models_wanted && !self.catalog.entries.is_empty() {
+        if self.models_wanted && !self.catalog.entries().is_empty() {
             self.models_wanted = false;
             if self.mode == Mode::Chat {
                 self.notice = None;
@@ -4852,7 +4873,9 @@ impl Chat {
                 self.failed = Some(doc);
             }
             Err(err) => {
-                let key = self.entry().and_then(Entry::key_env).map(String::from);
+                let key = self
+                    .entry()
+                    .and_then(|entry| entry.key_env().map(String::from));
                 rate_limited = err.kind == Kind::RateLimit;
                 let line = friendly_error(err, &self.settings.model, key.as_deref());
                 // In the chat, where it stays; the status line keeps its
@@ -5597,7 +5620,7 @@ impl Chat {
     }
 
     /// The catalog entry for the chosen model, if the list knows it.
-    fn entry(&self) -> Option<&Entry> {
+    fn entry(&self) -> Option<Entry> {
         self.catalog.find(&self.settings.model)
     }
 
@@ -5628,7 +5651,7 @@ impl Chat {
     fn effort(&self) -> Option<Effort> {
         self.settings
             .effort
-            .or_else(|| self.entry().and_then(Entry::default_effort))
+            .or_else(|| self.entry().and_then(|entry| entry.default_effort()))
     }
 
     fn cycle_effort(&mut self) {
@@ -6283,7 +6306,7 @@ impl Chat {
     fn open_models(&mut self) {
         // First open right after start: the cached list loads in ~0.1s; wait
         // for it rather than bounce the user.
-        if self.catalog.entries.is_empty()
+        if self.catalog.entries().is_empty()
             && let Ok(catalog) = self
                 .catalogs
                 .recv_timeout(std::time::Duration::from_millis(400))
@@ -6292,7 +6315,7 @@ impl Chat {
         }
         let mut entries = self.catalog.available();
         if entries.is_empty() {
-            if self.catalog.entries.is_empty() {
+            if self.catalog.entries().is_empty() {
                 // Still loading: open it the moment it arrives (see poll).
                 self.models_wanted = true;
                 self.notice = Some("loading the model list…".into());
@@ -6320,7 +6343,8 @@ impl Chat {
             )
         });
         self.model_keys = entries.iter().map(|entry| entry.key()).collect();
-        let (labels, header) = model_labels(&entries, &self.settings.compaction);
+        let entry_refs: Vec<&Entry> = entries.iter().collect();
+        let (labels, header) = model_labels(&entry_refs, &self.settings.compaction);
         self.model_header = header;
         let items = labels
             .into_iter()
@@ -6748,7 +6772,7 @@ impl Chat {
     /// `hash` is the fingerprint of what was summarized, so an idle summary
     /// is only used for the conversation it actually saw.
     fn spawn_compaction(&self, trigger: &'static str, doc: DocId, mut messages: Vec<Message>) {
-        let model = match self.entry().and_then(Entry::model) {
+        let model = match self.entry().and_then(|entry| entry.model()) {
             Some(model) => model,
             None => fallback_model(&self.settings.model),
         };
@@ -7744,13 +7768,14 @@ impl Chat {
         };
         self.settings.save(&self.app);
         // Order numbers shift for every model in the list.
-        let entries: Option<Vec<&Entry>> = self
+        let entries: Option<Vec<Entry>> = self
             .model_keys
             .iter()
             .map(|key| self.catalog.find(key))
             .collect();
         if let Some(entries) = entries {
-            let (labels, header) = model_labels(&entries, &self.settings.compaction);
+            let entry_refs: Vec<&Entry> = entries.iter().collect();
+            let (labels, header) = model_labels(&entry_refs, &self.settings.compaction);
             self.model_header = header;
             for (index, label) in labels.into_iter().enumerate() {
                 self.picker.relabel(index as u64, label);
@@ -8235,7 +8260,7 @@ impl Chat {
 
     /// Hand `messages` to the worker as a run of `doc`; false if it is gone.
     fn launch(&mut self, doc: DocId, mut messages: Vec<Message>, mark: git::Mark) -> bool {
-        let model = match self.entry().and_then(Entry::model) {
+        let model = match self.entry().and_then(|entry| entry.model()) {
             Some(model) => model,
             None => fallback_model(&self.settings.model),
         };
@@ -12350,6 +12375,7 @@ mod motion_tests {
                 id: "c1".into(),
                 name: "js".into(),
                 arguments: serde_json::json!({"title": "List", "code": "return 1"}),
+                thought_signatures: Vec::new(),
             }]),
             Message::tool("c1", "1"),
             Message::assistant(vec![Content::Text {

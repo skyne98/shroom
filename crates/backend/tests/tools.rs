@@ -56,6 +56,7 @@ fn tool_call(index: usize, code: &str) -> Event {
         id: format!("c{index}"),
         name: "js".into(),
         arguments: json!({ "title": "A program", "code": code }),
+        thought_signatures: Vec::new(),
     }]);
     Event::Done {
         message,

@@ -77,6 +77,12 @@ pub enum Kind {
     /// 400 / 404 / 422: the request itself is wrong (model id, parameters).
     /// Retrying the same request won't help.
     Request,
+    /// 404: the model or endpoint does not exist. Pick another model;
+    /// retrying the same request will not help.
+    NotFound,
+    /// The provider refused the content itself (safety or policy).
+    /// Retrying the same request will not help; rephrasing might.
+    Refused,
     /// The provider answered with nothing usable: retry once or twice.
     Empty,
     Cancelled,
@@ -90,6 +96,9 @@ pub struct Error {
     pub status: Option<u16>,
     /// Seconds the provider asked us to wait (`retry-after`).
     pub retry_after: Option<f64>,
+    /// The provider's own error code or type (insufficient_quota,
+    /// model_not_found, ...), when the error body carried one.
+    pub code: Option<String>,
     /// First line of the provider's message.
     pub message: String,
 }
@@ -100,6 +109,7 @@ impl Error {
             kind,
             status: None,
             retry_after: None,
+            code: None,
             message: message.into(),
         }
     }
@@ -156,9 +166,12 @@ pub fn classify(status: Option<u16>, text: &str) -> Error {
         "not available in your country",
         "not available in your region",
     ]);
-    let kind = match status {
+    let code = provider_code(text);
+    let from_code = code.as_deref().and_then(kind_for_code);
+    let kind = from_code.unwrap_or_else(|| match status {
         Some(403) if region_blocked => Kind::Request,
         Some(401 | 403) => Kind::Auth,
+        Some(404) => Kind::NotFound,
         Some(402) => Kind::Billing,
         Some(429) if has(&["quota", "insufficient", "billing", "balance", "credit"]) => {
             Kind::Billing
@@ -212,13 +225,64 @@ pub fn classify(status: Option<u16>, text: &str) -> Error {
             Kind::Network
         }
         _ => Kind::Other,
-    };
+    });
     Error {
         kind,
         status,
         retry_after: None,
+        code,
         message: first_line(text),
     }
+}
+
+/// The provider's error code or type from a JSON error body, if any:
+/// error.code first, then error.type, then a top-level code or type.
+fn provider_code(text: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(&text[text.find('{')?..]).ok()?;
+    json["error"]["code"]
+        .as_str()
+        .or_else(|| json["error"]["type"].as_str())
+        .or_else(|| json["code"].as_str())
+        .or_else(|| json["type"].as_str())
+        .map(str::to_string)
+}
+
+/// What a provider code means for the caller, when it is unambiguous.
+/// Codes win over the HTTP status: a 429 whose code says the quota is
+/// spent is a billing problem, not a rate limit to retry through.
+fn kind_for_code(code: &str) -> Option<Kind> {
+    Some(match code {
+        "insufficient_quota"
+        | "billing_hard_limit_reached"
+        | "credit_balance_too_low"
+        | "payment_required" => Kind::Billing,
+        "invalid_api_key"
+        | "api_key_expired"
+        | "invalid_x_api_key"
+        | "authentication_error"
+        | "invalid_authentication"
+        | "unauthorized"
+        | "missing_api_key"
+        | "no_api_key" => Kind::Auth,
+        "rate_limit_exceeded"
+        | "rate_limit_error"
+        | "too_many_requests"
+        | "resource_exhausted"
+        | "rate_limit" => Kind::RateLimit,
+        "overloaded_error" | "server_is_overloaded" | "server_overloaded" | "overloaded" => {
+            Kind::Overloaded
+        }
+        "context_length_exceeded"
+        | "max_context_length_exceeded"
+        | "prompt_too_long"
+        | "max_tokens_exceeded"
+        | "context_window_exceeded" => Kind::Overflow,
+        "model_not_found" | "not_found" => Kind::NotFound,
+        "content_policy_violation" | "content_filter" | "safety_violation" | "blocked" => {
+            Kind::Refused
+        }
+        _ => return None,
+    })
 }
 
 /// The provider's own message: JSON `error.message` when the body has one.
@@ -280,6 +344,13 @@ pub enum Content {
         id: String,
         name: String,
         arguments: Value,
+        /// The provider's thought signature for this call: Gemini's
+        /// thoughtSignature, or a Responses turn's encrypted reasoning
+        /// that genai rides on the call. Replayed verbatim to the same
+        /// provider and stripped for any other (see transform_messages).
+        /// Empty when the provider gave none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        thought_signatures: Vec<String>,
     },
     /// A prepared image (see [`image`]); sent with its `[Image #N]` label.
     Image(Image),
@@ -293,6 +364,17 @@ pub enum Content {
     },
 }
 
+/// Where an assistant turn came from: provider, api flavor and model id.
+/// Pi stamps this triple on every assistant message and replays signed or
+/// encrypted thinking only when the target model matches it exactly;
+/// shroom does the same (see transform_messages).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub provider: String,
+    pub api: String,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -300,6 +382,11 @@ pub struct Message {
     /// Set on [`Role::Tool`] messages: the call this result answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Origin of an assistant turn, stamped when the reply is captured.
+    /// None on user/tool turns and on sessions stored before origins
+    /// existed; those count as foreign at replay time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 impl Message {
@@ -308,6 +395,7 @@ impl Message {
             role: Role::User,
             content: vec![Content::Text { text: text.into() }],
             tool_call_id: None,
+            origin: None,
         }
     }
 
@@ -316,7 +404,14 @@ impl Message {
             role: Role::Assistant,
             content,
             tool_call_id: None,
+            origin: None,
         }
+    }
+
+    /// Stamp where this assistant turn came from (see Origin).
+    pub fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = Some(origin);
+        self
     }
 
     pub fn tool(call_id: impl Into<String>, result: impl Into<String>) -> Self {
@@ -326,6 +421,7 @@ impl Message {
                 text: result.into(),
             }],
             tool_call_id: Some(call_id.into()),
+            origin: None,
         }
     }
 
@@ -345,6 +441,7 @@ impl Message {
                 id,
                 name,
                 arguments,
+                ..
             } => Some((id.as_str(), name.as_str(), arguments)),
             _ => None,
         })
@@ -552,6 +649,9 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Model {
     spec: ModelSpec,
+    /// Pi-style provenance triple stamped onto this model's replies and
+    /// compared against stored messages at replay time.
+    pub(crate) origin: Origin,
     pub price: Option<Price>,
     /// OpenAI's own API: it takes `prompt_cache_key` (compatible servers
     /// may reject unknown fields, so they never get it).
@@ -606,11 +706,37 @@ impl std::fmt::Debug for Model {
     }
 }
 
+impl Origin {
+    /// The triple for a genai adapter + model id, named like Pi's:
+    /// provider opencode-go with api openai-responses differs from api
+    /// openai-completions on the same gateway.
+    fn for_adapter(adapter: AdapterKind, model: impl Into<String>) -> Self {
+        let (provider, api): (String, &str) = match adapter {
+            AdapterKind::Anthropic => ("anthropic".into(), "anthropic-messages"),
+            AdapterKind::DeepSeek => ("deepseek".into(), "openai-completions"),
+            AdapterKind::Gemini => ("google".into(), "google-generative-ai"),
+            AdapterKind::Ollama => ("ollama".into(), "ollama"),
+            AdapterKind::OpenAI => ("openai".into(), "openai-completions"),
+            AdapterKind::OpenAIResp => ("openai".into(), "openai-responses"),
+            // Adapters shroom does not name above are mostly
+            // OpenAI-compatible; provenance only needs a stable slug.
+            other => (other.to_string().to_lowercase(), "openai-completions"),
+        };
+        Self {
+            provider,
+            api: api.into(),
+            model: model.into(),
+        }
+    }
+}
+
 impl Model {
     /// Any genai adapter; the id is whatever that provider calls the model.
     pub fn any(adapter: AdapterKind, id: impl Into<String>) -> Self {
+        let id = id.into();
         Self {
-            spec: ModelSpec::from_iden(ModelIden::new(adapter, id.into())),
+            origin: Origin::for_adapter(adapter, id.clone()),
+            spec: ModelSpec::from_iden(ModelIden::new(adapter, id)),
             price: None,
             cache_key: matches!(adapter, AdapterKind::OpenAI | AdapterKind::OpenAIResp),
             reasoning_passback: false,
@@ -654,10 +780,11 @@ impl Model {
     /// Gemini through the Google subscription: agy runs the model, shroom's
     /// js tool reaches it over MCP (see [`agy`]).
     pub fn agy(id: impl Into<String>) -> Self {
-        Self {
-            agy: true,
-            ..Self::any(AdapterKind::Gemini, id)
-        }
+        let mut model = Self::any(AdapterKind::Gemini, id);
+        model.agy = true;
+        model.origin.provider = agy::PROVIDER.into();
+        model.origin.api = "agy".into();
+        model
     }
 
     /// Gemini through the Google subscription (agy), which calls its tools over MCP.
@@ -705,30 +832,19 @@ impl Model {
     pub fn deepseek(id: impl Into<String>) -> Self {
         Self {
             reasoning_passback: true,
-            details_passback: true,
             ..Self::any(AdapterKind::DeepSeek, id)
         }
     }
 
     /// A fully specified endpoint, auth and adapter.
     pub fn from_target(target: ServiceTarget) -> Self {
-        let signed_thinking = target.model.adapter_kind == AdapterKind::Anthropic;
+        let adapter = target.model.adapter_kind;
+        let id = target.model.model_name.to_string();
         Self {
             spec: target.into(),
-            price: None,
-            reasoning_passback: false,
-            details_passback: false,
-            signed_thinking,
-            opencode: false,
-            vision: true,
+            // A custom endpoint is not OpenAI's own API: no cache key.
             cache_key: false,
-            claude: false,
-            agy: false,
-            agy_cwd: std::path::PathBuf::new(),
-            agy_tools: Vec::new(),
-            agy_handler: None,
-            agy_lane: None,
-            agy_home: None,
+            ..Self::any(adapter, id)
         }
     }
 
@@ -743,23 +859,7 @@ impl Model {
             auth: AuthData::from_env(key_env.into()),
             model: ModelIden::new(AdapterKind::OpenAI, id.into()),
         };
-        Self {
-            spec: target.into(),
-            price: None,
-            reasoning_passback: false,
-            details_passback: false,
-            signed_thinking: false,
-            opencode: false,
-            vision: true,
-            cache_key: false,
-            claude: false,
-            agy: false,
-            agy_cwd: std::path::PathBuf::new(),
-            agy_tools: Vec::new(),
-            agy_handler: None,
-            agy_lane: None,
-            agy_home: None,
-        }
+        Self::from_target(target)
     }
 
     /// Whether this model is sent images (else their metadata).
@@ -840,6 +940,7 @@ impl Client {
         };
         let price = model.price;
         let signs = model.signed_thinking;
+        let origin = model.origin.clone();
         let request = request(ctx, model);
         let mut options = ChatOptions::default()
             .with_capture_usage(true)
@@ -889,6 +990,7 @@ impl Client {
 
             let mut accum = Accum {
                 signs,
+                origin: Some(origin.clone()),
                 ..Accum::default()
             };
             while let Some(item) = stream.next().await {
@@ -1023,6 +1125,43 @@ impl genai::chat::ChatFrameSink for DetailTap {
     }
 }
 
+/// Pi's transformMessages: an assistant turn keeps its thinking blocks
+/// (signed, encrypted, plaintext) only when it came from this exact model
+/// -- same provider, same api flavor, same model id. Foreign thinking is
+/// dropped (it can neither be converted nor replayed; the signing gateway
+/// refuses it under another model), while text and tool calls carry over.
+/// Stored history is untouched: switch back and the thinking resumes.
+fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|msg| {
+            if msg.role != Role::Assistant || msg.origin.as_ref() == Some(&model.origin) {
+                return msg.clone();
+            }
+            let mut msg = msg.clone();
+            msg.content.retain(|c| {
+                !matches!(
+                    c,
+                    Content::Thinking { .. } | Content::ReasoningDetail { .. }
+                )
+            });
+            // Like pi: a foreign provider must not see another's
+            // tool-call thought signatures (encrypted reasoning blobs are
+            // private to the provider that signed them). The calls
+            // themselves stay; only the signatures go.
+            for content in &mut msg.content {
+                if let Content::ToolCall {
+                    thought_signatures, ..
+                } = content
+                {
+                    thought_signatures.clear();
+                }
+            }
+            msg
+        })
+        .collect()
+}
+
 fn request(ctx: &Context, model: &Model) -> ChatRequest {
     let mut messages = Vec::new();
     // Images seen so far, for their [Image #N] labels.
@@ -1044,7 +1183,11 @@ fn request(ctx: &Context, model: &Model) -> ChatRequest {
             ChatMessage::system(MessageContent::from_text(system.as_str())).with_options(mark()),
         );
     }
-    for message in &ctx.messages {
+    let transformed = transform_messages(&ctx.messages, model);
+    for message in &transformed {
+        if message.role == Role::Assistant && message.content.is_empty() {
+            continue;
+        }
         let converted = match message.role {
             Role::User
                 if message
@@ -1172,11 +1315,16 @@ fn content_parts(content: &Content, model: &Model) -> Vec<ContentPart> {
             id,
             name,
             arguments,
+            thought_signatures,
         } => vec![ContentPart::ToolCall(ToolCall {
             call_id: id.clone(),
             fn_name: name.clone(),
             fn_arguments: arguments.clone(),
-            thought_signatures: None,
+            // Same-origin signatures ride along (transform_messages
+            // already stripped foreign ones); genai turns them back into
+            // the provider's own replay form.
+            thought_signatures: (!thought_signatures.is_empty())
+                .then(|| thought_signatures.clone()),
         })],
     }
 }
@@ -1214,6 +1362,8 @@ struct Call {
     id: String,
     name: String,
     args: String,
+    /// Thought signatures seen for this call, in arrival order.
+    thought_signatures: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1233,6 +1383,8 @@ struct Accum {
     calls: Vec<Call>,
     usage: Usage,
     stop: StopReason,
+    /// Stamped onto the finished message (see Origin).
+    origin: Option<Origin>,
 }
 fn append_detail(details: &mut Vec<Value>, detail: Value) {
     // Pi's appendOpenAIReasoningDetail: merge same-index text/summary
@@ -1341,6 +1493,7 @@ impl Accum {
                             id: call.call_id.clone(),
                             name: call.fn_name.clone(),
                             args: String::new(),
+                            thought_signatures: Vec::new(),
                         });
                         events.push(Event::ToolCallStart {
                             index: 2 + self.calls.len() - 1,
@@ -1351,6 +1504,15 @@ impl Accum {
                 let existing = &mut self.calls[position];
                 if !call.fn_name.is_empty() {
                     existing.name = call.fn_name;
+                }
+                // Some providers ride a tool call's thought signature on
+                // the chunk itself; keep it for same-model replay.
+                if let Some(signatures) = call.thought_signatures {
+                    for signature in signatures {
+                        if !existing.thought_signatures.contains(&signature) {
+                            existing.thought_signatures.push(signature);
+                        }
+                    }
                 }
                 // The delta is only the new tail, whichever way the provider sends it.
                 let delta = if raw.starts_with(existing.args.as_str()) {
@@ -1394,6 +1556,29 @@ impl Accum {
                             && custom.typ().is_some_and(|t| t.starts_with("reasoning."))
                         {
                             append_detail(&mut self.details, custom.data.clone());
+                        }
+                    }
+                    // genai mirrors captured thought signatures (a Responses
+                    // turn's encrypted reasoning) onto the first tool call;
+                    // keep them with that call so the next request can carry
+                    // them back to the same provider, as pi does.
+                    for part in captured.parts() {
+                        if let ContentPart::ToolCall(tool_call) = part
+                            && let Some(signatures) = &tool_call.thought_signatures
+                        {
+                            let position = self
+                                .calls
+                                .iter()
+                                .position(|existing| existing.id == tool_call.call_id)
+                                .or(if self.calls.len() == 1 { Some(0) } else { None });
+                            if let Some(position) = position {
+                                let existing = &mut self.calls[position];
+                                for signature in signatures {
+                                    if !existing.thought_signatures.contains(signature) {
+                                        existing.thought_signatures.push(signature.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1456,11 +1641,13 @@ impl Accum {
                 id: call.id,
                 name: call.name,
                 arguments: serde_json::from_str(&call.args).unwrap_or(Value::Null),
+                thought_signatures: call.thought_signatures,
             });
         }
 
         let cost = Model {
             spec: ModelSpec::from_name(""),
+            origin: Origin::default(),
             price,
             reasoning_passback: false,
             details_passback: false,
@@ -1482,6 +1669,7 @@ impl Accum {
                 role: Role::Assistant,
                 content,
                 tool_call_id: None,
+                origin: self.origin.clone(),
             },
             stop: self.stop,
             usage: self.usage,
@@ -1801,15 +1989,18 @@ mod tests {
     #[test]
     fn reasoning_goes_back_only_when_asked() {
         let ctx = Context {
-            messages: vec![Message::assistant(vec![
-                Content::Thinking {
-                    text: "plan".into(),
-                    signature: None,
-                },
-                Content::Text {
-                    text: "answer".into(),
-                },
-            ])],
+            messages: vec![
+                Message::assistant(vec![
+                    Content::Thinking {
+                        text: "plan".into(),
+                        signature: None,
+                    },
+                    Content::Text {
+                        text: "answer".into(),
+                    },
+                ])
+                .with_origin(Model::openai("m").origin.clone()),
+            ],
             ..Context::default()
         };
         let reasoning = |passback| {
@@ -1829,6 +2020,61 @@ mod tests {
             !reasoning(false),
             "other providers never see unsigned reasoning"
         );
+    }
+
+    #[test]
+    fn transform_drops_foreign_thinking_but_keeps_text_and_calls() {
+        let anthropic = Model::any(AdapterKind::Anthropic, "claude-haiku-5-5");
+        let foreign = Message::assistant(vec![
+            Content::Thinking {
+                text: "secret plan".into(),
+                signature: Some("sig".into()),
+            },
+            Content::Text {
+                text: "answer".into(),
+            },
+            Content::ToolCall {
+                id: "t1".into(),
+                name: "js".into(),
+                arguments: serde_json::json!({}),
+                thought_signatures: Vec::new(),
+            },
+        ])
+        .with_origin(Model::openai("m").origin.clone());
+        let ctx = Context {
+            messages: vec![foreign],
+            ..Context::default()
+        };
+        let built = request(&ctx, &anthropic);
+        let parts = built.messages[0].content.parts();
+        assert!(
+            parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::Text(t) if t == "answer")),
+            "text carries over: {parts:?}"
+        );
+        assert!(
+            parts.iter().any(|p| matches!(p, ContentPart::ToolCall(_))),
+            "tool calls carry over: {parts:?}"
+        );
+        assert!(
+            !parts.iter().any(|p| matches!(
+                p,
+                ContentPart::ReasoningContent(_) | ContentPart::ThoughtSignature(_)
+            )),
+            "foreign thinking never replays: {parts:?}"
+        );
+        // A turn that was only foreign thinking disappears entirely.
+        let only = Message::assistant(vec![Content::Thinking {
+            text: "x".into(),
+            signature: None,
+        }])
+        .with_origin(Model::openai("m").origin.clone());
+        let ctx = Context {
+            messages: vec![only],
+            ..Context::default()
+        };
+        assert!(request(&ctx, &anthropic).messages.is_empty());
     }
 
     #[test]
@@ -1904,10 +2150,205 @@ mod tests {
         assert_eq!(deltas, "{\"path\": \".\"}", "deltas are only new tails");
     }
 
+    #[test]
+    fn classify_reads_provider_codes_before_status() {
+        // The provider's own code wins over the HTTP status: a 429 the
+        // provider calls a billing failure is billing, not rate limiting.
+        let billing = classify(
+            Some(429),
+            r#"{"error":{"code":"insufficient_quota","message":"out of credit"}}"#,
+        );
+        assert!(matches!(billing.kind, Kind::Billing));
+        assert_eq!(billing.code.as_deref(), Some("insufficient_quota"));
+        assert!(!billing.retryable());
+
+        let missing = classify(
+            Some(404),
+            r#"{"error":{"code":"model_not_found","message":"no such model"}}"#,
+        );
+        assert!(matches!(missing.kind, Kind::NotFound));
+        assert_eq!(missing.code.as_deref(), Some("model_not_found"));
+        assert!(!missing.retryable());
+
+        let refused = classify(
+            Some(400),
+            r#"{"error":{"code":"content_policy_violation","message":"blocked"}}"#,
+        );
+        assert!(matches!(refused.kind, Kind::Refused));
+        assert_eq!(refused.code.as_deref(), Some("content_policy_violation"));
+        assert!(!refused.retryable());
+
+        let overflow = classify(
+            Some(400),
+            r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+        );
+        assert!(matches!(overflow.kind, Kind::Overflow));
+        assert_eq!(overflow.code.as_deref(), Some("context_length_exceeded"));
+
+        let auth = classify(
+            Some(401),
+            r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#,
+        );
+        assert!(matches!(auth.kind, Kind::Auth));
+        assert_eq!(auth.code.as_deref(), Some("invalid_api_key"));
+
+        let limited = classify(
+            Some(429),
+            r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+        );
+        assert!(matches!(limited.kind, Kind::RateLimit));
+        assert_eq!(limited.code.as_deref(), Some("rate_limit_exceeded"));
+        assert!(limited.retryable());
+    }
+
+    /// The per-provider replay contract, one fixed conversation against
+    /// every target flavor: signed thinking, a gateway reasoning detail,
+    /// plain text and a signed tool call, stamped with the origin they
+    /// came from. Same-origin turns replay verbatim (each flavor through
+    /// its own channel); foreign turns lose the thinking, the detail and
+    /// the tool-call signature, and keep the text and the call.
+    #[test]
+    fn conformance_matrix() {
+        let turn = |origin: Origin| {
+            Message::assistant(vec![
+                Content::Thinking {
+                    text: "plan".into(),
+                    signature: Some("sig1".into()),
+                },
+                Content::ReasoningDetail {
+                    data: serde_json::json!({
+                        "type": "reasoning.encrypted",
+                        "data": "opaque",
+                        "index": 1
+                    }),
+                },
+                Content::Text { text: "hi".into() },
+                Content::ToolCall {
+                    id: "call_1".into(),
+                    name: "js".into(),
+                    arguments: serde_json::json!({ "code": "1" }),
+                    thought_signatures: vec!["tsig1".into()],
+                },
+            ])
+            .with_origin(origin)
+        };
+        // (signed thinking back, plain reasoning back, gateway detail
+        // back, text and call kept, tool-call signatures)
+        let probe = |model: &Model, origin: Origin| {
+            let ctx = Context {
+                messages: vec![turn(origin)],
+                ..Context::default()
+            };
+            let built = request(&ctx, model);
+            let parts = built.messages[0].content.parts();
+            let signed = parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ThoughtSignature(sig) if sig == "sig1"));
+            let reasoning = parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ReasoningContent(text) if text == "plan"));
+            let detail = parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Custom(custom) if custom.typ() == Some("reasoning.encrypted")));
+            let kept = parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Text(text) if text == "hi"))
+                && parts.iter().any(
+                    |part| matches!(part, ContentPart::ToolCall(call) if call.call_id == "call_1"),
+                );
+            let signatures = parts.iter().find_map(|part| match part {
+                ContentPart::ToolCall(call) => call.thought_signatures.clone(),
+                _ => None,
+            });
+            (signed, reasoning, detail, kept, signatures)
+        };
+        let signed = Some(vec!["tsig1".to_string()]);
+
+        // Anthropic, same-origin: signed thinking verbatim, no detail.
+        let anthropic = Model {
+            signed_thinking: true,
+            reasoning_passback: false,
+            details_passback: false,
+            ..Model::anthropic("claude-x")
+        };
+        let got = probe(&anthropic, anthropic.origin.clone());
+        assert_eq!(
+            got,
+            (true, true, false, true, signed.clone()),
+            "anthropic same-origin"
+        );
+
+        // Anthropic target, foreign turn: thinking and tool signature
+        // stripped, text and call kept.
+        let got = probe(&anthropic, Model::openai("m").origin.clone());
+        assert_eq!(got, (false, false, false, true, None), "anthropic foreign");
+
+        // OpenAI with reasoning passback: plain reasoning channel, the
+        // signature never leaves, the tool signature does.
+        let openai = Model {
+            signed_thinking: false,
+            reasoning_passback: true,
+            details_passback: false,
+            ..Model::openai("m")
+        };
+        let got = probe(&openai, openai.origin.clone());
+        assert_eq!(
+            got,
+            (false, true, false, true, signed.clone()),
+            "openai same-origin"
+        );
+
+        // A gateway that documents reasoning details gets the block back
+        // verbatim as a custom part.
+        let gateway = Model {
+            signed_thinking: false,
+            reasoning_passback: true,
+            details_passback: true,
+            ..Model::openai("m")
+        };
+        let got = probe(&gateway, gateway.origin.clone());
+        assert_eq!(
+            got,
+            (false, true, true, true, signed.clone()),
+            "gateway same-origin"
+        );
+
+        // DeepSeek native: reasoning_content back, details never.
+        let deepseek = Model {
+            signed_thinking: false,
+            reasoning_passback: true,
+            details_passback: false,
+            ..Model::deepseek("deepseek-v4-pro")
+        };
+        let got = probe(&deepseek, deepseek.origin.clone());
+        assert_eq!(
+            got,
+            (false, true, false, true, signed.clone()),
+            "deepseek same-origin"
+        );
+
+        // Responses: the tool-call signature rides along same-origin and
+        // is stripped on a foreign replay.
+        let responses = Model {
+            signed_thinking: false,
+            ..Model::any(AdapterKind::OpenAIResp, "gpt-x")
+        };
+        let got = probe(&responses, responses.origin.clone());
+        assert_eq!(got.3, true, "responses keeps the call");
+        assert_eq!(got.4, signed, "responses same-origin signature");
+        let got = probe(&responses, Model::anthropic("claude-x").origin.clone());
+        assert_eq!(got.3, true, "responses foreign keeps the call");
+        assert_eq!(got.4, None, "responses foreign signature stripped");
+    }
+
     /// An Anthropic reply: two signed thinking blocks, then a tool call.
     fn signed_reply(signs: bool) -> Message {
         let mut accum = Accum {
             signs,
+            origin: Some(Origin::for_adapter(
+                AdapterKind::Anthropic,
+                "claude-haiku-5-5",
+            )),
             ..Accum::default()
         };
         let mut events = Vec::new();

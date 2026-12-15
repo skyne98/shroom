@@ -488,6 +488,7 @@ pub fn inline_message(text: &str, images: Vec<Image>) -> Message {
         role: Role::User,
         content,
         tool_call_id: None,
+        origin: None,
     }
 }
 
@@ -501,6 +502,7 @@ pub fn user_message(text: &str, images: Vec<Image>) -> Message {
         role: Role::User,
         content,
         tool_call_id: None,
+        origin: None,
     }
 }
 

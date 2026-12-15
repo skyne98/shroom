@@ -234,6 +234,7 @@ pub fn assistant(text: &str, thinking: &str, calls: Vec<Content>) -> Message {
         role: Role::Assistant,
         content,
         tool_call_id: None,
+        origin: None,
     }
 }
 
@@ -550,6 +551,7 @@ mod tests {
                 id: "c".into(),
                 name: "js".into(),
                 arguments: json!({}),
+                thought_signatures: Vec::new(),
             }],
         );
         assert_eq!(message.content.len(), 3);
@@ -620,6 +622,7 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
     let id = model.agy_model_id();
     let key = model.agy_lane.clone();
     let persistent_home = model.agy_home.clone();
+    let origin = model.origin.clone();
     Box::pin(async_stream::stream! {
         let slot = match &key {
             Some(key) => slot(key),
@@ -707,7 +710,10 @@ pub fn stream(model: &Model, ctx: &Context) -> EventStream {
         lane.seen = Some(Seen::of(&ctx.messages));
         lane.persist();
         let mut events = lane.session.clone().prompt(lane.session_id.clone(), blocks);
-        while let Some(event) = events.next().await {
+        while let Some(mut event) = events.next().await {
+            if let Ok(Event::Done { message, .. }) = &mut event {
+                message.origin = Some(origin.clone());
+            }
             match &event {
                 // A failed turn leaves agy dead or in an unknown state. Drop
                 // the lane before the error leaves: the caller may stop
@@ -1096,6 +1102,7 @@ mod lane_tests {
                 id: "1".into(),
                 name: "js".into(),
                 arguments: serde_json::json!({"code": "return 1"}),
+                thought_signatures: Vec::new(),
             }]),
             Message::tool("1", "1"),
             Message::user(format!(
@@ -1236,6 +1243,7 @@ mod lane_tests {
                 Content::Image(img.clone()),
             ],
             tool_call_id: None,
+            origin: None,
         }];
         for i in 0..40 {
             messages.push(Message::assistant(vec![Content::Text {
@@ -1252,6 +1260,7 @@ mod lane_tests {
                 Content::Image(img),
             ],
             tool_call_id: None,
+            origin: None,
         });
         let blocks = prompt_blocks(&ctx(None, messages), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1303,7 +1312,7 @@ not a line\n";
         let catalog = crate::catalog::Catalog::default();
         let got = catalog
             .with_agy_models(&models("claude-sonnet-5\tClaude Sonnet 5\n"))
-            .entries
+            .entries()
             .len();
         assert_eq!(got, 0);
     }
