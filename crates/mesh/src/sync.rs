@@ -872,8 +872,9 @@ async fn tailnet_app(
     }
 }
 
-/// Join any of `peers` using a shared cluster secret, retrying until one
-/// answers or the link is dropped.
+/// Join any of `peers` using a shared cluster secret, racing all candidate
+/// peers in parallel each round and retrying until one answers or the link is
+/// dropped.
 async fn reach_secret(
     peers: Vec<mycelium::Peer>,
     secret: String,
@@ -891,17 +892,32 @@ async fn reach_secret(
         if ask.is_closed() {
             return None;
         }
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Mesh::connect_secret(peers.clone(), secret.clone()),
-        )
-        .await
-        {
-            Ok(Ok(mesh)) => return Some(mesh),
-            Ok(Err(err)) => {
+        let mut set = tokio::task::JoinSet::new();
+        for peer in peers.clone() {
+            let secret = secret.clone();
+            set.spawn(async move { Mesh::connect_secret(vec![peer], secret).await });
+        }
+        let mut last_err: Option<String> = None;
+        let round = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(mesh)) => return Some(mesh),
+                    Ok(Err(err)) => last_err = Some(err),
+                    Err(_) => {}
+                }
+            }
+            None
+        })
+        .await;
+        set.abort_all();
+        match round {
+            Ok(Some(mesh)) => return Some(mesh),
+            Ok(None) => {
                 let _ = heard.send(Heard::Status {
                     connected: false,
-                    detail: Some(err),
+                    detail: Some(
+                        last_err.unwrap_or_else(|| "waiting for PC shroom node on tailnet".into()),
+                    ),
                 });
             }
             Err(_) => {
