@@ -113,23 +113,21 @@ async fn two_apps_share_a_session_and_a_late_one_catches_up() {
     };
     assert_eq!(records, vec![first.clone(), second.clone()]);
 
-    // A rewind says what replaced what: the log keeps what happened, and
-    // folds to the conversation.
+    // A rewind says what replaced what: the stream keeps what happened, and
+    // what a reader hears is the folded conversation.
     a.log(&session, std::slice::from_ref(&first));
     let log = hear(&b, |heard| {
         matches!(heard, Heard::Log { records, .. }
-            if transcript::messages(records) == transcript::messages(std::slice::from_ref(&first))
-                && records.iter().any(|record| matches!(record, Record::Rewrite { .. })))
+            if *records == std::slice::from_ref(&first))
     })
     .await;
     let Heard::Log { records, .. } = log else {
         unreachable!()
     };
-    assert_eq!(records.len(), 3);
-    assert_eq!(
-        transcript::messages(&records),
-        transcript::messages(std::slice::from_ref(&first))
-    );
+    assert_eq!(records, vec![first.clone()]);
+    let raw = here.read(&session).await.unwrap();
+    assert_eq!(raw.len(), 3);
+    assert!(matches!(raw[2], Record::Rewrite { .. }));
 
     // A device that opens the session now hears it whole, from zero. View
     // and log are separate streams, so they may arrive in either order.
@@ -419,4 +417,107 @@ async fn live_state_reaches_the_other_app_and_clears() {
 
     node.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replaying a log with many full-history rewrites folds them in place and
+/// delivers only the final folded conversation once replay finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_folds_many_rewrites_without_accumulating_them() {
+    let dir = temp("rewrite-replay");
+    let addr = free_addr();
+    let (node, mesh) = Mesh::serve(addr, &dir).await.unwrap();
+    let session = key("dev-a", 99);
+    let pad = "x".repeat(16 * 1024);
+    for i in 0..40 {
+        let rewrite = Record::Rewrite {
+            records: vec![prompt(&format!("turn-{i}-{pad}"))],
+        };
+        mesh.append(&session, &[rewrite]).await.unwrap();
+    }
+
+    let reader = Link::start(mesh.clone(), vec![session.clone()]);
+    let heard = hear(&reader, |heard| matches!(heard, Heard::Log { .. })).await;
+    let Heard::Log { records, .. } = heard else {
+        unreachable!()
+    };
+    assert_eq!(records.len(), 1, "rewrites folded down to latest state");
+    assert_eq!(
+        records[0],
+        prompt(&format!("turn-39-{pad}")),
+        "latest rewrite won"
+    );
+
+    // No earlier intermediate replay snapshots should arrive behind it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Some(extra) = reader.poll() {
+        assert!(
+            !matches!(extra, Heard::Log { .. }),
+            "unexpected extra replay log: {extra:?}"
+        );
+    }
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A device opening a project with `start_shared` does not replay its own
+/// sessions from other projects that were announced on the mesh.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_link_skips_own_sessions_from_other_projects() {
+    let dir = temp("skip-other-project");
+    let local_dir = temp("skip-other-project-local");
+    let addr = free_addr();
+    let (node, mesh) = Mesh::serve(addr, &dir).await.unwrap();
+    let local = shroom_mesh::Local::open(&local_dir).unwrap();
+    let app = local.app();
+    let device = app.device().to_string();
+
+    let mine_here = key(&device, 1);
+    let mine_elsewhere = key(&device, 2);
+    let remote = key("other-device", 3);
+
+    let seeder = Link::start(mesh.clone(), Vec::new());
+    seeder.share(&mine_here, "here", "/proj-a");
+    seeder.body(&mine_here, "local project text");
+    seeder.share(&mine_elsewhere, "elsewhere", "/proj-b");
+    seeder.body(&mine_elsewhere, "other project text");
+    seeder.share(&remote, "from phone", "/proj-c");
+    seeder.body(&remote, "remote device text");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let reader = Link::start_shared(mesh.clone(), vec![mine_here.clone()], app);
+    let mut saw_here = false;
+    let mut saw_remote = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while (!saw_here || !saw_remote) && tokio::time::Instant::now() < deadline {
+        while let Some(heard) = reader.poll() {
+            match heard {
+                Heard::Body { key, text } if key == mine_here && text == "local project text" => {
+                    saw_here = true;
+                }
+                Heard::Body { key, text } if key == remote && text == "remote device text" => {
+                    saw_remote = true;
+                }
+                Heard::Body { key, .. } | Heard::Log { key, .. } if key == mine_elsewhere => {
+                    panic!("followed own session from another project: {key}");
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_here, "never heard tracked local session");
+    assert!(saw_remote, "never heard remote device session");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Some(heard) = reader.poll() {
+        assert!(
+            !matches!(heard, Heard::Body { ref key, .. } | Heard::Log { ref key, .. } if key == &mine_elsewhere),
+            "followed own session from another project: {heard:?}"
+        );
+    }
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&local_dir);
 }

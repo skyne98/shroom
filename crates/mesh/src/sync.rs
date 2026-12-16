@@ -328,8 +328,6 @@ struct Synced {
     /// A body published before the replay: held, then diffed against it,
     /// and whether it was just the app's startup snapshot.
     pending_text: Option<(String, bool)>,
-    /// The log as the stream holds it, rewrites included, for forwarding.
-    raw_records: Vec<Record>,
     /// The folded conversation (a rewrite replaces what came before it).
     records: Vec<Record>,
     records_done: bool,
@@ -398,6 +396,7 @@ async fn sync(
     heard: Sender<Heard>,
     origin: String,
 ) {
+    let own_prefix = app.as_ref().map(|app| format!("{}.", app.device()));
     if let Some(app) = app.clone() {
         let mesh = mesh.clone();
         let heard = heard.clone();
@@ -431,7 +430,17 @@ async fn sync(
     while let Some(next) = next(&mut ask, &mut update, &mut retry).await {
         match next {
             Next::Update(_, Update::Session(announce)) => {
-                follow(&mesh, &updates, &mut watched, &announce.key, &origin);
+                // Sessions belonging to this device that were not passed in
+                // `keys` (or shared) live in other projects on this machine
+                // and are ignored by the UI; do not replay their streams or
+                // subscribe to their live channels.
+                let own_other_project = own_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| announce.key.starts_with(prefix))
+                    && !watched.contains(&announce.key);
+                if !own_other_project {
+                    follow(&mesh, &updates, &mut watched, &announce.key, &origin);
+                }
                 let _ = heard.send(Heard::Session {
                     key: announce.key,
                     title: announce.title,
@@ -492,8 +501,7 @@ async fn sync(
             }
             Next::Update(key, Update::Records(records, done, at)) => {
                 let state = synced.entry(key.clone()).or_default();
-                state.records = fold_records(&records);
-                state.raw_records = records;
+                state.records = records;
                 state.records_done = done;
                 if let Some(at) = at
                     && !state.own_records.contains(&at)
@@ -511,7 +519,7 @@ async fn sync(
                     continue;
                 }
                 if state.records_remote {
-                    let records = state.raw_records.clone();
+                    let records = state.records.clone();
                     let _ = heard.send(Heard::Log { key, records });
                     state.records_remote = false;
                 }
@@ -681,10 +689,12 @@ fn follow(
                         op.apply(&mut text);
                     }
                     seen = at + 1;
-                    let _ = updates.send((
-                        key.clone(),
-                        Update::Text(text.clone(), seen >= len, Some(at)),
-                    ));
+                    // Fold initial replay locally instead of cloning the whole
+                    // transcript into the unbounded channel on every entry.
+                    if seen >= len {
+                        let _ =
+                            updates.send((key.clone(), Update::Text(text.clone(), true, Some(at))));
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -723,13 +733,18 @@ fn follow(
             loop {
                 while let Some((at, line)) = lines.recv().await {
                     if let Ok(record) = serde_json::from_str::<Record>(&line) {
-                        records.push(record);
+                        apply_record(&mut records, record);
                     }
                     seen = at + 1;
-                    let _ = updates.send((
-                        key.clone(),
-                        Update::Records(records.clone(), seen >= len, Some(at)),
-                    ));
+                    // Fold rewrites and initial replay locally: cloning an
+                    // unfolded log on every entry turns N rewrites into O(N^2)
+                    // heap queued in the unbounded channel.
+                    if seen >= len {
+                        let _ = updates.send((
+                            key.clone(),
+                            Update::Records(records.clone(), true, Some(at)),
+                        ));
+                    }
                 }
                 let Ok(next) = stream.watch(seen).await else {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -774,22 +789,36 @@ fn follow(
     }
 }
 
+/// Fold one record into `out`: a rewrite replaces everything before it, and a
+/// seed fills an empty conversation or extends an exact prefix.
+fn apply_record(out: &mut Vec<Record>, record: Record) {
+    match record {
+        Record::Rewrite { records } => {
+            out.clear();
+            for record in records {
+                apply_record(out, record);
+            }
+        }
+        Record::Seed { records } => {
+            let mut seeded = Vec::new();
+            for record in records {
+                apply_record(&mut seeded, record);
+            }
+            let was = transcript::messages(out);
+            let now = transcript::messages(&seeded);
+            if was.is_empty() || (now.len() > was.len() && now.starts_with(&was)) {
+                *out = seeded;
+            }
+        }
+        other => out.push(other),
+    }
+}
+
 /// A log with each rewrite applied: a rewrite replaces every record before it.
 fn fold_records(records: &[Record]) -> Vec<Record> {
     let mut out = Vec::new();
     for record in records {
-        match record {
-            Record::Rewrite { records } => out = fold_records(records),
-            Record::Seed { records } => {
-                let seeded = fold_records(records);
-                let was = transcript::messages(&out);
-                let now = transcript::messages(&seeded);
-                if was.is_empty() || (now.len() > was.len() && now.starts_with(&was)) {
-                    out = seeded;
-                }
-            }
-            other => out.push(other.clone()),
-        }
+        apply_record(&mut out, record.clone());
     }
     out
 }
@@ -917,7 +946,7 @@ async fn settle_records(
         if !was.is_empty() && !now.starts_with(&was) {
             let _ = heard.send(Heard::Log {
                 key: key.to_string(),
-                records: state.raw_records.clone(),
+                records: state.records.clone(),
             });
             state.records_remote = false;
             return true;
@@ -933,7 +962,6 @@ async fn settle_records(
         Ok(entries) => {
             state.own_records.extend(entries);
             state.records = fold_records(&records);
-            state.raw_records = records;
             state.records_remote = false;
             true
         }

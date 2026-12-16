@@ -5551,16 +5551,20 @@ impl Chat {
         self.context.insert(doc, share);
     }
 
-    /// A round of tool calls is done: save the run so far, so a crash or a
-    /// power cut keeps it. The conversation (what the model sees) replaces
-    /// the saved one; what the transcript shows waits in a side file that
-    /// the next start puts into the session if this run never ends.
+    /// A round of tool calls is done: save the run so far locally, so a crash
+    /// or a power cut keeps it. The conversation (what the model sees) replaces
+    /// the saved one; what the transcript shows waits in a side file that the
+    /// next start puts into the session if this run never ends. Mid-run
+    /// checkpoints stay local (other devices follow the live channel, and
+    /// `finish_run` publishes the finished turn once) so mutating in-flight
+    /// MCP snapshots do not append full-history `Record::Rewrite` entries to
+    /// the mesh log every 15 seconds.
     fn checkpoint_run(&mut self, messages: Vec<Message>) {
         let Some(doc) = self.live_doc else {
             return;
         };
         self.show_context(doc, &messages);
-        self.save_conversation(doc, &messages);
+        self.queue(Save::Put(doc, Slot::Log, transcript::write(&messages)));
         let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
         self.queue(Save::Put(doc, Slot::Live, body));
         self.conversations.insert(doc, messages);
