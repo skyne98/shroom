@@ -18,7 +18,7 @@ use std::sync::mpsc::Sender;
 use shroom_backend::transcript::{self, Record};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::{Announce, AppStore, Merge, Mesh};
+use crate::{Announce, AppStore, Merge, Mesh, TurnCommand};
 
 /// One change to a session's rendered transcript.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +65,12 @@ pub enum Where {
     Serve(std::net::SocketAddr, std::path::PathBuf),
     /// The node another app serves.
     Join(std::net::SocketAddr),
+    /// Join any of `peers` using a shared cluster secret (for example
+    /// derived from `mycelium::tailnet_secret`). Retries until reachable.
+    JoinSecret {
+        peers: Vec<mycelium::Peer>,
+        secret: String,
+    },
     /// Zero configuration: discover this machine on Tailscale, join an
     /// existing Shroom node on the tailnet, or serve one here. The log lives
     /// in this directory.
@@ -75,6 +81,7 @@ enum At {
     Ready(Mesh),
     Serve(std::net::SocketAddr, std::path::PathBuf),
     Join(std::net::SocketAddr),
+    JoinSecret(Vec<mycelium::Peer>, String),
     Tailnet(std::path::PathBuf),
 }
 
@@ -99,6 +106,16 @@ pub enum Ask {
     Live { key: String, text: String },
     /// Publish this app-state key's latest local envelope to the mesh.
     PublishState { key: String },
+    /// Ask the session's owning device to run a prompt on this session.
+    Prompt {
+        key: String,
+        id: String,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// Ask the session's owning device to abort its running turn.
+    Abort { key: String },
 }
 
 /// What the mesh tells the app.
@@ -119,6 +136,98 @@ pub enum Heard {
     Live { key: String, text: String },
     /// App-wide state (settings, extensions, images, keys) changed.
     State { key: String, value: Option<String> },
+    /// Another device asked the session's owner to run a prompt.
+    Prompt {
+        key: String,
+        id: String,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// Another device asked the session's owner to abort its running turn.
+    Abort { key: String },
+    /// Mesh link connectivity changed.
+    Status {
+        connected: bool,
+        detail: Option<String>,
+    },
+}
+
+/// Send-only half of a [`Link`]: cloneable and lock-free, so publishers never
+/// contend with a thread blocking on the [`Heard`] receiver.
+#[derive(Clone)]
+pub struct LinkSender {
+    ask: UnboundedSender<Ask>,
+}
+
+impl LinkSender {
+    pub fn share(&self, key: &str, title: &str, project: &str) {
+        let _ = self.ask.send(Ask::Share {
+            key: key.into(),
+            title: title.into(),
+            project: project.into(),
+        });
+    }
+
+    pub fn body(&self, key: &str, text: &str) {
+        let _ = self.ask.send(Ask::Body {
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
+    pub fn seed_body(&self, key: &str, text: &str) {
+        let _ = self.ask.send(Ask::SeedBody {
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
+    pub fn publish_state(&self, key: &str) {
+        let _ = self.ask.send(Ask::PublishState { key: key.into() });
+    }
+
+    pub fn log(&self, key: &str, records: &[Record]) {
+        let _ = self.ask.send(Ask::Log {
+            key: key.into(),
+            records: records.to_vec(),
+        });
+    }
+
+    pub fn seed_log(&self, key: &str, records: &[Record]) {
+        let _ = self.ask.send(Ask::SeedLog {
+            key: key.into(),
+            records: records.to_vec(),
+        });
+    }
+
+    pub fn live(&self, key: &str, text: &str) {
+        let _ = self.ask.send(Ask::Live {
+            key: key.into(),
+            text: text.into(),
+        });
+    }
+
+    pub fn prompt(
+        &self,
+        key: &str,
+        id: &str,
+        text: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        let _ = self.ask.send(Ask::Prompt {
+            key: key.into(),
+            id: id.into(),
+            text: text.into(),
+            model,
+            effort,
+        });
+    }
+
+    pub fn abort(&self, key: &str) {
+        let _ = self.ask.send(Ask::Abort { key: key.into() });
+    }
 }
 
 /// The app's end of the mesh: publishing is a send, and `poll` collects what
@@ -147,6 +256,7 @@ impl Link {
             match at {
                 Where::Serve(addr, dir) => At::Serve(addr, dir),
                 Where::Join(addr) => At::Join(addr),
+                Where::JoinSecret { peers, secret } => At::JoinSecret(peers, secret),
                 Where::Tailnet(dir) => At::Tailnet(dir),
             },
             keys,
@@ -161,6 +271,7 @@ impl Link {
             match at {
                 Where::Serve(addr, dir) => At::Serve(addr, dir),
                 Where::Join(addr) => At::Join(addr),
+                Where::JoinSecret { peers, secret } => At::JoinSecret(peers, secret),
                 Where::Tailnet(dir) => At::Tailnet(dir),
             },
             keys,
@@ -203,10 +314,23 @@ impl Link {
                         },
                         At::Join(addr) => match reach(addr).await {
                             Some(mesh) => mesh,
-                            None => return,
+                            None => {
+                                let _ = telling.send(Heard::Status {
+                                    connected: false,
+                                    detail: Some(format!("could not reach {addr}")),
+                                });
+                                return;
+                            }
                         },
+                        At::JoinSecret(peers, secret) => {
+                            match reach_secret(peers, secret, &asking, &telling).await {
+                                Some(mesh) => mesh,
+                                None => return,
+                            }
+                        }
                         At::Tailnet(dir) => {
-                            let opened = tailnet_app(dir).await;
+                            let opened = tailnet_app(dir, &asking, &telling).await;
+                            let Some(opened) = opened else { return };
                             let mesh = Mesh::at(opened.mycelium().clone());
                             platform = Some(opened);
                             mesh
@@ -276,9 +400,42 @@ impl Link {
         });
     }
 
+    /// Ask the owning device of `key` to run a prompt on this session.
+    pub fn prompt(
+        &self,
+        key: &str,
+        id: &str,
+        text: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        let _ = self.ask.send(Ask::Prompt {
+            key: key.into(),
+            id: id.into(),
+            text: text.into(),
+            model,
+            effort,
+        });
+    }
+
+    /// Ask the owning device of `key` to cancel its currently running turn.
+    pub fn abort(&self, key: &str) {
+        let _ = self.ask.send(Ask::Abort { key: key.into() });
+    }
+
     /// What arrived since the last call. Never blocks.
     pub fn poll(&self) -> Option<Heard> {
         self.heard.try_recv().ok()
+    }
+
+    /// Wait up to `timeout` for the next event without busy-polling.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Heard> {
+        self.heard.recv_timeout(timeout).ok()
+    }
+
+    /// Split into a lock-free [`LinkSender`] and the blocking [`Heard`] receiver.
+    pub fn split(self) -> (LinkSender, std::sync::mpsc::Receiver<Heard>) {
+        (LinkSender { ask: self.ask }, self.heard)
     }
 }
 
@@ -293,6 +450,8 @@ enum Update {
     Records(Vec<Record>, bool, Option<u64>),
     /// One app's latest live tail for this session.
     Live(String),
+    /// A remote turn command (prompt or abort) for this session.
+    Command(TurnCommand),
 }
 
 /// One app's in-flight rows on a session's ephemeral live channel.
@@ -422,8 +581,17 @@ async fn sync(
         });
     }
     for key in keys {
-        follow(&mesh, &updates, &mut watched, &key, &origin);
+        let cmd_seen =
+            tokio::time::timeout(std::time::Duration::from_secs(1), mesh.cmd(&key).len())
+                .await
+                .ok()
+                .and_then(Result::ok);
+        follow(&mesh, &updates, &mut watched, &key, &origin, cmd_seen);
     }
+    let _ = heard.send(Heard::Status {
+        connected: true,
+        detail: None,
+    });
 
     let mut retry = tokio::time::interval(tokio::time::Duration::from_millis(250));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -439,7 +607,7 @@ async fn sync(
                     .is_some_and(|prefix| announce.key.starts_with(prefix))
                     && !watched.contains(&announce.key);
                 if !own_other_project {
-                    follow(&mesh, &updates, &mut watched, &announce.key, &origin);
+                    follow(&mesh, &updates, &mut watched, &announce.key, &origin, None);
                 }
                 let _ = heard.send(Heard::Session {
                     key: announce.key,
@@ -529,7 +697,15 @@ async fn sync(
                 title,
                 project,
             }) => {
-                follow(&mesh, &updates, &mut watched, &key, &origin);
+                let cmd_seen = if watched.contains(&key) {
+                    None
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), mesh.cmd(&key).len())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                };
+                follow(&mesh, &updates, &mut watched, &key, &origin, cmd_seen);
                 let announce = Announce {
                     key,
                     title,
@@ -540,6 +716,26 @@ async fn sync(
             Next::Update(key, Update::Live(text)) => {
                 let _ = heard.send(Heard::Live { key, text });
             }
+            Next::Update(key, Update::Command(cmd)) => match cmd {
+                TurnCommand::Prompt {
+                    id,
+                    text,
+                    model,
+                    effort,
+                    ..
+                } => {
+                    let _ = heard.send(Heard::Prompt {
+                        key,
+                        id,
+                        text,
+                        model,
+                        effort,
+                    });
+                }
+                TurnCommand::Abort { .. } => {
+                    let _ = heard.send(Heard::Abort { key });
+                }
+            },
             Next::Ask(Ask::Live { key, text }) => {
                 let channel = mesh
                     .db()
@@ -552,6 +748,33 @@ async fn sync(
                         text,
                     })
                     .await;
+            }
+            Next::Ask(Ask::Prompt {
+                key,
+                id,
+                text,
+                model,
+                effort,
+            }) => {
+                let cmd = TurnCommand::Prompt {
+                    id,
+                    text,
+                    model,
+                    effort,
+                    from: origin.clone(),
+                };
+                for _ in 0..5 {
+                    if mesh.append_cmd(&key, &cmd).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+            Next::Ask(Ask::Abort { key }) => {
+                let cmd = TurnCommand::Abort {
+                    from: origin.clone(),
+                };
+                let _ = mesh.append_cmd(&key, &cmd).await;
             }
             Next::Ask(Ask::Body { key, text }) => {
                 take_body(&mesh, &key, &mut synced, &heard, text, false).await;
@@ -627,12 +850,68 @@ async fn next(
 /// Mycelium discovers this machine on Tailscale, joins an existing Shroom
 /// node, or serves one. Wait for Tailscale to be logged in; until then Shroom
 /// stays local and retries.
-async fn tailnet_app(dir: std::path::PathBuf) -> mycelium::App {
+async fn tailnet_app(
+    dir: std::path::PathBuf,
+    ask: &UnboundedReceiver<Ask>,
+    heard: &Sender<Heard>,
+) -> Option<mycelium::App> {
     loop {
-        match mycelium::App::open_in("shroom", &dir).await {
-            Ok(app) => return app,
-            Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
+        if ask.is_closed() {
+            return None;
         }
+        match mycelium::App::open_in("shroom", &dir).await {
+            Ok(app) => return Some(app),
+            Err(err) => {
+                let _ = heard.send(Heard::Status {
+                    connected: false,
+                    detail: Some(err.to_string()),
+                });
+                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+/// Join any of `peers` using a shared cluster secret, retrying until one
+/// answers or the link is dropped.
+async fn reach_secret(
+    peers: Vec<mycelium::Peer>,
+    secret: String,
+    ask: &UnboundedReceiver<Ask>,
+    heard: &Sender<Heard>,
+) -> Option<Mesh> {
+    if peers.is_empty() {
+        let _ = heard.send(Heard::Status {
+            connected: false,
+            detail: Some("no tailnet peers online".into()),
+        });
+        return None;
+    }
+    loop {
+        if ask.is_closed() {
+            return None;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Mesh::connect_secret(peers.clone(), secret.clone()),
+        )
+        .await
+        {
+            Ok(Ok(mesh)) => return Some(mesh),
+            Ok(Err(err)) => {
+                let _ = heard.send(Heard::Status {
+                    connected: false,
+                    detail: Some(err),
+                });
+            }
+            Err(_) => {
+                let _ = heard.send(Heard::Status {
+                    connected: false,
+                    detail: Some("waiting for PC shroom node on tailnet".into()),
+                });
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
@@ -656,6 +935,7 @@ fn follow(
     followed: &mut HashSet<String>,
     key: &str,
     origin: &str,
+    initial_cmd_seen: Option<u64>,
 ) {
     if !followed.insert(key.to_string()) {
         return;
@@ -781,6 +1061,47 @@ fn follow(
                         mycelium::ChannelEvent::Message(_, _)
                         | mycelium::ChannelEvent::Gap(_)
                         | mycelium::ChannelEvent::PublisherClosed(_) => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+    }
+    // Remote turn commands (prompt/abort): start at the current stream length
+    // so commands from before this process started are never re-executed on
+    // restart, and ignore commands echoed back from our own `origin`.
+    {
+        let mesh = mesh.clone();
+        let updates = updates.clone();
+        let key = key.to_string();
+        let origin = origin.to_string();
+        tokio::spawn(async move {
+            let stream = mesh.cmd(&key);
+            let mut seen = match initial_cmd_seen {
+                Some(n) => n,
+                None => loop {
+                    match stream.len().await {
+                        Ok(n) => break n,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    }
+                },
+            };
+            loop {
+                let Ok(mut lines) = stream.watch(seen).await else {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                };
+                while let Some((at, line)) = lines.recv().await {
+                    seen = at + 1;
+                    if let Ok(cmd) = serde_json::from_str::<TurnCommand>(&line) {
+                        let sender = match &cmd {
+                            TurnCommand::Prompt { from, .. } | TurnCommand::Abort { from } => {
+                                from.as_str()
+                            }
+                        };
+                        if sender != origin {
+                            let _ = updates.send((key.clone(), Update::Command(cmd)));
+                        }
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;

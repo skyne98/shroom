@@ -2899,6 +2899,11 @@ pub struct Chat {
     conversations: HashMap<DocId, Vec<Message>>,
     /// Model picks that arrived for a mesh session not materialized here yet.
     pending_models: HashMap<String, String>,
+    /// Remote prompt IDs already accepted on this device (deduplication).
+    handled_remote_prompts: std::collections::HashSet<String>,
+    /// Remote prompts waiting for an in-flight turn on another session to end.
+    pending_remote_prompts:
+        std::collections::VecDeque<(DocId, String, Option<String>, Option<String>)>,
     /// True while creating the local document for a session another device
     /// announced, so the new document keeps that remote key instead of
     /// minting and announcing a key of its own.
@@ -3202,6 +3207,8 @@ impl Chat {
             used_at: HashMap::new(),
             conversations: HashMap::new(),
             pending_models: HashMap::new(),
+            handled_remote_prompts: std::collections::HashSet::new(),
+            pending_remote_prompts: std::collections::VecDeque::new(),
             hearing_new: false,
             renamed: HashMap::new(),
             mesh: None,
@@ -5245,7 +5252,138 @@ impl Chat {
                 changed
             }
             Heard::State { key, value } => self.heard_state(&key, value),
+            Heard::Prompt {
+                key,
+                id,
+                text,
+                model,
+                effort,
+            } => self.heard_remote_prompt(&key, id, text, model, effort),
+            Heard::Abort { key } => self.heard_remote_abort(&key),
+            Heard::Status { .. } => false,
         }
+    }
+
+    /// Execute a prompt sent by another device (e.g. Vibro on a phone) for a
+    /// session owned by this PC, keeping tool execution and files local here.
+    fn heard_remote_prompt(
+        &mut self,
+        key: &str,
+        id: String,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> bool {
+        let Some((doc, owner)) = self.mesh.as_ref().and_then(|mesh| {
+            mesh.docs
+                .get(key)
+                .copied()
+                .map(|d| (d, mesh.device.clone()))
+        }) else {
+            return false;
+        };
+        if shroom_mesh::session_owner(key) != Some(owner.as_str()) {
+            return false;
+        }
+        if !id.is_empty() && !self.handled_remote_prompts.insert(id) {
+            return false;
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        if self.clock.generating() {
+            if self.live_doc == Some(doc)
+                && let Some(inbox) = &self.steer
+            {
+                if let Ok(mut queue) = inbox.lock() {
+                    queue.push(text);
+                }
+                return true;
+            }
+            self.pending_remote_prompts
+                .push_back((doc, text, model, effort));
+            return true;
+        }
+        self.run_remote_prompt(doc, text, model, effort)
+    }
+
+    fn run_remote_prompt(
+        &mut self,
+        doc: DocId,
+        prompt: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> bool {
+        let mut messages = match self.conversations.get(&doc) {
+            Some(messages) => messages.clone(),
+            None => self.load_conversation(doc).unwrap_or_else(|| {
+                let lines: Vec<String> = self
+                    .document(doc)
+                    .map(|d| d.body.lines().map(str::to_string).collect())
+                    .unwrap_or_default();
+                history(&lines)
+            }),
+        };
+        self.take_precompacted(doc, &mut messages);
+        let turn = format!(
+            "{}{}",
+            crate::clock_line(std::time::SystemTime::now()),
+            crate::user_turn(&prompt)
+        );
+        let body_len = self.body_len(doc);
+        let mark = git::Mark::new(&prompt, body_len, messages.len());
+        messages.push(Message::user(prompt));
+        self.append_to(doc, &turn);
+        if let Some(document) = self.document(doc)
+            && is_default_title(&document.title)
+            && let Some(name) = first_prompt(&document.body)
+        {
+            self.dispatch(Action::RenameTo(doc, name));
+        }
+        let prev_model = self.settings.model.clone();
+        let prev_effort = self.settings.effort;
+        let selected_same = self.client.app().selected().map(|d| d.id) == Some(doc);
+        if let Some(m) = model.filter(|m| !m.is_empty() && self.catalog.find(m).is_some()) {
+            self.settings.model = m;
+        } else if !selected_same
+            && let Some(saved) = self.store.read(doc, Slot::Model)
+            && let Ok(pick) = serde_json::from_str::<serde_json::Value>(&saved)
+            && let Some(m) = pick.get("model").and_then(|v| v.as_str())
+        {
+            self.settings.model = m.to_string();
+        }
+        if let Some(eff) = effort.as_deref().and_then(Effort::parse) {
+            self.settings.effort = Some(eff);
+        }
+        self.failed = None;
+        let launched = self.launch(doc, messages, mark);
+        if !selected_same {
+            self.settings.model = prev_model;
+            self.settings.effort = prev_effort;
+        }
+        launched
+    }
+
+    fn heard_remote_abort(&mut self, key: &str) -> bool {
+        let Some((doc, owner)) = self.mesh.as_ref().and_then(|mesh| {
+            mesh.docs
+                .get(key)
+                .copied()
+                .map(|d| (d, mesh.device.clone()))
+        }) else {
+            return false;
+        };
+        if shroom_mesh::session_owner(key) != Some(owner.as_str()) {
+            return false;
+        }
+        if self.live_doc == Some(doc)
+            && let Some(cancel) = &self.cancel
+        {
+            cancel.cancel();
+            return true;
+        }
+        false
     }
 
     /// Another device changed app-wide state: apply it to the running app.
@@ -8423,6 +8561,12 @@ impl Chat {
                 return;
             }
             self.job_note(doc);
+        }
+        while !self.clock.generating() {
+            let Some((doc, prompt, model, effort)) = self.pending_remote_prompts.pop_front() else {
+                break;
+            };
+            self.run_remote_prompt(doc, prompt, model, effort);
         }
     }
 

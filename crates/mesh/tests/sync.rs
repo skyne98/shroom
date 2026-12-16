@@ -521,3 +521,79 @@ async fn shared_link_skips_own_sessions_from_other_projects() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&local_dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_prompt_and_abort_reach_owner_without_echoing_sender() {
+    let dir = temp("remote-cmd");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+    let there = Mesh::connect(addr).await.unwrap();
+    let session = key("pc-dev", 1);
+
+    let owner = Link::start(here, vec![session.clone()]);
+    let phone = Link::start(there, vec![session.clone()]);
+    // Wait until both links are connected and following the cmd stream.
+    let _ = hear(&owner, |h| {
+        matches!(
+            h,
+            Heard::Status {
+                connected: true,
+                ..
+            }
+        )
+    })
+    .await;
+    let _ = hear(&phone, |h| {
+        matches!(
+            h,
+            Heard::Status {
+                connected: true,
+                ..
+            }
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    phone.prompt(
+        &session,
+        "msg-42",
+        "fix the build",
+        Some("anthropic/claude-sonnet-4-5".into()),
+        Some("high".into()),
+    );
+    let heard = hear(
+        &owner,
+        |h| matches!(h, Heard::Prompt { id, text, .. } if id == "msg-42" && text == "fix the build"),
+    )
+    .await;
+    assert!(matches!(
+        heard,
+        Heard::Prompt {
+            ref model,
+            ref effort,
+            ..
+        } if model.as_deref() == Some("anthropic/claude-sonnet-4-5")
+            && effort.as_deref() == Some("high")
+    ));
+
+    phone.abort(&session);
+    let aborted = hear(
+        &owner,
+        |h| matches!(h, Heard::Abort { key } if key == &session),
+    )
+    .await;
+    assert!(matches!(aborted, Heard::Abort { .. }));
+
+    // Sender must never hear its own commands back.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while let Some(h) = phone.poll() {
+        assert!(
+            !matches!(h, Heard::Prompt { .. } | Heard::Abort { .. }),
+            "sender heard its own command back: {h:?}"
+        );
+    }
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
