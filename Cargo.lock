@@ -4921,6 +4921,7 @@ dependencies = [
  "aws-lc-rs",
  "bincode 2.0.1",
  "bytes",
+ "libc",
  "loro",
  "quinn",
  "quinn-proto",

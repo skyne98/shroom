@@ -44,6 +44,10 @@ enum Job {
         map: String,
         reply: Sender<Result<Vec<(String, String)>, String>>,
     },
+    Keys {
+        map: String,
+        reply: Sender<Result<Vec<String>, String>>,
+    },
 }
 
 /// The app's durable local mycelium node. Cloning shares one thread and one
@@ -150,6 +154,11 @@ impl Local {
                             Job::Entries { map, reply } => {
                                 let m = db.map::<String, String>(&map);
                                 let result = m.entries().await.map_err(|e| e.to_string());
+                                let _ = reply.send(result);
+                            }
+                            Job::Keys { map, reply } => {
+                                let m = db.map::<String, String>(&map);
+                                let result = m.keys().await.map_err(|e| e.to_string());
                                 let _ = reply.send(result);
                             }
                         }
@@ -271,12 +280,23 @@ impl SessionStore {
         rx.recv().map_err(|e| e.to_string())?
     }
 
-    /// All keys and values in this project's map: used for migration and
-    /// listing documents.
+    /// All keys and values in this project's map: used for migration.
     pub fn entries(&self) -> Result<Vec<(String, String)>, String> {
         let (tx, rx) = mpsc::channel();
         self.inner
             .send(Job::Entries {
+                map: self.map.clone(),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    /// All keys in this project's map without cloning values.
+    pub fn keys(&self) -> Result<Vec<String>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Keys {
                 map: self.map.clone(),
                 reply: tx,
             })
@@ -309,12 +329,13 @@ impl Store for SessionStore {
     }
 
     fn docs(&self, slot: Slot) -> Vec<DocId> {
+        let suffix = format!(".{}", slot.extension());
         let mut found: Vec<DocId> = self
-            .entries()
+            .keys()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(key, _)| {
-                let doc = key.strip_suffix(&format!(".{}", slot.extension()))?;
+            .filter_map(|key| {
+                let doc = key.strip_suffix(&suffix)?;
                 doc.parse::<DocId>().ok()
             })
             .collect();
@@ -636,13 +657,25 @@ impl AppStore {
     }
 
     pub fn keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>, String> {
-        let mut out: Vec<String> = self
-            .entries()?
-            .into_iter()
-            .filter_map(|(key, _)| key.starts_with(prefix).then_some(key))
-            .collect();
+        let mut out = Vec::new();
+        for key in self.raw_keys()? {
+            if key.starts_with(prefix) && self.get(&key).is_some() {
+                out.push(key);
+            }
+        }
         out.sort();
         Ok(out)
+    }
+
+    fn raw_keys(&self) -> Result<Vec<String>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.inner
+            .send(Job::Keys {
+                map: APP_MAP.to_string(),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
     }
 
     /// Every stored envelope, tombstones included.

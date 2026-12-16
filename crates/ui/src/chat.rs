@@ -1524,15 +1524,19 @@ fn ext_from_app(app: &shroom_mesh::AppStore) -> shroom_ext::Ext {
     use base64::Engine;
     let mut entries = Vec::new();
     let mut states = Vec::new();
-    for (key, value) in app.entries().unwrap_or_default() {
+    for key in app.keys_with_prefix("ext/").unwrap_or_default() {
         if let Some(name) = key.strip_prefix("ext/")
             && let Some(id) = name.strip_suffix(".wasm")
+            && let Some(text) = app.get(&key)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text)
         {
-            let text = app.get(&key).unwrap_or(value);
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) {
-                entries.push((id.to_string(), bytes));
-            }
-        } else if let Some(id) = key.strip_prefix("ext-state/") {
+            entries.push((id.to_string(), bytes));
+        }
+    }
+    for key in app.keys_with_prefix("ext-state/").unwrap_or_default() {
+        if let Some(id) = key.strip_prefix("ext-state/")
+            && let Some(value) = app.get(&key)
+        {
             states.push((id.to_string(), value.into_bytes()));
         }
     }
