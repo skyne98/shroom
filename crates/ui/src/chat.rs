@@ -728,6 +728,37 @@ impl Worker {
     }
 }
 
+/// Publish the models usable on this PC (with their thinking effort levels) so
+/// remote devices on the mesh (e.g. Vibro on a phone without local API keys)
+/// can show and select the exact PC model catalog and reasoning levels.
+fn publish_available_models(app: &shroom_mesh::AppStore, catalog: &Catalog) {
+    let list: Vec<serde_json::Value> = catalog
+        .available()
+        .into_iter()
+        .map(|entry| {
+            let efforts: Vec<&str> = entry.efforts.iter().map(|e| e.label()).collect();
+            let default_effort = entry.default_effort().map(|e| e.label());
+            let name = if entry.name.is_empty() {
+                entry.id.clone()
+            } else {
+                entry.name.clone()
+            };
+            serde_json::json!({
+                "id": entry.key(),
+                "name": name,
+                "providerId": entry.provider,
+                "efforts": efforts,
+                "defaultEffort": default_effort,
+            })
+        })
+        .collect();
+    if !list.is_empty()
+        && let Ok(text) = serde_json::to_string(&list)
+    {
+        app.set("available_models", &text);
+    }
+}
+
 /// models.dev list: Mycelium state at once, a fresh copy when it is stale.
 fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
     let (tx, rx) = mpsc::channel();
@@ -742,6 +773,7 @@ fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
             .get("models")
             .and_then(|text| Catalog::parse(&text).ok());
         let catalog = with_extras(cached.unwrap_or_default(), &app);
+        publish_available_models(&app, &catalog);
         // Keep the list current in place: the catalog the UI holds shares
         // these entries, so an hourly refresh shows up without a resend.
         // Extras (the user's providers, agy's list) are folded back in on
@@ -749,9 +781,11 @@ fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
         let refresh_app = app.clone();
         let _ = catalog.spawn_refresher(None, move |fresh: Catalog| {
             let providers = refresh_app.get("providers");
-            fresh
+            let next = fresh
                 .with_local_bytes(providers.as_deref().map(str::as_bytes))
-                .with_agy(&agy_models())
+                .with_agy(&agy_models());
+            publish_available_models(&refresh_app, &next);
+            next
         });
         let mut sent = false;
         if !catalog.entries().is_empty() {
@@ -770,7 +804,9 @@ fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
         {
             app.set("models", &body);
             app.set("models_at", &now.to_string());
-            catalog.replace_with(with_extras(fresh, &app));
+            let next = with_extras(fresh, &app);
+            publish_available_models(&app, &next);
+            catalog.replace_with(next);
             if !sent {
                 let _ = tx.send(catalog);
             }
@@ -4371,6 +4407,10 @@ impl Chat {
         }
         while let Ok(catalog) = self.catalogs.try_recv() {
             self.catalog = catalog;
+            publish_available_models(&self.app, &self.catalog);
+            if let Some(mesh) = self.mesh.as_ref() {
+                mesh.link.publish_state("available_models");
+            }
             changed = true;
         }
         if let Some(Ok(result)) = self.claude_done.as_ref().map(Receiver::try_recv) {
