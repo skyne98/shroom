@@ -562,6 +562,14 @@ fn plugin_ctx(session: &str, mut extra: serde_json::Map<String, serde_json::Valu
         .map_or(0, |since| since.as_millis() as u64);
     extra.insert("session".into(), session.into());
     extra.insert("now".into(), now.into());
+    extra.insert(
+        "cwd".into(),
+        serde_json::Value::String(
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+    );
     serde_json::Value::Object(extra).to_string()
 }
 

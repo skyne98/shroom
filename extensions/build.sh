@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [ -d node_modules ] || bun install --frozen-lockfile
 names=("$@")
-[ ${#names[@]} -gt 0 ] || names=(tasks goal)
+[ ${#names[@]} -gt 0 ] || names=(tasks goal skills)
 dest="${XDG_DATA_HOME:-$HOME/.local/share}/shroom/extensions"
 mkdir -p build
 for name in "${names[@]}"; do

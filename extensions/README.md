@@ -34,6 +34,23 @@ objective as untrusted data, the budget, a completion audit), until:
 `/goal` shows its state and the earlier goals; `/goal pause`, `resume`,
 `clear`, `runs <n>`, `budget <500k|2M|off>`.
 
+## skills
+
+/skills shows the skills the host found for this folder, and loads them:
+/skills <name> [args] puts the skill's instructions into the next run (args
+fill a $ARGUMENTS placeholder, or are appended), /skills off <name>|all
+unloads. A skill is a folder with a SKILL.md: frontmatter name and
+description, any other files as resources. The host scans the project's
+.shroom/skills and .agents/skills, and the user's ~/.local/share/shroom/skills
+(or $XDG_DATA_HOME/shroom/skills) and ~/.agents/skills; a project skill
+shadows a user one of the same name.
+
+The model sees only the catalog (name and one-line description) until it loads
+a skill with skills.load, then finds resources with skills.read; both cross
+through a host function that only reads inside skill directories. A skill
+marked disable-model-invocation is user-only: only /skills loads it. Active
+skills show above the message box.
+
 ## SDK
 
 `sdk/`: `json.ts` (a value tree, parser and writer), `io.ts` (input and output

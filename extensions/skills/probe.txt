@@ -1,0 +1,10 @@
+functions
+call proj#1 skills.list []
+call proj#1 skills.load [{"name":"kaizen"}]
+call proj#1 skills.read [{"name":"material-3","path":"references/theming-and-dynamic-color.md"}]
+command proj#1 skills
+command proj#1 skills kaizen
+remind proj#1
+panel proj#1
+command proj#1 skills off kaizen
+panel proj#1

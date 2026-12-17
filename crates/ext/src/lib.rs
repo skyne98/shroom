@@ -57,8 +57,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use std::sync::{Arc, Mutex};
 
-use extism::{Function, Manifest, Plugin, Wasm};
+use extism::{CurrentPlugin, Function, Manifest, Plugin, UserData, Val, ValType, Wasm};
 use shroom_core::{Action, Continue, Dialog, Hooks, PluginCommand, PluginFunctions, View};
+
+pub mod skills;
 
 pub const ACTION_HOOK: &str = "shroom_action";
 pub const VIEW_HOOK: &str = "shroom_view";
@@ -75,6 +77,31 @@ pub const PANEL_HOOK: &str = "shroom_panel";
 /// How long one hook may run: a plugin stuck in a loop must not freeze the
 /// window (or a run) for good.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The one host function plugins get: read a text file out of a skill
+/// directory (gated in skills::read_gated), handed back as an extism
+/// memory block (its offset; the guest asks the kernel length function
+/// for the size). Empty means refused, missing, or not text.
+fn read_file_host() -> Function {
+    let root = std::sync::Arc::new(skills::default_user_skills());
+    Function::new(
+        "read_file",
+        [ValType::I64],
+        [ValType::I64],
+        UserData::new(()),
+        move |plugin: &mut CurrentPlugin, inputs: &[Val], outputs: &mut [Val], _data| {
+            let path: String = plugin.memory_get_val(&inputs[0])?;
+            let text = match skills::read_gated(&path, &root) {
+                Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            let handle = plugin.memory_new(text)?;
+            outputs[0] = plugin.memory_to_val(handle);
+            Ok(())
+        },
+    )
+    .with_namespace("shroom")
+}
 
 /// How often the directory is looked at, at most: a rebuilt plugin should
 /// take effect on the next frame, not once per frame's worth of stats.
@@ -107,6 +134,14 @@ pub struct Ext {
     memory: Option<HashMap<String, Vec<u8>>>,
     /// Mycelium-backed saved states (id -> JSON bytes).
     memory_states: HashMap<String, Vec<u8>>,
+    /// The skill catalog last handed to plugins, by the cwd it was
+    /// scanned for and the roots' stamp: see Ext::catalog_for.
+    skills_cache: Option<(
+        String,
+        Vec<(PathBuf, u128, u64)>,
+        std::sync::Arc<Vec<skills::Skill>>,
+    )>,
+    skills_checked: Option<Instant>,
     /// Where Mycelium-backed plugin state is written.
     state_sink: Option<Arc<dyn Fn(&str, &[u8]) + Send + Sync>>,
 }
@@ -154,7 +189,7 @@ impl Loaded {
     }
 
     fn instantiate(manifest: Manifest, stamp: Stamp, old: Option<&[u8]>) -> Option<Self> {
-        let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true).ok()?;
+        let mut plugin = Plugin::new(manifest, vec![read_file_host()], true).ok()?;
         if plugin.function_exists(INIT_HOOK) {
             let old: &[u8] = old.unwrap_or(b"null");
             plugin.call::<&[u8], &[u8]>(INIT_HOOK, old).ok()?;
@@ -372,7 +407,7 @@ impl Ext {
     pub fn load(&mut self, wasm: impl AsRef<Path>) -> Result<(), extism::Error> {
         let path = wasm.as_ref().to_path_buf();
         let manifest = Manifest::new([Wasm::file(&path)]);
-        let mut plugin = Plugin::new(manifest, Vec::<Function>::new(), true)?;
+        let mut plugin = Plugin::new(manifest, vec![read_file_host()], true)?;
         if plugin.function_exists(INIT_HOOK) {
             plugin.call::<&[u8], &[u8]>(INIT_HOOK, b"null")?;
         }
@@ -549,6 +584,58 @@ impl Ext {
         self.checked = Some(Instant::now());
     }
 
+    /// The skill catalog for a session's working directory, cached by
+    /// the roots' stamp so a folder added mid-session shows up on its
+    /// own (and a stamp check is cheaper than a scan every panel tick).
+    fn catalog_for(&mut self, cwd: &str) -> std::sync::Arc<Vec<skills::Skill>> {
+        let cwd_path = Path::new(cwd);
+        if let Some((cached_cwd, _, skills)) = &self.skills_cache {
+            if cached_cwd == cwd
+                && self
+                    .skills_checked
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
+            {
+                return skills.clone();
+            }
+        }
+        let stamp = skills::stamp(&skills::roots(cwd_path));
+        if let Some((cached_cwd, cached_stamp, skills)) = &self.skills_cache {
+            if cached_cwd == cwd && *cached_stamp == stamp {
+                self.skills_checked = Some(Instant::now());
+                return skills.clone();
+            }
+        }
+        let skills = std::sync::Arc::new(skills::catalog(cwd_path));
+        self.skills_cache = Some((cwd.to_string(), stamp, skills.clone()));
+        self.skills_checked = Some(Instant::now());
+        skills
+    }
+
+    /// The ctx a plugin sees, with the skills catalog folded in: a
+    /// guest has no filesystem, so the host counts the skills for the
+    /// session's directory and hands the list over with every hook
+    /// that takes a ctx (call, command, remind, settled, panel).
+    fn enrich_ctx(&mut self, ctx: &str) -> String {
+        let cwd = skills::extract_string_field(ctx, "cwd")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        let catalog = self.catalog_for(&cwd);
+        let arr = skills::to_json(&catalog);
+        let trimmed = ctx.trim_end();
+        let Some(body) = trimmed.strip_suffix('}') else {
+            return ctx.to_string();
+        };
+        if body.trim_end().ends_with('{') {
+            format!("{{\"skills\":{arr}}}")
+        } else {
+            format!("{body},\"skills\":{arr}}}")
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.plugins.len()
     }
@@ -580,6 +667,8 @@ impl Ext {
     /// The model called `name` (a plugin's function) with `args` (a JSON
     /// array): the plugin's reply, `{"ok", "text"}` or `{"error"}`.
     pub fn call_function(&mut self, name: &str, args: &str, ctx: &str) -> Result<Vec<u8>, String> {
+        let enriched = self.enrich_ctx(ctx);
+        let ctx = enriched.as_str();
         self.refresh();
         let loaded = self
             .plugins
@@ -595,6 +684,8 @@ impl Ext {
 
     /// Runs a plugin's command in a session (`ctx`).
     pub fn command_in(&mut self, name: &str, args: &str, ctx: &str) -> Option<Dialog> {
+        let enriched = self.enrich_ctx(ctx);
+        let ctx = enriched.as_str();
         self.refresh();
         let index = self
             .plugins
@@ -638,6 +729,8 @@ impl Ext {
 
     /// What the plugins want the model reminded of as a run starts.
     pub fn remind(&mut self, ctx: &str) -> Vec<String> {
+        let enriched = self.enrich_ctx(ctx);
+        let ctx = enriched.as_str();
         self.ask(REMIND_HOOK, ctx.as_bytes())
             .iter()
             .filter_map(|reply| sonic_rs::from_slice::<Text>(reply).ok())
@@ -649,6 +742,8 @@ impl Ext {
     /// A run ended (`ctx` says how); every plugin hears it, the first that
     /// wants another run gets it.
     pub fn settled(&mut self, ctx: &str) -> Option<Continue> {
+        let enriched = self.enrich_ctx(ctx);
+        let ctx = enriched.as_str();
         self.ask(SETTLED_HOOK, ctx.as_bytes())
             .iter()
             .filter_map(|reply| sonic_rs::from_slice::<Continue>(reply).ok())
@@ -663,6 +758,8 @@ impl Ext {
     /// against every plugin would hand its neighbour's lines the wrong
     /// command to open (the tasks tally opened the goal card).
     pub fn panel(&mut self, ctx: &str) -> Vec<(String, Option<String>)> {
+        let enriched = self.enrich_ctx(ctx);
+        let ctx = enriched.as_str();
         self.refresh();
         let mut lines = Vec::new();
         for loaded in &mut self.plugins {
