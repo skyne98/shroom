@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -35,6 +37,13 @@ struct Cli {
     /// With tools: print tool names only, one per line
     #[arg(long, global = true)]
     names: bool,
+    /// Use a persistent daemon session for this server (auto-started):
+    /// state opened in it (e.g. browser tabs) stays owned by it across calls
+    #[arg(long, global = true)]
+    session: bool,
+    /// Internal: run the persistent-session daemon loop for KEY
+    #[arg(long, hide = true, value_name = "KEY")]
+    serve: Option<String>,
     /// List known server aliases and exit
     #[arg(long)]
     list_servers: bool,
@@ -59,6 +68,21 @@ enum Cmd {
         #[arg(long = "args", value_name = "JSON")]
         args_flag: Option<String>,
     },
+    /// Manage the persistent-session daemon for this server
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonCmd {
+    /// Start the daemon (no-op if already running)
+    Start,
+    /// Stop the daemon
+    Stop,
+    /// Print daemon status; exit 1 if not running
+    Status,
 }
 
 fn builtin_alias(name: &str) -> Option<&'static str> {
@@ -215,6 +239,364 @@ impl Server {
     }
 }
 
+// ---------- persistent daemon session ----------
+//
+// Some servers scope state to one MCP session: e.g. Browser MCP only lets
+// a session close tabs that same session opened. A one-shot CLI call is a
+// fresh session every time, so --session keeps one daemon process holding
+// the server connection alive across calls (Unix socket in
+// $XDG_RUNTIME_DIR/shm-mcp, fallback ~/.local/state/shm-mcp).
+
+fn sanitize_key(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+fn session_key(cli: &Cli, command: &str) -> String {
+    if let Some(name) = &cli.server_name {
+        return sanitize_key(name);
+    }
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    command.hash(&mut h);
+    format!("cmd-{:016x}", h.finish())
+}
+
+fn runtime_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("XDG_RUNTIME_DIR") {
+        if !x.is_empty() {
+            return PathBuf::from(x).join("shm-mcp");
+        }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h).join(".local/state/shm-mcp");
+        }
+    }
+    std::env::temp_dir().join("shm-mcp")
+}
+
+fn daemon_paths(key: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = runtime_dir();
+    (
+        dir.join(format!("{key}.sock")),
+        dir.join(format!("{key}.log")),
+        dir.join(format!("{key}.pid")),
+    )
+}
+
+fn daemon_connect(key: &str, wait: Duration) -> Result<UnixStream, String> {
+    let (sock, _, _) = daemon_paths(key);
+    let stream = UnixStream::connect(&sock)
+        .map_err(|e| format!("connecting to daemon socket {}: {e}", sock.display()))?;
+    stream
+        .set_read_timeout(Some(wait))
+        .map_err(|e| format!("setting read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("setting write timeout: {e}"))?;
+    Ok(stream)
+}
+
+fn daemon_rpc(key: &str, req: &Value, wait: Duration) -> Result<Value, String> {
+    let mut stream = daemon_connect(key, wait)?;
+    writeln!(stream, "{req}").map_err(|e| format!("writing to daemon: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("reading from daemon: {e}"))?;
+    if line.trim().is_empty() {
+        return Err("daemon closed connection without responding".into());
+    }
+    serde_json::from_str(&line).map_err(|e| format!("parsing daemon response: {e}"))
+}
+
+fn daemon_ping(key: &str, wait: Duration) -> Result<Value, String> {
+    let res = daemon_rpc(key, &json!({ "ping": true }), wait)?;
+    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(res)
+    } else {
+        Err(format!("daemon not ready: {res}"))
+    }
+}
+
+fn daemon_spawn(key: &str, command: &str) -> Result<(), String> {
+    let (_, log, _) = daemon_paths(key);
+    std::fs::create_dir_all(runtime_dir())
+        .map_err(|e| format!("creating {}: {e}", runtime_dir().display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let open_log = || -> Result<std::fs::File, String> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(|e| format!("opening daemon log {}: {e}", log.display()))
+    };
+    let stdoutf = open_log()?;
+    let stderrf = open_log()?;
+    match Command::new("setsid")
+        .arg(&exe)
+        .args(["--serve", key])
+        .env("SHM_MCP_SERVER_CMD", command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdoutf))
+        .stderr(Stdio::from(stderrf))
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln!("shm-mcp: setsid spawn failed ({e}); spawning directly");
+            let stdoutf = open_log()?;
+            let stderrf = open_log()?;
+            Command::new(&exe)
+                .args(["--serve", key])
+                .env("SHM_MCP_SERVER_CMD", command)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdoutf))
+                .stderr(Stdio::from(stderrf))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("spawning daemon: {e}"))
+        }
+    }
+}
+
+fn ensure_daemon(key: &str, command: &str) -> Result<(), String> {
+    if daemon_ping(key, Duration::from_secs(2)).is_ok() {
+        return Ok(());
+    }
+    let (sock, log, _) = daemon_paths(key);
+    let _ = std::fs::remove_file(&sock);
+    daemon_spawn(key, command)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if daemon_ping(key, Duration::from_secs(2)).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "daemon for {key:?} did not become ready in 30s; see log {}",
+                log.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn daemon_request(
+    key: &str,
+    command: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    ensure_daemon(key, command)?;
+    let res = daemon_rpc(
+        key,
+        &json!({ "method": method, "params": params, "timeout": timeout.as_secs() }),
+        timeout + Duration::from_secs(10),
+    )?;
+    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(res.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(res
+            .get("error")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("daemon request failed: {res}")))
+    }
+}
+
+fn do_request(
+    session: bool,
+    server: &mut Option<Server>,
+    key: &str,
+    command: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if session {
+        return daemon_request(key, command, method, params, timeout);
+    }
+    if server.is_none() {
+        let mut s = Server::start(command)?;
+        s.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "shm-mcp", "version": env!("CARGO_PKG_VERSION") }
+            }),
+            timeout,
+        )?;
+        s.notify("notifications/initialized", json!({}))?;
+        *server = Some(s);
+    }
+    server
+        .as_mut()
+        .expect("server just started")
+        .request(method, params, timeout)
+}
+
+fn run_daemon(key: &str, command: &str, timeout: Duration) -> Result<i32, String> {
+    let (sock, _log, pidfile) = daemon_paths(key);
+    std::fs::create_dir_all(runtime_dir())
+        .map_err(|e| format!("creating {}: {e}", runtime_dir().display()))?;
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)
+        .map_err(|e| format!("binding {}: {e}", sock.display()))?;
+    let _ = std::fs::write(&pidfile, format!("{}\n", std::process::id()));
+    let cleanup = |s: &mut Server| {
+        s.shutdown();
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&pidfile);
+    };
+    let mut server = match Server::start(command) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&sock);
+            let _ = std::fs::remove_file(&pidfile);
+            return Err(e);
+        }
+    };
+    if let Err(e) = server.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "shm-mcp", "version": env!("CARGO_PKG_VERSION") }
+        }),
+        timeout,
+    ) {
+        cleanup(&mut server);
+        return Err(format!("daemon initialize failed: {e}"));
+    }
+    if let Err(e) = server.notify("notifications/initialized", json!({})) {
+        cleanup(&mut server);
+        return Err(format!("daemon initialized-notify failed: {e}"));
+    }
+    let mut done = false;
+    while !done {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut writer = match stream.try_clone() {
+            Ok(w) => w,
+            Err(_) => continue,
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => continue,
+            Ok(_) => {}
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(writer, "{}", json!({"ok": false, "error": format!("bad request: {e}")}));
+                continue;
+            }
+        };
+        if req.get("ping").and_then(Value::as_bool) == Some(true) {
+            let _ = writeln!(writer, "{}", json!({"ok": true, "status": "ready", "pid": std::process::id()}));
+            continue;
+        }
+        if req.get("shutdown").and_then(Value::as_bool) == Some(true) {
+            let _ = writeln!(writer, "{}", json!({"ok": true, "bye": true}));
+            break;
+        }
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("tools/call")
+            .to_string();
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let secs = req.get("timeout").and_then(Value::as_u64).unwrap_or(120);
+        match server.request(&method, params, Duration::from_secs(secs)) {
+            Ok(res) => {
+                let _ = writeln!(writer, "{}", json!({"ok": true, "result": res}));
+            }
+            Err(e) => {
+                let _ = writeln!(writer, "{}", json!({"ok": false, "error": e}));
+                if let Ok(Some(_)) = server.child.try_wait() {
+                    eprintln!("shm-mcp daemon: server exited; daemon exiting");
+                    done = true;
+                }
+            }
+        }
+    }
+    cleanup(&mut server);
+    Ok(0)
+}
+
+fn handle_daemon_cmd(cli: &Cli, command: &str, action: &DaemonCmd) -> Result<i32, String> {
+    let key = session_key(cli, command);
+    let (sock, log, pidfile) = daemon_paths(&key);
+    match action {
+        DaemonCmd::Start => {
+            ensure_daemon(&key, command)?;
+            println!("shm-mcp: daemon for {key:?} running");
+            println!("  socket: {}", sock.display());
+            println!("  log:    {}", log.display());
+            Ok(0)
+        }
+        DaemonCmd::Stop => {
+            match daemon_rpc(&key, &json!({ "shutdown": true }), Duration::from_secs(5)) {
+                Ok(_) => println!("shm-mcp: daemon for {key:?} stopped"),
+                Err(e) => {
+                    if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+                        let pid = pid.trim();
+                        if !pid.is_empty() {
+                            let _ = Command::new("kill")
+                                .arg(pid)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
+                    let _ = std::fs::remove_file(&sock);
+                    let _ = std::fs::remove_file(&pidfile);
+                    println!("shm-mcp: daemon for {key:?} was not running ({e}); cleaned up");
+                }
+            }
+            Ok(0)
+        }
+        DaemonCmd::Status => match daemon_ping(&key, Duration::from_secs(2)) {
+            Ok(info) => {
+                println!("running: {info}");
+                println!("  socket: {}", sock.display());
+                Ok(0)
+            }
+            Err(e) => {
+                println!("not running ({e})");
+                Ok(1)
+            }
+        },
+    }
+}
+
 fn run() -> Result<i32, String> {
     let cli = Cli::parse();
     let config = load_config();
@@ -227,26 +609,25 @@ fn run() -> Result<i32, String> {
         }
         return Ok(0);
     }
+    if let Some(key) = &cli.serve {
+        let command = std::env::var("SHM_MCP_SERVER_CMD")
+            .map_err(|_| "internal: SHM_MCP_SERVER_CMD not set".to_string())?;
+        return run_daemon(key, &command, Duration::from_secs(cli.timeout));
+    }
     let Some(cmd) = &cli.cmd else {
         return Err("no subcommand: use tools or call <tool> [json] (see --help)".into());
     };
     let command = resolve_server(&cli, &config)?;
     let timeout = Duration::from_secs(cli.timeout);
-    let mut server = Server::start(&command)?;
+    if let Cmd::Daemon { action } = cmd {
+        return handle_daemon_cmd(&cli, &command, action);
+    }
+    let key = session_key(&cli, &command);
+    let mut server: Option<Server> = None;
     let result = (|| -> Result<i32, String> {
-        let _init = server.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "shm-mcp", "version": env!("CARGO_PKG_VERSION") }
-            }),
-            timeout,
-        )?;
-        server.notify("notifications/initialized", json!({}))?;
         match cmd {
             Cmd::Tools => {
-                let res = server.request("tools/list", json!({}), timeout)?;
+                let res = do_request(cli.session, &mut server, &key, &command, "tools/list", json!({}), timeout)?;
                 if cli.names {
                     if let Some(tools) = res.get("tools").and_then(Value::as_array) {
                         for t in tools {
@@ -271,7 +652,11 @@ fn run() -> Result<i32, String> {
                     .unwrap_or("{}");
                 let arguments: Value = serde_json::from_str(raw)
                     .map_err(|e| format!("arguments are not valid JSON: {e}"))?;
-                let res = server.request(
+                let res = do_request(
+                    cli.session,
+                    &mut server,
+                    &key,
+                    &command,
                     "tools/call",
                     json!({ "name": tool, "arguments": arguments }),
                     timeout,
@@ -285,9 +670,12 @@ fn run() -> Result<i32, String> {
                     },
                 )
             }
+            Cmd::Daemon { .. } => unreachable!("handled above"),
         }
     })();
-    server.shutdown();
+    if let Some(s) = server.as_mut() {
+        s.shutdown();
+    }
     result
 }
 
@@ -320,5 +708,32 @@ mod tests {
         let m = parse_config(&v);
         assert_eq!(m.get("a").map(String::as_str), Some("b c"));
         assert!(!m.contains_key("n"));
+    }
+
+    #[test]
+    fn session_keys() {
+        assert_eq!(sanitize_key("browser/mcp test"), "browser_mcp_test");
+        assert_eq!(sanitize_key(""), "default");
+        let base = Cli {
+            server: None,
+            timeout: 120,
+            names: false,
+            session: true,
+            list_servers: false,
+            server_name: Some("browser/mcp test".into()),
+            serve: None,
+            cmd: None,
+        };
+        assert_eq!(session_key(&base, "ignored"), "browser_mcp_test");
+        let cli2 = Cli {
+            server_name: None,
+            ..base
+        };
+        let k1 = session_key(&cli2, "npx -y @browsermcp/mcp@latest");
+        let k2 = session_key(&cli2, "npx -y @browsermcp/mcp@latest");
+        let k3 = session_key(&cli2, "python3 server.py");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("cmd-"));
     }
 }
