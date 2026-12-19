@@ -127,7 +127,7 @@ let
         "sha256-k7PI2NGIagNke4jKt3LNd5y40XMnwSHZYA+wiAozrOk=";
     };
 
-    cargoExtraArgs = "--locked -p shroom-tui -p shroom-gpui";
+    cargoExtraArgs = "--locked -p shroom-tui -p shroom-gpui -p shm-mcp";
     # The test suite runs in the dev shell (scripts/dev.sh cargo test); the
     # install check below proves both binaries start.
     doCheck = false;
@@ -203,6 +203,7 @@ craneLib.buildPackage (
       $out/bin/shroom --version | grep -Fx "shroom 0.1.0"
       $out/bin/shm --version | grep -Fx "shroom 0.1.0"
       $out/bin/shroom-gpui --version | grep -Fx "shroom 0.1.0"
+      $out/bin/shm-mcp --version | grep -Fx "shm-mcp 0.1.0"
       $out/bin/shroom tools | grep -q "^  rg "
       $out/bin/shroom rg --version | grep -q "^ripgrep "
       $out/bin/shroom nextest --version | grep -q "^cargo-nextest "
