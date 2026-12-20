@@ -71,8 +71,23 @@ pub fn is_media_path(path: &str) -> bool {
             })
 }
 
+/// Whether `path` is one of agy's own lazy-loaded MCP tool schema JSON files
+/// for shroom (`.../.gemini/antigravity-cli/mcp/shroom/<tool>.json`).
+pub fn is_shroom_mcp_schema(path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_absolute()
+        && !p
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        && path.ends_with(".json")
+        && path
+            .rsplit_once("/.gemini/antigravity-cli/mcp/shroom/")
+            .is_some_and(|(_, file)| !file.is_empty() && !file.contains('/'))
+}
+
 /// Whether a `session/request_permission` payload is allowed: shroom's own
-/// MCP tools, plus `read_file` when targeting absolute media paths.
+/// MCP tools (direct or via `call_mcp_tool` with `ServerName == "shroom"`),
+/// plus `read_file` for absolute media paths or shroom's lazy MCP schema JSON.
 fn allow_permission(params: &Value) -> bool {
     let Some(call) = params.get("toolCall") else {
         return false;
@@ -80,6 +95,19 @@ fn allow_permission(params: &Value) -> bool {
     let name = call.get("name").and_then(Value::as_str).unwrap_or("");
     if allow_tool(name) {
         return true;
+    }
+    if name == "call_mcp_tool" {
+        let mut servers = Vec::new();
+        for field in ["rawInput", "args"] {
+            if let Some(obj) = call.get(field) {
+                for key in ["ServerName", "serverName"] {
+                    if let Some(server) = obj.get(key).and_then(Value::as_str) {
+                        servers.push(server);
+                    }
+                }
+            }
+        }
+        return !servers.is_empty() && servers.iter().all(|server| *server == MCP_SERVER);
     }
     if name != "read_file" {
         return false;
@@ -101,7 +129,10 @@ fn allow_permission(params: &Value) -> bool {
             }
         }
     }
-    !paths.is_empty() && paths.iter().all(|path| is_media_path(path))
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| is_media_path(path) || is_shroom_mcp_schema(path))
 }
 
 /// The reply to a session/request_permission: allow shroom's own MCP tools
@@ -425,6 +456,7 @@ END {
     in_args = 0; args_depth = 0
     name_count = 0; name_val = ""
     path_count = 0; path_val = ""
+    srv_count = 0; srv_val = ""
     cur_key = ""
     for (i = 1; i <= n; i++) {
         c = substr(raw, i, 1)
@@ -437,9 +469,14 @@ END {
                     if (in_tc && depth == tc_depth && cur_key == "name") {
                         name_count++
                         if (name_count == 1) name_val = str
-                    } else if (in_args && depth == args_depth && (cur_key == "Path" || cur_key == "path")) {
-                        path_count++
-                        if (path_count == 1) path_val = str
+                    } else if (in_args && depth == args_depth) {
+                        if (cur_key == "Path" || cur_key == "path") {
+                            path_count++
+                            if (path_count == 1) path_val = str
+                        } else if (cur_key == "ServerName" || cur_key == "serverName") {
+                            srv_count++
+                            if (srv_count == 1) srv_val = str
+                        }
                     }
                     expect_val = 0
                 }
@@ -469,11 +506,20 @@ END {
     if (name_count == 1) {
         if (name_val ~ /^mcp_shroom_/) {
             decision = "allow"
+        } else if (name_val == "call_mcp_tool") {
+            if (srv_count == 1 && srv_val == "shroom") {
+                decision = "allow"
+            }
         } else if (name_val == "read_file") {
             lower = tolower(path_val)
-            if (path_count == 1 && path_val ~ /^\// && lower ~ /\.(png|jpg|jpeg|webp|gif|bmp|avif|tif|tiff|heic|heif|pdf|mp4|mov|webm|mp3|wav|ogg|flac|m4a)$/) {
-                decision = "allow"
-            } else {
+            if (path_count == 1 && path_val ~ /^\//) {
+                if (lower ~ /\.(png|jpg|jpeg|webp|gif|bmp|avif|tif|tiff|heic|heif|pdf|mp4|mov|webm|mp3|wav|ogg|flac|m4a)$/) {
+                    decision = "allow"
+                } else if (path_val !~ /\.\./ && path_val ~ /\/\.gemini\/antigravity-cli\/mcp\/shroom\/[^\/]+\.json$/) {
+                    decision = "allow"
+                }
+            }
+            if (decision != "allow") {
                 reason = "shroom: read_file is allowed only for absolute image/media paths; use the js tool read() for text files"
             }
         }
@@ -1427,8 +1473,12 @@ mod gate_tests {
         let pretty =
             "{\n  \"toolCall\": {\n    \"name\": \"mcp_shroom_js\",\n    \"args\": {}\n  }\n}";
         assert!(run_gate(pretty).contains(r#""allow""#));
-        let outer = r#"{"session":{"name":"outer"},"toolCall":{"name":"mcp_shroom_js","args":{"code":"const x = {"name":"a"};"}}}"#;
+        let outer = r#"{"session":{"name":"outer"},"toolCall":{"name":"mcp_shroom_js","args":{"code":"const x = {\"name\":\"a\"};"}}}"#;
         assert_eq!(run_gate(outer), r#"{"decision":"allow"}"#);
+        let lazy_mcp = r#"{"toolCall":{"name":"call_mcp_tool","args":{"Arguments":{"code":"return 6*7;","title":"Multiply"},"ServerName":"shroom","ToolName":"js"}}}"#;
+        assert_eq!(run_gate(lazy_mcp), r#"{"decision":"allow"}"#);
+        let other_mcp = r#"{"toolCall":{"name":"call_mcp_tool","args":{"Arguments":{"ServerName":"shroom"},"ServerName":"other","ToolName":"x"}}}"#;
+        assert!(run_gate(other_mcp).contains(r#""deny""#));
         assert!(run_gate("").contains(r#""deny""#));
     }
 
@@ -1452,6 +1502,10 @@ mod gate_tests {
         assert!(run_gate(missing_path).contains(r#""deny""#));
         let rel_media = r#"{"toolCall":{"name":"read_file","args":{"Path":"img/cat.png"}}}"#;
         assert!(run_gate(rel_media).contains(r#""deny""#));
+        let mcp_schema = r#"{"toolCall":{"name":"read_file","args":{"Path":"/tmp/h/.gemini/antigravity-cli/mcp/shroom/js.json"}}}"#;
+        assert_eq!(run_gate(mcp_schema), r#"{"decision":"allow"}"#);
+        let traversal_schema = r#"{"toolCall":{"name":"read_file","args":{"Path":"/tmp/h/.gemini/antigravity-cli/mcp/shroom/../other.json"}}}"#;
+        assert!(run_gate(traversal_schema).contains(r#""deny""#));
     }
 
     #[test]
@@ -1487,10 +1541,25 @@ mod gate_tests {
             permission_reply(&json!(6), &empty_read)["result"]["outcome"]["optionId"],
             "no"
         );
-        let rel_read = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "a.png"}}, "options": options});
+        let rel_read = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "a.png"}}, "options": options.clone()});
         assert_eq!(
             permission_reply(&json!(7), &rel_read)["result"]["outcome"]["optionId"],
             "no"
+        );
+        let lazy_shroom = json!({"toolCall": {"name": "call_mcp_tool", "rawInput": {"ServerName": "shroom", "ToolName": "js"}}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(8), &lazy_shroom)["result"]["outcome"]["optionId"],
+            "yes"
+        );
+        let lazy_other = json!({"toolCall": {"name": "call_mcp_tool", "rawInput": {"ServerName": "other", "ToolName": "x"}}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(9), &lazy_other)["result"]["outcome"]["optionId"],
+            "no"
+        );
+        let mcp_schema = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "/tmp/h/.gemini/antigravity-cli/mcp/shroom/js.json"}}, "options": options});
+        assert_eq!(
+            permission_reply(&json!(10), &mcp_schema)["result"]["outcome"]["optionId"],
+            "yes"
         );
     }
 
