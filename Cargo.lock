@@ -7457,17 +7457,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shroom-session"
-version = "0.1.0"
-dependencies = [
- "serde",
- "shroom-backend",
- "shroom-client",
- "shroom-core",
- "sonic-rs",
-]
-
-[[package]]
 name = "shroom-tui"
 version = "0.1.0"
 dependencies = [

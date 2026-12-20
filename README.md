@@ -18,7 +18,6 @@ shroom-tui   shroom-gpui        frontends: paint View, map input to Action
 | shroom-client | Client: owns App, runs hooks, forwards effects to a Backend. |
 | shroom-backend | the Backend: file store in ~/.local/share/shroom. |
 | shroom-ext | extism host; Hooks impl that chains wasm plugins. |
-| shroom-session | append-only JSONL log; `Hooks` impl that records every action and event. |
 | shroom-tui | ratatui binary. |
 | shroom-gpui | gpui binary (zeron fork: zeronsh/zui). |
 
