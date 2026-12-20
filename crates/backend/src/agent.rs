@@ -279,6 +279,14 @@ pub struct Agent {
     mcp_base: std::sync::Mutex<Option<Vec<Message>>>,
     /// When the last mid-run MCP checkpoint was emitted (throttles disk fsyncs).
     mcp_checkpointed: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Consecutive read-only programs across native and MCP calls.
+    idle: std::sync::atomic::AtomicUsize,
+    /// MCP `js` calls executed inside the current `Agent::run`.
+    mcp_turns: std::sync::atomic::AtomicUsize,
+    /// Set when an MCP loop keeps calling `js` past `max_turns`.
+    mcp_limit: std::sync::atomic::AtomicBool,
+    /// Cancels the in-flight `Agent::call` if an MCP loop hits `max_turns`.
+    mcp_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 /// One program the provider ran itself over MCP: what it asked for, and what
@@ -491,6 +499,10 @@ impl Agent {
             mcp_active: tokio::sync::watch::channel(0).0,
             mcp_base: std::sync::Mutex::new(None),
             mcp_checkpointed: std::sync::Mutex::new(None),
+            idle: std::sync::atomic::AtomicUsize::new(0),
+            mcp_turns: std::sync::atomic::AtomicUsize::new(0),
+            mcp_limit: std::sync::atomic::AtomicBool::new(false),
+            mcp_cancel: std::sync::Mutex::new(None),
         }
     }
 
@@ -626,12 +638,23 @@ impl Agent {
 
         // Messages queued before the run started go first.
         self.steer(messages, updates);
+        self.idle.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.mcp_turns
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.mcp_limit
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut turns = 0;
-        // Programs in a row that changed no file.
-        let mut idle = 0;
         loop {
             turns += 1;
-            let reply = match self.call(messages, updates, cancel).await {
+            let run_cancel = cancel.child_token();
+            if let Ok(mut slot) = self.mcp_cancel.lock() {
+                *slot = Some(run_cancel.clone());
+            }
+            let reply = self.call(messages, updates, &run_cancel).await;
+            if let Ok(mut slot) = self.mcp_cancel.lock() {
+                *slot = None;
+            }
+            let reply = match reply {
                 Ok(reply) => reply,
                 Err(err) => {
                     // A stopped or failed agy turn may have already completed
@@ -645,6 +668,17 @@ impl Agent {
                     if !ran.is_empty() {
                         append_mcp(messages, Message::assistant(Vec::new()), &ran);
                         shroom_ai::agy::mark_seen(&self.model, messages).await;
+                    }
+                    if self.mcp_limit.load(std::sync::atomic::Ordering::Relaxed)
+                        && !cancel.is_cancelled()
+                        && let Some(max) = self.max_turns
+                    {
+                        return Err(Error::new(
+                            Kind::Other,
+                            format!(
+                                "stopped after {max} tool rounds without a final answer · say \"continue\" to keep going"
+                            ),
+                        ));
                     }
                     return Err(err);
                 }
@@ -701,8 +735,7 @@ impl Agent {
                     let ran = self.program(&name, &arguments, updates, cancel).await;
                     let first = shroom_ai::image::numbered(messages).count() + shown.len() + 1;
                     let mut text = ran.text_with_labels(first);
-                    idle = if ran.wrote { 0 } else { idle + 1 };
-                    if idle == IDLE_PROGRAMS && !self.read_only {
+                    if self.record_idle(ran.wrote) {
                         text.push_str(&format!("\n\n{}", nudge(IDLE_PROGRAMS)));
                         send(updates, Update::Nudge(IDLE_PROGRAMS));
                     }
@@ -724,8 +757,9 @@ impl Agent {
             self.steer(messages, updates);
             // Only turns that asked for more work get here, so the cap never
             // cuts off a run that had just finished.
+            let total_turns = turns + self.mcp_turns.load(std::sync::atomic::Ordering::Relaxed);
             if let Some(max) = self.max_turns
-                && turns >= max
+                && total_turns >= max
             {
                 return Err(Error::new(
                     Kind::Other,
@@ -1228,12 +1262,43 @@ impl Agent {
     /// agy, which calls shroom's tools over MCP): its rows and the images it
     /// showed go to updates, as for a native call, and the result carries
     /// the text, whether it failed, and the images for agy's model.
+    fn record_idle(&self, wrote: bool) -> bool {
+        if wrote {
+            self.idle.store(0, std::sync::atomic::Ordering::Relaxed);
+            false
+        } else {
+            let streak = self.idle.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            streak == IDLE_PROGRAMS && !self.read_only
+        }
+    }
+
     pub async fn js(
         &self,
         arguments: &Value,
         updates: &UnboundedSender<Update>,
         cancel: &CancellationToken,
     ) -> ToolResult {
+        let inside_turn = self.turn.lock().map(|turn| turn.is_some()).unwrap_or(false);
+        if inside_turn && let Some(max) = self.max_turns {
+            let step = self
+                .mcp_turns
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if step > max {
+                if step > max + 2 {
+                    self.mcp_limit
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(slot) = self.mcp_cancel.lock()
+                        && let Some(run_cancel) = slot.as_ref()
+                    {
+                        run_cancel.cancel();
+                    }
+                }
+                return ToolResult::error(format!(
+                    "error: stopped after {max} tool rounds; return your final report now without calling js"
+                ));
+            }
+        }
         let _active = McpActive::enter(&self.mcp_active);
         let ran = self.program("js", arguments, updates, cancel).await;
         if !ran.images.is_empty() {
@@ -1244,8 +1309,14 @@ impl Agent {
         // for agy's MCP reply omit the raw base64 blobs (agy offloads MCP image
         // blocks to disk without feeding pixels to Gemini) and tell the model
         // the exact path to inspect via `read_file`.
-        let history_text = ran.text_with_labels(1);
+        let mut history_text = ran.text_with_labels(1);
         let mut mcp_text = ran.text.clone();
+        if self.record_idle(ran.wrote) {
+            let note = format!("\n\n{}", nudge(IDLE_PROGRAMS));
+            history_text.push_str(&note);
+            mcp_text.push_str(&note);
+            send(updates, Update::Nudge(IDLE_PROGRAMS));
+        }
         for (offset, image) in ran.images.iter().enumerate() {
             let view_path = if std::path::Path::new(&image.name).is_absolute() {
                 image.name.as_str()
@@ -1626,8 +1697,15 @@ impl shroom_ai::agy_mcp::ToolHandler for JsTool {
         };
         // The model call that asked for it: its rows show in that turn.
         let updates = agent.turn.lock().ok().and_then(|turn| turn.clone());
-        let cancel = self.cancel.clone();
+        let call_cancel = self.cancel.child_token();
         Box::pin(async move {
+            struct CancelOnDrop(CancellationToken);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let _cancel_guard = CancelOnDrop(call_cancel.clone());
             let (reply, answer) = tokio::sync::oneshot::channel();
             let job = move || {
                 let result = match tokio::runtime::Builder::new_current_thread()
@@ -1640,7 +1718,7 @@ impl shroom_ai::agy_mcp::ToolHandler for JsTool {
                         // but there is no turn to show it in.
                         let updates =
                             updates.unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().0);
-                        agent.js(&arguments, &updates, &cancel).await
+                        agent.js(&arguments, &updates, &call_cancel).await
                     }),
                     Err(err) => {
                         ToolResult::error(format!("error: cannot start the js runtime: {err}"))
@@ -1968,5 +2046,61 @@ mod tests {
             "tells agy the exact path for read_file: {}",
             result.text
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_js_nudges_after_idle_streak_and_enforces_max_turns() {
+        let mut agent = Agent::new(Model::agy("gemini-4-neon-high"));
+        agent.max_turns = Some(2);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        {
+            let mut turn = agent.turn.lock().unwrap();
+            *turn = Some(tx.clone());
+        }
+        // Reset idle to near threshold to test MCP streak nudge cleanly, then reset max_turns test.
+        agent
+            .idle
+            .store(IDLE_PROGRAMS - 1, std::sync::atomic::Ordering::Relaxed);
+        let args = json!({"title": "noop", "code": "return 1"});
+        let first = agent.js(&args, &tx, &cancel).await;
+        assert!(!first.is_error, "{}", first.text);
+        assert!(
+            first.text.contains("programs in a row"),
+            "expected idle nudge on MCP call: {}",
+            first.text
+        );
+        let mut nudged = false;
+        while let Ok(u) = rx.try_recv() {
+            if matches!(u, Update::Nudge(IDLE_PROGRAMS)) {
+                nudged = true;
+            }
+        }
+        assert!(nudged);
+
+        let second = agent.js(&args, &tx, &cancel).await;
+        assert!(!second.is_error, "{}", second.text);
+        let over = agent.js(&args, &tx, &cancel).await;
+        assert!(over.is_error, "expected turn limit error: {}", over.text);
+        assert!(over.text.contains("stopped after 2 tool rounds"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn js_tool_cancels_program_when_dropped() {
+        use shroom_ai::agy_mcp::ToolHandler;
+        let cancel = CancellationToken::new();
+        let (handler, slot) = JsTool::new(cancel.clone());
+        let agent = Arc::new(Agent::new(Model::agy("gemini-4-neon-high")));
+        let _ = slot.set(agent);
+        let fut = handler.call(
+            "js",
+            json!({"title": "sleep", "code": "await sh('sleep 10', {timeout: 15000}); return 1;"}),
+        );
+        let mut fut = Box::pin(fut);
+        // Poll once so spawn_blocking starts, then drop the future immediately.
+        let started = tokio::time::timeout(Duration::from_millis(50), &mut fut).await;
+        assert!(started.is_err());
+        drop(fut);
+        assert!(!cancel.is_cancelled(), "parent token stays intact");
     }
 }

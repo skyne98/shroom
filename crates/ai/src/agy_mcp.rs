@@ -112,11 +112,12 @@ pub fn tool_list(name: &str, description: &str, schema: Value) -> Vec<Value> {
     vec![json!({"name": name, "description": description, "inputSchema": schema})]
 }
 
-/// A running tool server. Dropping it stops it.
+/// A running tool server. Dropping it stops it and aborts active calls.
 pub struct Server {
     port: u16,
     /// The bearer token agy must send.
     pub token: String,
+    stop: tokio::sync::watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -129,6 +130,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        let _ = self.stop.send(true);
         self.task.abort();
     }
 }
@@ -139,15 +141,22 @@ pub async fn serve(tools: Vec<Value>, handler: Arc<dyn ToolHandler>) -> io::Resu
     let port = listener.local_addr()?.port();
     let token = token()?;
     let expect = format!("Bearer {token}");
+    let (stop, rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (tools, handler, expect) = (tools.clone(), handler.clone(), expect.clone());
+            let (tools, handler, expect, stop) =
+                (tools.clone(), handler.clone(), expect.clone(), rx.clone());
             tokio::spawn(async move {
-                let _ = connection(stream, &expect, &tools, &handler).await;
+                let _ = connection(stream, &expect, &tools, &handler, stop).await;
             });
         }
     });
-    Ok(Server { port, token, task })
+    Ok(Server {
+        port,
+        token,
+        stop,
+        task,
+    })
 }
 
 /// 32 random bytes from the OS, as URL-safe base64.
@@ -157,11 +166,20 @@ fn token() -> io::Result<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+async fn wait_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn connection(
     mut stream: TcpStream,
     expect: &str,
     tools: &[Value],
     handler: &Arc<dyn ToolHandler>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
     let head_end = loop {
@@ -215,7 +233,11 @@ async fn connection(
         Ok(message) if !message.is_array() => message,
         _ => return respond(&mut stream, 400, None).await,
     };
-    match answer(&message, tools, handler).await {
+    let reply = tokio::select! {
+        _ = wait_stop(&mut stop) => return Ok(()),
+        reply = answer(&message, tools, handler) => reply,
+    };
+    match reply {
         None => respond(&mut stream, 202, None).await,
         Some(reply) => respond(&mut stream, 200, Some(reply)).await,
     }
@@ -388,5 +410,45 @@ mod tests {
         let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let (status, _) = post(server.port, Some(&server.token), note).await;
         assert_eq!(status, "HTTP/1.1 202 Accepted");
+    }
+
+    #[tokio::test]
+    async fn dropping_server_aborts_in_flight_tool_calls() {
+        struct Hang {
+            started: tokio::sync::Notify,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ToolHandler for Hang {
+            fn call(&self, _name: &str, _arguments: Value) -> Call {
+                struct Guard(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                self.started.notify_one();
+                let guard = Guard(self.dropped.clone());
+                Box::pin(async move {
+                    let _guard = guard;
+                    std::future::pending::<ToolResult>().await
+                })
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hang = Arc::new(Hang {
+            started: tokio::sync::Notify::new(),
+            dropped: dropped.clone(),
+        });
+        let server = serve(tools(), hang.clone()).await.unwrap();
+        let port = server.port;
+        let tok = server.token.clone();
+        let req = tokio::spawn(async move {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"js","arguments":{}}}"#;
+            let _ = post(port, Some(&tok), body).await;
+        });
+        hang.started.notified().await;
+        drop(server);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), req).await;
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

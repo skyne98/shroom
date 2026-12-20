@@ -56,20 +56,23 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "webm", "mp3", "wav", "ogg", "flac", "m4a",
 ];
 
-/// Whether `path` has a media extension supported by agy's built-in `read_file`.
+/// Whether `path` is an absolute path with a media extension supported by
+/// agy's built-in `read_file`.
 pub fn is_media_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            MEDIA_EXTENSIONS
-                .iter()
-                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-        })
+    let path = Path::new(path);
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                MEDIA_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            })
 }
 
 /// Whether a `session/request_permission` payload is allowed: shroom's own
-/// MCP tools, plus `read_file` when targeting media files.
+/// MCP tools, plus `read_file` when targeting absolute media paths.
 fn allow_permission(params: &Value) -> bool {
     let Some(call) = params.get("toolCall") else {
         return false;
@@ -98,7 +101,7 @@ fn allow_permission(params: &Value) -> bool {
             }
         }
     }
-    paths.iter().all(|path| is_media_path(path))
+    !paths.is_empty() && paths.iter().all(|path| is_media_path(path))
 }
 
 /// The reply to a session/request_permission: allow shroom's own MCP tools
@@ -401,38 +404,85 @@ pub fn parse_ports(text: &str, pid: u32) -> Vec<u16> {
 /// The gate's file name inside agy's config directory.
 pub const GATE_FILE: &str = "shroom-gate.sh";
 
-/// agy's PreToolUse hook. agy sends the call as JSON on stdin. The gate allows
-/// it only when the input has exactly one "name" key (toolCall.name) and that
-/// name is one of shroom's MCP tools, or `read_file` targeting a media file
-/// (image/PDF/audio/video, because agy offloads MCP image results to disk
-/// instead of passing their pixels to the model). Anything else, or input it
-/// cannot read, is refused. Each decision is appended to gate.log beside the
-/// script.
+/// agy's PreToolUse hook. agy sends the call as JSON on stdin. The gate
+/// reads `toolCall.name` and `toolCall.args.{Path,path}` structurally via awk
+/// (ignoring outer envelope keys or nested arg keys), allowing shroom's MCP
+/// tools or `read_file` targeting an absolute media path (image/PDF/audio/video).
+/// Each decision is appended to gate.log beside the script.
 pub const GATE_SCRIPT: &str = r##"#!/bin/sh
-input=$(cat)
-flat=$(printf '%s' "$input" | tr -d '\n\r')
-keys=$(printf '%s' "$flat" | grep -o '"name"[[:space:]]*:' | wc -l | tr -d ' ')
-name=$(printf '%s' "$flat" | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
-decision=deny
-reason='shroom: built-in tools are off; use the js tool'
-if [ "$keys" = 1 ]; then
-  case "$name" in
-    mcp_shroom_*) decision=allow ;;
-    read_file)
-      pkeys=$(printf '%s' "$flat" | grep -o '"[Pp]ath"[[:space:]]*:' | wc -l | tr -d ' ')
-      if [ "$pkeys" = 1 ]; then
-        path=$(printf '%s' "$flat" | grep -o '"[Pp]ath"[[:space:]]*:[[:space:]]*"[^"\\]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/' | tr '[:upper:]' '[:lower:]')
-        case "$path" in
-          *.png|*.jpg|*.jpeg|*.webp|*.gif|*.bmp|*.avif|*.tif|*.tiff|*.heic|*.heif|*.pdf|*.mp4|*.mov|*.webm|*.mp3|*.wav|*.ogg|*.flac|*.m4a)
-            decision=allow ;;
-        esac
-      fi
-      if [ "$decision" != allow ]; then
-        reason='shroom: read_file is allowed only for image/media files; use the js tool read() for text files'
-      fi
-      ;;
-  esac
-fi
+{
+  IFS= read -r decision
+  IFS= read -r name
+  IFS= read -r reason
+} <<EOF
+$(awk '
+{ raw = raw $0 }
+END {
+    n = length(raw)
+    depth = 0; in_str = 0; esc = 0; str = ""
+    just_str = 0; expect_val = 0
+    in_tc = 0; tc_depth = 0
+    in_args = 0; args_depth = 0
+    name_count = 0; name_val = ""
+    path_count = 0; path_val = ""
+    cur_key = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(raw, i, 1)
+        if (in_str) {
+            if (esc) { str = str c; esc = 0 }
+            else if (c == "\\") { esc = 1 }
+            else if (c == "\"") {
+                in_str = 0; just_str = 1
+                if (expect_val) {
+                    if (in_tc && depth == tc_depth && cur_key == "name") {
+                        name_count++
+                        if (name_count == 1) name_val = str
+                    } else if (in_args && depth == args_depth && (cur_key == "Path" || cur_key == "path")) {
+                        path_count++
+                        if (path_count == 1) path_val = str
+                    }
+                    expect_val = 0
+                }
+            } else { str = str c }
+            continue
+        }
+        if (c == "\"") { in_str = 1; str = ""; just_str = 0; continue }
+        if (c ~ /[ \t\r\n]/) continue
+        if (c == ":") { if (just_str) { cur_key = str; expect_val = 1 } just_str = 0; continue }
+        just_str = 0
+        if (c == "{") {
+            depth++
+            if (expect_val) {
+                if (depth == 2 && cur_key == "toolCall") { in_tc = 1; tc_depth = 2 }
+                else if (in_tc && depth == tc_depth + 1 && cur_key == "args") { in_args = 1; args_depth = depth }
+                expect_val = 0
+            }
+            continue
+        }
+        if (c == "}") { if (in_args && depth == args_depth) in_args = 0; if (in_tc && depth == tc_depth) in_tc = 0; depth--; expect_val = 0; continue }
+        if (c == "[") { depth++; expect_val = 0; continue }
+        if (c == "]") { depth--; expect_val = 0; continue }
+        expect_val = 0
+    }
+    decision = "deny"
+    reason = "shroom: built-in tools are off; use the js tool"
+    if (name_count == 1) {
+        if (name_val ~ /^mcp_shroom_/) {
+            decision = "allow"
+        } else if (name_val == "read_file") {
+            lower = tolower(path_val)
+            if (path_count == 1 && path_val ~ /^\// && lower ~ /\.(png|jpg|jpeg|webp|gif|bmp|avif|tif|tiff|heic|heif|pdf|mp4|mov|webm|mp3|wav|ogg|flac|m4a)$/) {
+                decision = "allow"
+            } else {
+                reason = "shroom: read_file is allowed only for absolute image/media paths; use the js tool read() for text files"
+            }
+        }
+    }
+    gsub(/[^A-Za-z0-9_.:-]/, "_", name_val)
+    printf "%s\n%s\n%s\n", decision, name_val, reason
+}
+')
+EOF
 printf '%s %s\n' "$decision" "$name" >> "$(dirname "$0")/gate.log"
 if [ "$decision" = allow ]; then
   printf '%s\n' '{"decision":"allow"}'
@@ -1377,6 +1427,8 @@ mod gate_tests {
         let pretty =
             "{\n  \"toolCall\": {\n    \"name\": \"mcp_shroom_js\",\n    \"args\": {}\n  }\n}";
         assert!(run_gate(pretty).contains(r#""allow""#));
+        let outer = r#"{"session":{"name":"outer"},"toolCall":{"name":"mcp_shroom_js","args":{"code":"const x = {"name":"a"};"}}}"#;
+        assert_eq!(run_gate(outer), r#"{"decision":"allow"}"#);
         assert!(run_gate("").contains(r#""deny""#));
     }
 
@@ -1398,6 +1450,8 @@ mod gate_tests {
         assert!(run_gate(smuggled_path).contains(r#""deny""#));
         let missing_path = r#"{"toolCall":{"name":"read_file","args":{}}}"#;
         assert!(run_gate(missing_path).contains(r#""deny""#));
+        let rel_media = r#"{"toolCall":{"name":"read_file","args":{"Path":"img/cat.png"}}}"#;
+        assert!(run_gate(rel_media).contains(r#""deny""#));
     }
 
     #[test]
@@ -1423,9 +1477,19 @@ mod gate_tests {
             permission_reply(&json!(4), &code)["result"]["outcome"]["optionId"],
             "no"
         );
-        let builtin = json!({"toolCall": {"name": "run_command"}, "options": options});
+        let builtin = json!({"toolCall": {"name": "run_command"}, "options": options.clone()});
         assert_eq!(
             permission_reply(&json!(5), &builtin)["result"]["outcome"]["optionId"],
+            "no"
+        );
+        let empty_read = json!({"toolCall": {"name": "read_file"}, "options": options.clone()});
+        assert_eq!(
+            permission_reply(&json!(6), &empty_read)["result"]["outcome"]["optionId"],
+            "no"
+        );
+        let rel_read = json!({"toolCall": {"name": "read_file", "rawInput": {"Path": "a.png"}}, "options": options});
+        assert_eq!(
+            permission_reply(&json!(7), &rel_read)["result"]["outcome"]["optionId"],
             "no"
         );
     }
