@@ -14,8 +14,6 @@ use shroom_core::DocId;
 /// Which side of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
-    /// The conversation the model sees: messages, exactly as they are sent.
-    Conversation,
     /// A run in flight: what it has shown so far, until it ends and its
     /// answer joins the session.
     Live,
@@ -32,10 +30,9 @@ pub enum Slot {
 }
 
 impl Slot {
-    /// File extension: `<doc>.json`, `<doc>.live`, `<doc>.log`.
+    /// File extension: `<doc>.doc`, `<doc>.live`, `<doc>.log`, etc.
     pub fn extension(self) -> &'static str {
         match self {
-            Slot::Conversation => "json",
             Slot::Live => "live",
             Slot::Log => "log",
             Slot::Shared => "shared",
@@ -46,7 +43,7 @@ impl Slot {
 }
 
 /// Where sessions are kept. Text in, text out: the caller owns the format, so
-/// the same store serves a JSON conversation and a rendered transcript.
+/// the same store serves a transcript log and a rendered document.
 pub trait Store: Send + Sync {
     fn read(&self, doc: DocId, slot: Slot) -> Option<String>;
     /// Durable: a crash leaves this write or the one before it, never half.
@@ -60,6 +57,7 @@ pub trait Store: Send + Sync {
         None
     }
     fn set_used(&self, _doc: DocId, _at: std::time::SystemTime) {}
+    fn remove_used(&self, _doc: DocId) {}
 }
 
 /// One file per slot under `dir`, written durably (the layout sessions have
@@ -114,7 +112,7 @@ impl Store for Directory {
     }
 
     fn used(&self, doc: DocId) -> Option<std::time::SystemTime> {
-        let path = self.dir.join(format!("{doc}.json"));
+        let path = self.path(doc, Slot::Document);
         std::fs::metadata(path).ok()?.modified().ok()
     }
 }
@@ -169,6 +167,12 @@ impl Store for Memory {
     fn set_used(&self, doc: DocId, at: std::time::SystemTime) {
         if let Ok(mut used) = self.used.lock() {
             used.insert(doc, at);
+        }
+    }
+
+    fn remove_used(&self, doc: DocId) {
+        if let Ok(mut used) = self.used.lock() {
+            used.remove(&doc);
         }
     }
 }

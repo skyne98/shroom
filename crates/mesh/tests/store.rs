@@ -59,6 +59,8 @@ fn sessions_and_documents_survive_a_restart_on_mycelium() {
         store.used(7),
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
     );
+    store.remove_used(7);
+    assert_eq!(store.used(7), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -76,10 +78,13 @@ fn old_session_files_are_migrated_once_and_removed() {
         r#"{"model":"m","effort":null}"#,
     )
     .unwrap();
-    std::fs::write(conversations.join("3.json"), "[]").unwrap();
+    let legacy_msg = r#"[{"role":"user","content":[{"type":"text","text":"from json"}]}]"#;
+    let map_msg = r#"[{"role":"user","content":[{"type":"text","text":"from map"}]}]"#;
+    std::fs::write(conversations.join("3.json"), legacy_msg).unwrap();
     std::fs::write(conversations.join("3.log"), "log line").unwrap();
     std::fs::write(conversations.join("3.live"), "live body").unwrap();
     std::fs::write(conversations.join("3.shared"), "dev.3").unwrap();
+    std::fs::write(conversations.join("4.json"), legacy_msg).unwrap();
     let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     let file = std::fs::File::options()
         .write(true)
@@ -88,11 +93,26 @@ fn old_session_files_are_migrated_once_and_removed() {
     file.set_modified(old_time).unwrap();
 
     let local = Local::open(dir.join("mycelium")).unwrap();
-    assert!(migrate_project(&local, &project).unwrap() >= 6);
     let store = local.store(&project);
+    store.write_key("5.json", map_msg).unwrap();
+    assert!(migrate_project(&local, &project).unwrap() >= 7);
     assert_eq!(store.read(3, Slot::Document).as_deref(), Some(doc));
-    assert_eq!(store.read(3, Slot::Conversation).as_deref(), Some("[]"));
     assert_eq!(store.read(3, Slot::Log).as_deref(), Some("log line"));
+    assert!(
+        store
+            .read(4, Slot::Log)
+            .is_some_and(|log| log.contains("from json")),
+        "disk .json converts to .log when .log is absent"
+    );
+    assert!(
+        store
+            .read(5, Slot::Log)
+            .is_some_and(|log| log.contains("from map")),
+        "legacy map .json converts to .log and is removed"
+    );
+    assert_eq!(store.read_key("3.json"), None);
+    assert_eq!(store.read_key("4.json"), None);
+    assert_eq!(store.read_key("5.json"), None);
     assert_eq!(store.read(3, Slot::Live).as_deref(), Some("live body"));
     assert_eq!(store.read(3, Slot::Shared).as_deref(), Some("dev.3"));
     assert_eq!(

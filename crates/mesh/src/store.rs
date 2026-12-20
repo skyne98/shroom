@@ -376,6 +376,10 @@ impl Store for SessionStore {
             let _ = rx.recv();
         }
     }
+
+    fn remove_used(&self, doc: DocId) {
+        let _ = self.remove_key(&used_key(doc));
+    }
 }
 
 fn slot_key(doc: DocId, slot: Slot) -> String {
@@ -405,6 +409,7 @@ pub fn migrate_project(local: &Local, project: &Path) -> Result<usize, String> {
 
     let conversations = project.join("conversations");
     if let Ok(entries) = std::fs::read_dir(&conversations) {
+        let mut legacy_json = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -416,8 +421,11 @@ pub fn migrate_project(local: &Local, project: &Path) -> Result<usize, String> {
             let Ok(doc) = stem.parse::<DocId>() else {
                 continue;
             };
+            if ext == "json" {
+                legacy_json.push((doc, path));
+                continue;
+            }
             let slot = match ext {
-                "json" => Slot::Conversation,
                 "live" => Slot::Live,
                 "log" => Slot::Log,
                 "shared" => Slot::Shared,
@@ -435,7 +443,51 @@ pub fn migrate_project(local: &Local, project: &Path) -> Result<usize, String> {
             }
             let _ = std::fs::remove_file(&path);
         }
+        for (doc, path) in legacy_json {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if store.read_checked(doc, Slot::Log)?.is_none() {
+                let Some(log) = shroom_backend::transcript::from_conversation_json(&text) else {
+                    continue;
+                };
+                if !log.is_empty() {
+                    store.write_checked(doc, Slot::Log, &log)?;
+                    if store.read_checked(doc, Slot::Log)?.as_deref() != Some(log.as_str()) {
+                        return Err(format!("could not verify migrated {}", path.display()));
+                    }
+                    imported += 1;
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
         let _ = std::fs::remove_dir(&conversations);
+    }
+
+    // Upgrade any legacy `<doc>.json` conversation slots already in the map.
+    for key in store.keys().unwrap_or_default() {
+        let Some(stem) = key.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(doc) = stem.parse::<DocId>() else {
+            continue;
+        };
+        if store.read_checked(doc, Slot::Log)?.is_none() {
+            let Some(text) = store.read_key(&key) else {
+                continue;
+            };
+            let Some(log) = shroom_backend::transcript::from_conversation_json(&text) else {
+                continue;
+            };
+            if !log.is_empty() {
+                store.write_checked(doc, Slot::Log, &log)?;
+                if store.read_checked(doc, Slot::Log)?.as_deref() != Some(log.as_str()) {
+                    return Err(format!("could not verify migrated {key}"));
+                }
+                imported += 1;
+            }
+        }
+        store.remove_key(&key)?;
     }
 
     let models = project.join("models");

@@ -9,19 +9,16 @@ fn a_directory_keeps_each_slot_in_its_own_file() {
     let _ = std::fs::remove_dir_all(&dir);
     let store = Directory::new(&dir);
 
-    assert_eq!(store.read(7, Slot::Conversation), None);
-    store.write(7, Slot::Conversation, "[\"hi\"]");
+    assert_eq!(store.read(7, Slot::Log), None);
+    store.write(7, Slot::Log, "hi");
     store.write(7, Slot::Live, "shroom-run 1 x\nsegments");
-    store.write(9, Slot::Conversation, "[]");
+    store.write(9, Slot::Log, "two");
 
-    assert_eq!(
-        store.read(7, Slot::Conversation).as_deref(),
-        Some("[\"hi\"]")
-    );
-    assert_eq!(store.docs(Slot::Conversation), vec![7, 9]);
+    assert_eq!(store.read(7, Slot::Log).as_deref(), Some("hi"));
+    assert_eq!(store.docs(Slot::Log), vec![7, 9]);
     assert_eq!(store.docs(Slot::Live), vec![7]);
-    // The layout an install already has: <doc>.json and <doc>.live.
-    assert!(dir.join("7.json").is_file() && dir.join("7.live").is_file());
+    // One file per slot: <doc>.log and <doc>.live.
+    assert!(dir.join("7.log").is_file() && dir.join("7.live").is_file());
 
     store.remove(7, Slot::Live);
     assert_eq!(store.read(7, Slot::Live), None);
@@ -37,7 +34,7 @@ fn memory_behaves_the_same() {
     store.write(3, Slot::Live, "run");
     assert_eq!(store.read(3, Slot::Live).as_deref(), Some("run"));
     assert_eq!(store.docs(Slot::Live), vec![3]);
-    assert_eq!(store.docs(Slot::Conversation), Vec::<u64>::new());
+    assert_eq!(store.docs(Slot::Log), Vec::<u64>::new());
     store.remove(3, Slot::Live);
     assert_eq!(store.read(3, Slot::Live), None);
 }

@@ -18,7 +18,6 @@ The map holds a session's slots as `<doc>.<extension>`:
 | slot | extension | contents |
 | --- | --- | --- |
 | `Document` | `.doc` | the rendered document (title and transcript) as JSON |
-| `Conversation` | `.json` | the conversation the model sees, exactly as sent |
 | `Live` | `.live` | a run in flight, until its answer joins the session |
 | `Log` | `.log` | the conversation as transcript records |
 | `Shared` | `.shared` | the session's key on the mesh; its presence means "shared" |

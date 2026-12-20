@@ -369,3 +369,9 @@ pub fn write(messages: &[Message]) -> String {
     }
     out
 }
+
+/// Converts a legacy JSON conversation message array into `.log` lines.
+pub fn from_conversation_json(text: &str) -> Option<String> {
+    let messages: Vec<Message> = serde_json::from_str(text).ok()?;
+    Some(write(&messages))
+}

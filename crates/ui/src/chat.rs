@@ -2037,7 +2037,8 @@ fn friendly_error(err: &AiError, model: &str, key_env: Option<&str>) -> String {
         }
         Kind::RateLimit => {
             if provider == "anthropic" && shroom_harness::ai::claude::active() {
-                format!("your Claude plan is used up · enter retries · /usage shows when it resets")
+                "your Claude plan is used up · enter retries · /usage shows when it resets"
+                    .to_string()
             } else {
                 format!("{provider} still rate limiting · wait a minute, enter retries")
             }
@@ -2163,13 +2164,13 @@ mod mark_tests {
 /// or panel starting above the window can still reach into it (the
 /// indexes never overlap each other, so at most one can). Callers keep
 /// their exact predicate; this only bounds the scan.
-fn row_window<'a, T>(
-    items: &'a [T],
+fn row_window<T>(
+    items: &[T],
     lo: usize,
     hi: usize,
     before: bool,
     key: impl Fn(&T) -> usize,
-) -> &'a [T] {
+) -> &[T] {
     let mut from = items.partition_point(|item| key(item) < lo);
     if before && from > 0 {
         from -= 1;
@@ -3210,14 +3211,14 @@ impl Chat {
     fn open_at(dir: PathBuf, project: PathBuf) -> Self {
         let local = shroom_mesh::Local::open(dir.join("mycelium"))
             .expect("shroom: could not open the local mycelium store");
-        if local.local_get("device").is_none() {
-            if let Ok(name) = std::fs::read_to_string(dir.join("device")) {
-                let name = name.trim();
-                if !name.is_empty() {
-                    let _ = local.local_set("device", name);
-                }
-                let _ = std::fs::remove_file(dir.join("device"));
+        if local.local_get("device").is_none()
+            && let Ok(name) = std::fs::read_to_string(dir.join("device"))
+        {
+            let name = name.trim();
+            if !name.is_empty() {
+                let _ = local.local_set("device", name);
             }
+            let _ = std::fs::remove_file(dir.join("device"));
         }
         let app = local.app();
         release_state_images(&app, &dir);
@@ -4248,7 +4249,7 @@ impl Chat {
                 if self.cols > 0 && col + layout::CROSS >= self.cols {
                     // The × at the row's end stops it, TERM then KILL.
                     if jobs.stop(&id) {
-                        self.notice(&format!("✓ stopped {id}"));
+                        self.notice(format!("✓ stopped {id}"));
                     }
                 } else {
                     // Anywhere else on the row opens its log.
@@ -5089,7 +5090,6 @@ impl Chat {
             self.client.app().docs().iter().map(|doc| doc.id).collect();
         for slot in [
             Slot::Document,
-            Slot::Conversation,
             Slot::Live,
             Slot::Log,
             Slot::Model,
@@ -5818,16 +5818,9 @@ impl Chat {
         // queued writes (it may still be on the writer's thread); another
         // session's pending save must not hold this read up.
         self.flush_writes_for(doc);
-        if let Some(text) = self.store.read(doc, Slot::Log) {
-            let records = transcript::parse(&text);
-            if !records.is_empty() {
-                return Some(transcript::messages(&records));
-            }
-        }
-        // Sessions saved before the log: the whole conversation as one JSON
-        // array. Read once; the next save writes the log.
-        let text = self.store.read(doc, Slot::Conversation)?;
-        serde_json::from_str(&text).ok()
+        let text = self.store.read(doc, Slot::Log)?;
+        let records = transcript::parse(&text);
+        (!records.is_empty()).then(|| transcript::messages(&records))
     }
 
     /// Append to `doc` without leaving the session the user is looking at.
@@ -5989,9 +5982,7 @@ impl Chat {
         // The whole layout is cloned to be put back uncut after the frame;
         // only a fold in flight mutates it, so only then pay for the copy
         // (on a long session that clone was most of every frame).
-        if self.folding.is_none() {
-            return None;
-        }
+        self.folding?;
         let full = laid.clone();
         self.fold_rows(laid).then_some(full)
     }
@@ -7804,11 +7795,11 @@ impl Chat {
         let _ = std::fs::remove_dir_all(self.agy_home(id));
         // Legacy cleanup: old file-backed subagents are removed too.
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
-        self.queue(Save::Remove(id, Slot::Conversation));
         self.queue(Save::Remove(id, Slot::Log));
         self.queue(Save::Remove(id, Slot::Model));
         // Unshared: the other apps keep their copy, this one asks for none.
         self.store.remove(id, Slot::Shared);
+        self.store.remove_used(id);
         if let Some(mesh) = self.mesh.as_mut()
             && let Some(key) = mesh.keys.remove(&id)
         {
@@ -7899,14 +7890,9 @@ impl Chat {
         }
         if let Some(at) = current_store.used(doc) {
             target_store.set_used(id, at);
+            current_store.remove_used(doc);
         }
-        for slot in [
-            Slot::Conversation,
-            Slot::Live,
-            Slot::Log,
-            Slot::Shared,
-            Slot::Model,
-        ] {
+        for slot in [Slot::Live, Slot::Log, Slot::Shared, Slot::Model] {
             if let Some(text) = current_store.read(doc, slot) {
                 let _ = target_store.write_checked(id, slot, &text);
                 current_store.remove(doc, slot);
@@ -7924,7 +7910,6 @@ impl Chat {
         let taken = |id: DocId| {
             [
                 Slot::Document,
-                Slot::Conversation,
                 Slot::Live,
                 Slot::Log,
                 Slot::Shared,
@@ -8728,10 +8713,10 @@ impl Chat {
             .is_some_and(|cache| cache.doc != viewed_doc)
         {
             let parked = self.cache.take().expect("checked above");
-            if self.stash.len() >= 8 {
-                if let Some(evict) = self.stash.keys().next().copied() {
-                    self.stash.remove(&evict);
-                }
+            if self.stash.len() >= 8
+                && let Some(evict) = self.stash.keys().next().copied()
+            {
+                self.stash.remove(&evict);
             }
             self.stash.insert(parked.doc, parked);
         }
@@ -9359,7 +9344,7 @@ impl Chat {
                 .filter_map(|(rows, head)| {
                     let from = rows.start.max(start);
                     let to = rows.end.min(end);
-                    ((start..end).contains(&head) && from < to)
+                    ((start..end).contains(head) && from < to)
                         .then(|| (pad + from - start..pad + to - start, pad + head - start))
                 });
             let live_steps = tail.spans.iter().filter_map(|(rows, head)| {
@@ -16446,7 +16431,8 @@ mod workdir {
         chat.append_to(doc, "a line of the session\n");
         // A saved conversation next to it, as a session that ran has.
         std::fs::create_dir_all(dir.join("conversations")).unwrap();
-        std::fs::write(dir.join("conversations").join(format!("{doc}.json")), "[]").unwrap();
+        let saved = serde_json::to_string(&[shroom_harness::ai::Message::user("saved")]).unwrap();
+        std::fs::write(dir.join("conversations").join(format!("{doc}.json")), saved).unwrap();
         let work = temp("workdir");
         std::fs::create_dir_all(&work).unwrap();
         let real = std::fs::canonicalize(&work).unwrap();
@@ -16464,10 +16450,11 @@ mod workdir {
             old_store.read(doc, Slot::Document).is_none(),
             "and gone from the old project"
         );
-        assert_eq!(
-            chat.store.read(doc, Slot::Conversation).as_deref(),
-            Some("[]"),
-            "its conversation came along"
+        assert!(
+            chat.store
+                .read(doc, Slot::Log)
+                .is_some_and(|log| log.contains("saved")),
+            "its conversation came along as log records"
         );
         assert!(
             chat.document(doc)
