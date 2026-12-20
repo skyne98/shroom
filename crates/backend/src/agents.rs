@@ -445,6 +445,10 @@ impl Agents {
         spec: &Spec,
     ) -> Result<Status, String> {
         let child = self.find(scope, id)?;
+        // Siblings before this child's own lock: children() takes the registry
+        // lock then each child's state (as spawn does), so taking it under
+        // state deadlocks on this child's own info().
+        let siblings: Vec<Info> = self.children(scope).iter().map(|c| c.info()).collect();
         let wake =
             {
                 let mut state = child.state.lock().map_err(|_| "poisoned")?;
@@ -454,8 +458,7 @@ impl Agents {
                 let wake = state.info.status != Status::Running;
                 if wake {
                     if state.info.write {
-                        let others = self.children(scope);
-                        if let Some(writer) = others.iter().map(|c| c.info()).find(|i| {
+                        if let Some(writer) = siblings.iter().find(|i| {
                             i.id != state.info.id && i.write && i.status == Status::Running
                         }) {
                             drain(&child.inbox);

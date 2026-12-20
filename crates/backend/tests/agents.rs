@@ -421,3 +421,37 @@ async fn isolated_agents_work_in_their_own_worktree() {
     assert!(repo.join("new.txt").exists());
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// Waking a *finished* writer: send() checks the other writers. That check
+/// once ran under the child's own state lock and deadlocked on itself,
+/// wedging the whole runtime.
+#[tokio::test(flavor = "multi_thread")]
+async fn waking_a_finished_writer_does_not_deadlock() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let dir = temp("wake");
+    let agents = Arc::new(Agents::new(None, None));
+    let spec = spec(&url, &dir);
+    agents
+        .spawn("s", "change a file", None, true, false, None, &spec)
+        .unwrap();
+    agents.stop("s", "a1").unwrap();
+    let done = agents.wait("s", "a1", Duration::from_secs(10)).await.unwrap();
+    assert_ne!(done.status, Status::Running);
+
+    let (a, s) = (agents.clone(), spec.clone());
+    let send = tokio::task::spawn_blocking(move || a.send("s", "a1", "again", &s));
+    let sent = tokio::time::timeout(Duration::from_secs(5), send)
+        .await
+        .expect("send deadlocked")
+        .unwrap();
+    assert_eq!(sent.unwrap(), Status::Running);
+    agents.stop("s", "a1").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
