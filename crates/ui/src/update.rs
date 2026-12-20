@@ -135,10 +135,10 @@ fn stamp(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
-/// Stops and reaps any open `agy` child processes right before `exec`ing a new
-/// shroom binary, so no defunct zombies or ephemeral temp homes survive the
-/// restart (persistent session homes stay on disk for `session/resume`).
-pub fn before_restart() {
+/// Stops and reaps any open `agy` child processes on exit or before `exec`ing
+/// a new shroom binary, so no zombies or ephemeral temp homes stay behind
+/// (persistent session homes stay on disk for `session/resume`).
+pub fn before_exit() {
     shroom_harness::ai::agy::close_all();
 }
 

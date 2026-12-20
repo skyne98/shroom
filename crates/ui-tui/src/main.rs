@@ -447,7 +447,10 @@ fn main() -> std::io::Result<()> {
     let _ = write!(out, "{}", mark_focus(false));
     ratatui::restore();
     match quiet? {
-        Exit::Quit => Ok(()),
+        Exit::Quit => {
+            update::before_exit();
+            Ok(())
+        }
         // The new binary takes the terminal over, on the same session.
         Exit::Restart(binary) => {
             let session = chat.session_id();
@@ -478,7 +481,7 @@ fn restart(binary: &std::path::Path, session: Option<u64>) {
         Some(id) => update::restart_args(&ours, id),
         None => ours,
     };
-    update::before_restart();
+    update::before_exit();
     let _ = std::io::stdout().flush();
     let err = std::process::Command::new(binary)
         .args(&args)

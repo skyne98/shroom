@@ -2308,6 +2308,7 @@ fn main() {
         }
         cx.activate(true);
     });
+    shroom_ui::update::before_exit();
     // A new binary landed while the window was open: it takes over here, on
     // the session the window was showing.
     if let Some((binary, session)) = restart.lock().unwrap().take() {
@@ -2325,7 +2326,7 @@ fn restart_into(binary: &std::path::Path, session: Option<u64>) {
         Some(id) => shroom_ui::update::restart_args(&ours, id),
         None => ours,
     };
-    shroom_ui::update::before_restart();
+    shroom_ui::update::before_exit();
     let _ = std::io::stdout().flush();
     let err = std::process::Command::new(binary).args(&args).exec();
     eprintln!("shroom: cannot start {}: {err}", binary.display());
