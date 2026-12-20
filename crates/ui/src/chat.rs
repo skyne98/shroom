@@ -374,10 +374,12 @@ struct Job {
     inbox: Inbox,
     /// For subagents: which models exist.
     catalog: Catalog,
+    /// Project-scoped key for this session's subagents, agy lanes and cache.
+    scope: String,
     /// The session's checkpoint folder and this prompt's mark: the files
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
-    /// Persistent HOME for this session's agy process (`<project>/agy/<doc>`),
+    /// Persistent HOME for this session's agy process (`mycelium/agy/<project>/<doc>`),
     /// so restarts and idle evictions resume via `session/resume`.
     agy_home: PathBuf,
     /// What the plugins add to the `js` tool, with the docs that teach it.
@@ -625,6 +627,7 @@ impl Worker {
             while let Ok(job) = inbox.recv() {
                 let Job {
                     doc,
+                    scope,
                     mut messages,
                     model,
                     effort,
@@ -659,7 +662,7 @@ impl Worker {
                     }),
                     images: images.clone(),
                 };
-                let host = agents.host(doc.to_string(), spec);
+                let host = agents.host(scope.clone(), spec);
                 let (host, docs) = match plugins {
                     Some((tools, docs)) => (
                         Arc::new(Hosts::new(vec![host, tools]))
@@ -675,7 +678,7 @@ impl Worker {
                 let model = if model.is_agy() {
                     model
                         .with_agy(
-                            shroom_harness::engine::agents::chat_lane(&doc.to_string()),
+                            shroom_harness::engine::agents::chat_lane(&scope),
                             std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                             shroom_harness::engine::js_mcp_tools(),
                             Arc::new(js),
@@ -691,7 +694,7 @@ impl Worker {
                         .inbox(steer)
                         .host(host, &docs)
                         .jobs(jobs_of(&shared, doc, &outbox))
-                        .cache_key(format!("shroom-{doc}"))
+                        .cache_key(format!("shroom-{scope}"))
                         .images(images.clone())
                         .checkpoints(),
                 );
@@ -1204,6 +1207,32 @@ fn project_key(cwd: &std::path::Path) -> String {
     )
 }
 
+/// A path-, git-ref-, and lane-safe project identifier that stays distinct even
+/// when two project folders share a basename.
+fn project_tag(project: &std::path::Path) -> String {
+    let raw = project
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("project");
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in project.as_os_str().as_encoded_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{clean}-{hash:016x}")
+}
+
 /// `untitled-12`: the name a session has until it gets a real one.
 fn is_default_title(title: &str) -> bool {
     title
@@ -1525,6 +1554,7 @@ fn release_state_images(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
 /// Import legacy file-backed subagents into app state, removing each file
 /// once its value is saved.
 fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
+    let tag = project_tag(project);
     let agents = project.join("agents");
     let Ok(scopes) = std::fs::read_dir(&agents) else {
         return;
@@ -1548,7 +1578,7 @@ fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let key = format!("agent/{scope}/{id}");
+            let key = format!("agent/{tag}#{scope}/{id}");
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -2956,6 +2986,8 @@ pub struct Chat {
     /// already had theirs), old id → new: messages from a run started
     /// before the move still name the old one.
     renamed: HashMap<DocId, DocId>,
+    /// Project-scoped subagent keys launched from this window → current `DocId`.
+    scope_docs: HashMap<String, DocId>,
     /// The last account usage read, when it was read, and whether the card
     /// is on screen.
     account: Option<shroom_harness::ai::usage::Usage>,
@@ -3255,6 +3287,7 @@ impl Chat {
             pending_remote_prompts: std::collections::VecDeque::new(),
             hearing_new: false,
             renamed: HashMap::new(),
+            scope_docs: HashMap::new(),
             mesh: None,
             mesh_tried: false,
             auto_mesh: false,
@@ -4450,20 +4483,7 @@ impl Chat {
                 Msg::JobNote(doc) | Msg::Compacted { doc, .. } | Msg::Done { doc, .. } => {
                     *doc = self.renamed(*doc);
                 }
-                Msg::Agent(event) => {
-                    let scope = match event {
-                        AgentEvent::Update { scope, .. } | AgentEvent::Changed { scope, .. } => {
-                            scope
-                        }
-                    };
-                    if let Ok(doc) = scope.parse::<DocId>() {
-                        let now = self.renamed(doc);
-                        if now != doc {
-                            *scope = now.to_string();
-                        }
-                    }
-                }
-                Msg::Update(_) | Msg::Usage(_) => {}
+                Msg::Agent(_) | Msg::Update(_) | Msg::Usage(_) => {}
             }
             match msg {
                 Msg::Update(update) => self.apply(update),
@@ -4637,10 +4657,21 @@ impl Chat {
         }
     }
 
+    fn resolve_scope(&self, scope: &str) -> Option<DocId> {
+        if let Some(&doc) = self.scope_docs.get(scope) {
+            return Some(doc);
+        }
+        let rest = scope
+            .strip_prefix(&self.project_tag())
+            .and_then(|rest| rest.strip_prefix('#'))
+            .unwrap_or(scope);
+        rest.parse::<DocId>().ok().map(|doc| self.renamed(doc))
+    }
+
     fn agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Update { scope, id, update } => {
-                let Ok(doc) = scope.parse::<DocId>() else {
+                let Some(doc) = self.resolve_scope(&scope) else {
                     return;
                 };
                 let live = self.agent_live.entry((doc, id)).or_default();
@@ -4665,7 +4696,7 @@ impl Chat {
                 }
             }
             AgentEvent::Changed { scope, info, cost } => {
-                let Ok(doc) = scope.parse::<DocId>() else {
+                let Some(doc) = self.resolve_scope(&scope) else {
                     return;
                 };
                 self.cost += cost;
@@ -7557,11 +7588,28 @@ impl Chat {
         rows
     }
 
+    fn project_tag(&self) -> String {
+        project_tag(&self.project)
+    }
+
+    fn agent_scope(&self, doc: DocId) -> String {
+        format!("{}#{doc}", self.project_tag())
+    }
+
+    fn agy_home(&self, doc: DocId) -> PathBuf {
+        self.data_dir
+            .join("mycelium")
+            .join("agy")
+            .join(self.project_tag())
+            .join(doc.to_string())
+    }
+
     /// Where session `doc`'s rewind marks and file snapshots are kept.
     fn checkpoints(&self, doc: DocId) -> PathBuf {
         self.data_dir
             .join("mycelium")
             .join("checkpoints")
+            .join(self.project_tag())
             .join(doc.to_string())
     }
 
@@ -7733,18 +7781,27 @@ impl Chat {
             cancel.cancel();
         }
         self.conversations.remove(&id);
+        let scope = self.agent_scope(id);
         // Its agy sessions (the chat's and its subagents') hold processes.
-        shroom_harness::ai::agy::close(&shroom_harness::engine::agents::chat_lane(&id.to_string()));
+        shroom_harness::ai::agy::close(&shroom_harness::engine::agents::chat_lane(&scope));
+        for (other, &doc) in &self.scope_docs {
+            if doc == id && other != &scope {
+                shroom_harness::ai::agy::close(&shroom_harness::engine::agents::chat_lane(other));
+            }
+        }
+        self.scope_docs.retain(|_, doc| *doc != id);
         self.context.remove(&id);
         self.precompacted.remove(&id);
         self.agents.remove(&id);
         for key in self
             .app
-            .keys_with_prefix(&format!("agent/{id}/"))
+            .keys_with_prefix(&format!("agent/{scope}/"))
             .unwrap_or_default()
         {
             self.app.remove(&key);
         }
+        let _ = std::fs::remove_dir_all(self.checkpoints(id));
+        let _ = std::fs::remove_dir_all(self.agy_home(id));
         // Legacy cleanup: old file-backed subagents are removed too.
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
         self.queue(Save::Remove(id, Slot::Conversation));
@@ -7931,6 +7988,11 @@ impl Chat {
                 if *doc == from {
                     *doc = to;
                 }
+            }
+        }
+        for doc in self.scope_docs.values_mut() {
+            if *doc == from {
+                *doc = to;
             }
         }
         self.renamed.insert(from, to);
@@ -8502,8 +8564,11 @@ impl Chat {
         self.show_context(doc, &messages);
         let cancel = CancellationToken::new();
         let inbox = Inbox::default();
+        let scope = self.agent_scope(doc);
+        self.scope_docs.insert(scope.clone(), doc);
         let job = Job {
             doc,
+            scope,
             messages,
             model: model.clone(),
             effort: self.effort(),
@@ -8514,11 +8579,7 @@ impl Chat {
             inbox: inbox.clone(),
             catalog: self.catalog.clone(),
             checkpoint: (self.checkpoints(doc), mark),
-            agy_home: self
-                .data_dir
-                .join("mycelium")
-                .join("agy")
-                .join(doc.to_string()),
+            agy_home: self.agy_home(doc),
             plugins,
         };
         if self.worker.jobs.send(job).is_err() {
@@ -16454,6 +16515,71 @@ mod workdir {
         );
         let _ = std::env::set_current_dir(before);
         let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checkpoints_agy_and_subagents_are_isolated_per_project_even_with_matching_ids() {
+        let dir = temp("project-isolation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj_a = dir.join("a/repo");
+        let proj_b = dir.join("b/repo");
+
+        let chat_a = Chat::open_at(dir.clone(), proj_a.clone());
+        let doc_a = chat_a.viewed_doc();
+        let cp_a = chat_a.checkpoints(doc_a);
+        let agy_a = chat_a.agy_home(doc_a);
+        let scope_a = chat_a.agent_scope(doc_a);
+
+        std::fs::create_dir_all(&cp_a).unwrap();
+        std::fs::write(cp_a.join("marks.json"), "[]").unwrap();
+        std::fs::create_dir_all(&agy_a).unwrap();
+        std::fs::write(agy_a.join("shroom-lane.json"), "{}").unwrap();
+        chat_a.app.set(&format!("agent/{scope_a}/a1"), "{}");
+        drop(chat_a);
+
+        let mut chat_b = Chat::open_at(dir.clone(), proj_b.clone());
+        let doc_b = chat_b.viewed_doc();
+        assert_eq!(doc_a, doc_b);
+        let cp_b = chat_b.checkpoints(doc_b);
+        let agy_b = chat_b.agy_home(doc_b);
+        let scope_b = chat_b.agent_scope(doc_b);
+
+        assert_ne!(cp_a, cp_b);
+        assert_ne!(agy_a, agy_b);
+        assert_ne!(scope_a, scope_b);
+        std::fs::create_dir_all(&cp_b).unwrap();
+        std::fs::write(cp_b.join("marks.json"), "[]").unwrap();
+        std::fs::create_dir_all(&agy_b).unwrap();
+        std::fs::write(agy_b.join("shroom-lane.json"), "{}").unwrap();
+        chat_b.app.set(&format!("agent/{scope_b}/a1"), "{}");
+
+        // Rekeying a moved session keeps routing its old scope, while foreign scopes are ignored.
+        chat_b.scope_docs.insert(scope_a.clone(), doc_b);
+        chat_b.rekey(doc_b, 99);
+        assert_eq!(chat_b.resolve_scope(&scope_a), Some(99));
+        assert_eq!(chat_b.resolve_scope("other-project#1"), None);
+        drop(chat_b);
+
+        let mut chat_a = Chat::open_at(dir.clone(), proj_a);
+        chat_a.delete_session(doc_a);
+        assert!(!cp_a.exists(), "deleted session checkpoints are removed");
+        assert!(!agy_a.exists(), "deleted session agy home is removed");
+        assert!(
+            chat_a
+                .app
+                .keys_with_prefix(&format!("agent/{scope_a}/"))
+                .unwrap()
+                .is_empty(),
+            "deleted session subagents are removed"
+        );
+        assert!(cp_b.exists(), "other project checkpoints stay intact");
+        assert!(agy_b.exists(), "other project agy home stays intact");
+        assert!(
+            chat_a.app.get(&format!("agent/{scope_b}/a1")).is_some(),
+            "other project subagents stay intact"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
