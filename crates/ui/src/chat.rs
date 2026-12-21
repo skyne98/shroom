@@ -5000,6 +5000,7 @@ impl Chat {
         // call answered), so a continue picks up with full tool context.
         self.save_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
+        self.mesh_meta(doc);
         if !late.is_empty() && !cancelled && self.client.app().selected().map(|d| d.id) == Some(doc)
         {
             // Whatever the user is typing now waits behind it.
@@ -5133,7 +5134,8 @@ impl Chat {
                 .load_conversation(doc)
                 .map(|messages| transcript::records(&messages))
                 .filter(|records| !records.is_empty());
-            initial.push((key, title, body, records));
+            let meta = self.session_meta(doc, &title);
+            initial.push((key, title, body, records, meta));
         }
         let link =
             shroom_mesh::Link::open_shared(at, docs.keys().cloned().collect(), self.app.clone());
@@ -5144,11 +5146,12 @@ impl Chat {
             docs,
         });
         let project = self.project.display().to_string();
-        for (key, title, body, records) in initial {
+        for (key, title, body, records, meta) in initial {
             let Some(mesh) = self.mesh.as_ref() else {
                 break;
             };
             mesh.link.share(&key, &title, &project);
+            mesh.link.meta(&key, meta);
             // Startup copies seed an empty stream, but never roll back one
             // another app has already moved on.
             if let Some(body) = body {
@@ -5339,7 +5342,7 @@ impl Chat {
                 effort,
             } => self.heard_remote_prompt(&key, id, text, model, effort),
             Heard::Abort { key } => self.heard_remote_abort(&key),
-            Heard::Status { .. } => false,
+            Heard::Meta { .. } | Heard::Status { .. } => false,
         }
     }
 
@@ -5654,6 +5657,42 @@ impl Chat {
         if let Some(mesh) = self.mesh.as_ref() {
             mesh.link.body(&key, &body);
         }
+    }
+
+    fn session_meta(&self, doc: DocId, title: &str) -> shroom_mesh::SessionMeta {
+        let updated_ms = self
+            .used_at
+            .get(&doc)
+            .copied()
+            .or_else(|| self.store.used(doc))
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let model = self
+            .store
+            .read(doc, Slot::Model)
+            .and_then(|text| serde_json::from_str::<SessionModel>(&text).ok())
+            .map(|pick| pick.model);
+        shroom_mesh::SessionMeta {
+            title: title.to_string(),
+            project: self.project.display().to_string(),
+            updated_ms,
+            running: self.live_doc == Some(doc),
+            model,
+        }
+    }
+
+    fn mesh_meta(&self, doc: DocId) {
+        let Some(mesh) = self.mesh.as_ref() else {
+            return;
+        };
+        let Some(key) = mesh.keys.get(&doc) else {
+            return;
+        };
+        let title = self
+            .document(doc)
+            .map(|document| document.title.clone())
+            .unwrap_or_default();
+        mesh.link.meta(key, self.session_meta(doc, &title));
     }
 
     /// Say which session this is again: its title, and its project.
@@ -6232,6 +6271,9 @@ impl Chat {
                 let _ = self.mesh_key(doc);
                 self.mesh_announce(doc);
             }
+            if changing || renaming || (fresh && !self.hearing_new) {
+                self.mesh_meta(doc);
+            }
         }
     }
 
@@ -6255,6 +6297,7 @@ impl Chat {
         self.queue(Save::Put(doc, Slot::Model, text.clone()));
         if let Some(key) = self.mesh.as_ref().and_then(|mesh| mesh.keys.get(&doc)) {
             self.app.set(&format!("model:{key}"), &text);
+            self.mesh_meta(doc);
         }
     }
 
@@ -8579,6 +8622,7 @@ impl Chat {
         self.usage = Usage::default();
         self.call_usage = Usage::default();
         self.clock.start();
+        self.mesh_meta(doc);
         true
     }
 

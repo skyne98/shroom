@@ -19,6 +19,24 @@ mod sync;
 pub use store::{AppStore, Local, Merge, SessionStore, migrate_project};
 pub use sync::{Ask, Heard, Link, LinkSender, View, Where};
 
+/// Shared CRDT map holding real-time per-session metadata (`SessionMeta`).
+pub const SESSIONS_MAP: &str = "shroom.sessions";
+
+/// Lightweight real-time session metadata synced eagerly across the mesh so
+/// remote clients (like Vibro) see active/running sessions immediately without
+/// replaying every historical transcript or log stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionMeta {
+    pub title: String,
+    pub project: String,
+    #[serde(default)]
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 /// The tag a log's entries carry. A stream's default is the name of the Rust
 /// type that wrote it, so two apps with two types would never see each
 /// other's entries: both name this one, which is `mycelium-agents`'

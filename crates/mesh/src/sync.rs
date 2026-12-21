@@ -18,7 +18,7 @@ use std::sync::mpsc::Sender;
 use shroom_backend::transcript::{self, Record};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::{Announce, AppStore, Merge, Mesh, TurnCommand};
+use crate::{Announce, AppStore, Merge, Mesh, SESSIONS_MAP, SessionMeta, TurnCommand};
 
 /// One change to a session's rendered transcript.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -93,6 +93,12 @@ pub enum Ask {
         title: String,
         project: String,
     },
+    /// Update this session's real-time metadata in `shroom.sessions`.
+    Meta { key: String, meta: SessionMeta },
+    /// Subscribe on-demand to one session's transcript, log, live, and cmd streams.
+    Watch(String),
+    /// Unsubscribe from one session's streams (on-demand mode).
+    Unwatch(String),
     /// The session's transcript now reads exactly this.
     Body { key: String, text: String },
     /// A startup snapshot of the transcript: only fills an empty stream.
@@ -127,6 +133,8 @@ pub enum Heard {
         title: String,
         project: String,
     },
+    /// Real-time metadata update for a session from `shroom.sessions`.
+    Meta { key: String, meta: SessionMeta },
     /// The transcript, as every device has it.
     Body { key: String, text: String },
     /// The conversation, as every device has it.
@@ -167,6 +175,21 @@ impl LinkSender {
             title: title.into(),
             project: project.into(),
         });
+    }
+
+    pub fn meta(&self, key: &str, meta: SessionMeta) {
+        let _ = self.ask.send(Ask::Meta {
+            key: key.into(),
+            meta,
+        });
+    }
+
+    pub fn watch_session(&self, key: &str) {
+        let _ = self.ask.send(Ask::Watch(key.into()));
+    }
+
+    pub fn unwatch_session(&self, key: &str) {
+        let _ = self.ask.send(Ask::Unwatch(key.into()));
     }
 
     pub fn body(&self, key: &str, text: &str) {
@@ -237,50 +260,56 @@ pub struct Link {
     heard: std::sync::mpsc::Receiver<Heard>,
 }
 
+fn into_at(at: Where) -> At {
+    match at {
+        Where::Serve(addr, dir) => At::Serve(addr, dir),
+        Where::Join(addr) => At::Join(addr),
+        Where::JoinSecret { peers, secret } => At::JoinSecret(peers, secret),
+        Where::Tailnet(dir) => At::Tailnet(dir),
+    }
+}
+
+struct LinkMem {
+    on_demand: bool,
+    follow_keys: HashSet<String>,
+    shares: HashMap<String, (String, String)>,
+    metas: HashMap<String, SessionMeta>,
+}
+
 impl Link {
     /// Sync in the background, following the keys this device shares.
     pub fn start(mesh: Mesh, keys: Vec<String>) -> Link {
-        Link::spawn(At::Ready(mesh), keys, None)
+        Link::spawn(At::Ready(mesh), keys, None, false)
     }
 
     /// Sync sessions and the app's shared key/value state.
     pub fn start_shared(mesh: Mesh, keys: Vec<String>, app: AppStore) -> Link {
-        Link::spawn(At::Ready(mesh), keys, Some(app))
+        Link::spawn(At::Ready(mesh), keys, Some(app), false)
     }
 
     /// Sync in the background from a mesh of this app's own, or from another
     /// app's. Never blocks: the node, or the connection, is made on the sync
     /// thread, and what is published before it is up waits in the channel.
     pub fn open(at: Where, keys: Vec<String>) -> Link {
-        Link::spawn(
-            match at {
-                Where::Serve(addr, dir) => At::Serve(addr, dir),
-                Where::Join(addr) => At::Join(addr),
-                Where::JoinSecret { peers, secret } => At::JoinSecret(peers, secret),
-                Where::Tailnet(dir) => At::Tailnet(dir),
-            },
-            keys,
-            None,
-        )
+        Link::spawn(into_at(at), keys, None, false)
     }
 
     /// Open a mesh and replicate the app's shared key/value state as well as
     /// session streams.
     pub fn open_shared(at: Where, keys: Vec<String>, app: AppStore) -> Link {
-        Link::spawn(
-            match at {
-                Where::Serve(addr, dir) => At::Serve(addr, dir),
-                Where::Join(addr) => At::Join(addr),
-                Where::JoinSecret { peers, secret } => At::JoinSecret(peers, secret),
-                Where::Tailnet(dir) => At::Tailnet(dir),
-            },
-            keys,
-            Some(app),
-        )
+        Link::spawn(into_at(at), keys, Some(app), false)
     }
 
-    fn spawn(at: At, keys: Vec<String>, app: Option<AppStore>) -> Link {
-        let (ask, asking) = tokio::sync::mpsc::unbounded_channel();
+    /// Open a mesh in lazy, on-demand mode (for mobile/remote viewers like
+    /// Vibro): syncs only real-time session metadata (`shroom.sessions`) and
+    /// light model/settings state on connect, and follows `view`/`log`/`live`
+    /// streams only for sessions explicitly requested via `watch_session`.
+    pub fn open_on_demand(at: Where, app: AppStore) -> Link {
+        Link::spawn(into_at(at), Vec::new(), Some(app), true)
+    }
+
+    fn spawn(at: At, keys: Vec<String>, app: Option<AppStore>, on_demand: bool) -> Link {
+        let (ask, mut asking) = tokio::sync::mpsc::unbounded_channel();
         let (telling, heard) = std::sync::mpsc::channel();
         // This app instance on the live channels; another window of this app
         // has its own, so it hears this one and this one ignores itself.
@@ -295,50 +324,81 @@ impl Link {
                     return;
                 };
                 runtime.block_on(async move {
-                    let mut node = None;
-                    let mut platform = None;
-                    let mesh = match at {
-                        At::Ready(mesh) => mesh,
-                        At::Serve(addr, dir) => match Mesh::serve(addr, dir).await {
-                            Ok((running, mesh)) => {
-                                node = Some(running);
-                                mesh
-                            }
-                            // A node already serves this address, on this
-                            // device or another: be its client, so two apps
-                            // share one config and one log.
-                            Err(_) => match reach(addr).await {
-                                Some(mesh) => mesh,
-                                None => return,
-                            },
-                        },
-                        At::Join(addr) => match reach(addr).await {
-                            Some(mesh) => mesh,
-                            None => {
-                                let _ = telling.send(Heard::Status {
-                                    connected: false,
-                                    detail: Some(format!("could not reach {addr}")),
-                                });
-                                return;
-                            }
-                        },
-                        At::JoinSecret(peers, secret) => {
-                            match reach_secret(peers, secret, &asking, &telling).await {
-                                Some(mesh) => mesh,
-                                None => return,
-                            }
-                        }
-                        At::Tailnet(dir) => {
-                            let opened = tailnet_app(dir, &asking, &telling).await;
-                            let Some(opened) = opened else { return };
-                            let mesh = Mesh::at(opened.mycelium().clone());
-                            platform = Some(opened);
-                            mesh
-                        }
+                    let mut mem = LinkMem {
+                        on_demand,
+                        follow_keys: keys.into_iter().collect(),
+                        shares: HashMap::new(),
+                        metas: HashMap::new(),
                     };
-                    sync(mesh, keys, app, asking, telling, origin).await;
-                    drop(platform);
-                    drop(node);
+                    let mut ready = match &at {
+                        At::Ready(mesh) => Some(mesh.clone()),
+                        _ => None,
+                    };
+                    loop {
+                        if asking.is_closed() {
+                            break;
+                        }
+                        let mut node = None;
+                        let mut platform = None;
+                        let (mesh, reconnectable) = match &at {
+                            At::Ready(_) => match ready.take() {
+                                Some(m) => (m, false),
+                                None => break,
+                            },
+                            At::Serve(addr, dir) => match Mesh::serve(*addr, dir).await {
+                                Ok((running, mesh)) => {
+                                    node = Some(running);
+                                    (mesh, false)
+                                }
+                                Err(_) => match reach(*addr).await {
+                                    Some(mesh) => (mesh, true),
+                                    None => break,
+                                },
+                            },
+                            At::Join(addr) => match reach(*addr).await {
+                                Some(mesh) => (mesh, true),
+                                None => {
+                                    let _ = telling.send(Heard::Status {
+                                        connected: false,
+                                        detail: Some(format!("could not reach {addr}")),
+                                    });
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    continue;
+                                }
+                            },
+                            At::JoinSecret(peers, secret) => {
+                                match reach_secret(peers.clone(), secret.clone(), &asking, &telling)
+                                    .await
+                                {
+                                    Some(mesh) => (mesh, true),
+                                    None => break,
+                                }
+                            }
+                            At::Tailnet(dir) => {
+                                let opened = tailnet_app(dir.clone(), &asking, &telling).await;
+                                let Some(opened) = opened else { break };
+                                let mesh = Mesh::at(opened.mycelium().clone());
+                                platform = Some(opened);
+                                (mesh, true)
+                            }
+                        };
+                        let reconnect = sync(
+                            mesh,
+                            app.clone(),
+                            &mut asking,
+                            &telling,
+                            &origin,
+                            &mut mem,
+                            reconnectable,
+                        )
+                        .await;
+                        drop(platform);
+                        drop(node);
+                        if !reconnect || asking.is_closed() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
                 });
             })
             .ok();
@@ -351,6 +411,21 @@ impl Link {
             title: title.into(),
             project: project.into(),
         });
+    }
+
+    pub fn meta(&self, key: &str, meta: SessionMeta) {
+        let _ = self.ask.send(Ask::Meta {
+            key: key.into(),
+            meta,
+        });
+    }
+
+    pub fn watch_session(&self, key: &str) {
+        let _ = self.ask.send(Ask::Watch(key.into()));
+    }
+
+    pub fn unwatch_session(&self, key: &str) {
+        let _ = self.ask.send(Ask::Unwatch(key.into()));
     }
 
     pub fn body(&self, key: &str, text: &str) {
@@ -441,6 +516,7 @@ impl Link {
 
 enum Update {
     Session(Announce),
+    Meta(SessionMeta),
     /// The whole text, whether the replay that produced it is done, and the
     /// entry it came from: `None` is a stream that had none yet, which is
     /// nothing to tell an app (its own text is the truth until it publishes).
@@ -497,40 +573,72 @@ struct Synced {
 
 const STATE_MAP: &str = "shroom.shared.state";
 
-async fn sync_state(mesh: Mesh, app: AppStore, heard: Sender<Heard>) {
+fn is_shared_state_key(key: &str, light_only: bool) -> bool {
+    if matches!(key, "models" | "models_at" | "timing") || key.starts_with("agent/") {
+        return false;
+    }
+    if light_only {
+        return matches!(key, "settings" | "available_models" | "providers")
+            || key.starts_with("model:");
+    }
+    true
+}
+
+async fn sync_state(mesh: Mesh, app: AppStore, heard: Sender<Heard>, light_only: bool) {
     let shared = mesh.db().map::<String, String>(STATE_MAP);
     let Ok(mut watch) = shared.watch().await else {
         return;
     };
-    let entries = shared.entries().await.unwrap_or_default();
     let mut shared_keys = HashSet::new();
-    for (key, raw) in entries {
-        shared_keys.insert(key.clone());
-        match app.merge_remote(&key, &raw) {
-            Merge::Applied(value) => {
+    if light_only {
+        // Fetch only the few small keys remote UIs need, never the full map.
+        for key in shared.keys().await.unwrap_or_default() {
+            if !is_shared_state_key(&key, true) {
+                continue;
+            }
+            shared_keys.insert(key.clone());
+            if let Ok(Some(raw)) = shared.get(&key).await
+                && let Merge::Applied(value) = app.merge_remote(&key, &raw)
+            {
                 let _ = heard.send(Heard::State { key, value });
             }
-            Merge::LocalNewer => {
-                if let Ok(Some(local)) = app.raw(&key) {
-                    let _ = shared.set(&key, &local).await;
-                }
-            }
-            Merge::Equal => {}
         }
-    }
-    for (key, raw) in app.all_raw().unwrap_or_default() {
-        if !shared_keys.contains(&key) {
-            let _ = shared.set(&key, &raw).await;
+    } else {
+        let entries = shared.entries().await.unwrap_or_default();
+        for (key, raw) in entries {
+            if !is_shared_state_key(&key, false) {
+                continue;
+            }
+            shared_keys.insert(key.clone());
+            match app.merge_remote(&key, &raw) {
+                Merge::Applied(value) => {
+                    let _ = heard.send(Heard::State { key, value });
+                }
+                Merge::LocalNewer => {
+                    if let Ok(Some(local)) = app.raw(&key) {
+                        let _ = shared.set(&key, &local).await;
+                    }
+                }
+                Merge::Equal => {}
+            }
+        }
+        for (key, raw) in app.all_raw().unwrap_or_default() {
+            if is_shared_state_key(&key, false) && !shared_keys.contains(&key) {
+                let _ = shared.set(&key, &raw).await;
+            }
         }
     }
     while let Some((key, value)) = watch.recv().await {
+        if !is_shared_state_key(&key, light_only) {
+            continue;
+        }
         match value {
             Some(raw) => match app.merge_remote(&key, &raw) {
                 Merge::Applied(value) => {
                     let _ = heard.send(Heard::State { key, value });
                 }
                 Merge::LocalNewer => {
-                    if let Ok(Some(local)) = app.raw(&key) {
+                    if !light_only && let Ok(Some(local)) = app.raw(&key) {
                         let _ = shared.set(&key, &local).await;
                     }
                 }
@@ -547,47 +655,130 @@ async fn sync_state(mesh: Mesh, app: AppStore, heard: Sender<Heard>) {
     }
 }
 
+async fn sync_sessions_map(
+    mesh: Mesh,
+    updates: UnboundedSender<(String, Update)>,
+    initial_metas: HashMap<String, SessionMeta>,
+) {
+    let map = mesh.db().map::<String, String>(SESSIONS_MAP);
+    let Ok(mut watch) = map.watch().await else {
+        return;
+    };
+    let mut existing = HashSet::new();
+    for (key, raw) in map.entries().await.unwrap_or_default() {
+        existing.insert(key.clone());
+        if let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) {
+            let _ = updates.send((key, Update::Meta(meta)));
+        }
+    }
+    for (key, meta) in initial_metas {
+        if !existing.contains(&key)
+            && let Ok(raw) = serde_json::to_string(&meta)
+        {
+            let _ = map.set(&key, &raw).await;
+        }
+    }
+    while let Some((key, value)) = watch.recv().await {
+        if let Some(raw) = value
+            && let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw)
+        {
+            let _ = updates.send((key, Update::Meta(meta)));
+        }
+    }
+}
+
 async fn sync(
     mesh: Mesh,
-    keys: Vec<String>,
     app: Option<AppStore>,
-    mut ask: UnboundedReceiver<Ask>,
-    heard: Sender<Heard>,
-    origin: String,
-) {
+    ask: &mut UnboundedReceiver<Ask>,
+    heard: &Sender<Heard>,
+    origin: &str,
+    mem: &mut LinkMem,
+    reconnectable: bool,
+) -> bool {
     let own_prefix = app.as_ref().map(|app| format!("{}.", app.device()));
+    let mut bg_tasks: Vec<tokio::task::AbortHandle> = Vec::new();
     if let Some(app) = app.clone() {
         let mesh = mesh.clone();
         let heard = heard.clone();
-        tokio::spawn(async move { sync_state(mesh, app, heard).await });
+        let light = mem.on_demand;
+        bg_tasks.push(
+            tokio::spawn(async move { sync_state(mesh, app, heard, light).await }).abort_handle(),
+        );
     }
     let (updates, mut update) = tokio::sync::mpsc::unbounded_channel::<(String, Update)>();
     let mut watched: HashSet<String> = HashSet::new();
+    let mut watched_tasks: HashMap<String, Vec<tokio::task::AbortHandle>> = HashMap::new();
     let mut synced: HashMap<String, Synced> = HashMap::new();
+    let mut known_announces: HashMap<String, (String, String)> = HashMap::new();
+    let mut known_metas: HashMap<String, SessionMeta> = HashMap::new();
 
-    // Sessions announced by any device, this one included.
+    bg_tasks.push(
+        tokio::spawn(sync_sessions_map(
+            mesh.clone(),
+            updates.clone(),
+            mem.metas.clone(),
+        ))
+        .abort_handle(),
+    );
+
+    // Sessions announced on the legacy stream by any device (kept for backwards
+    // compatibility and tests).
     {
         let mesh = mesh.clone();
         let updates = updates.clone();
-        tokio::spawn(async move {
-            let Ok(mut lines) = mesh.sessions().watch(0).await else {
-                return;
-            };
-            while let Some((_, line)) = lines.recv().await {
-                if let Ok(announce) = serde_json::from_str::<Announce>(&line) {
-                    let _ = updates.send((announce.key.clone(), Update::Session(announce)));
+        bg_tasks.push(
+            tokio::spawn(async move {
+                let Ok(mut lines) = mesh.sessions().watch(0).await else {
+                    return;
+                };
+                while let Some((_, line)) = lines.recv().await {
+                    if let Ok(announce) = serde_json::from_str::<Announce>(&line) {
+                        let _ = updates.send((announce.key.clone(), Update::Session(announce)));
+                    }
                 }
-            }
-        });
+            })
+            .abort_handle(),
+        );
     }
-    for key in keys {
+
+    for key in mem.follow_keys.iter().cloned().collect::<Vec<_>>() {
         let cmd_seen =
             tokio::time::timeout(std::time::Duration::from_secs(1), mesh.cmd(&key).len())
                 .await
                 .ok()
                 .and_then(Result::ok);
-        follow(&mesh, &updates, &mut watched, &key, &origin, cmd_seen);
+        follow(
+            &mesh,
+            &updates,
+            &mut watched,
+            &mut watched_tasks,
+            &key,
+            origin,
+            cmd_seen,
+        );
     }
+    for (key, (title, project)) in &mem.shares {
+        if !mem.on_demand || mem.follow_keys.contains(key) {
+            follow(
+                &mesh,
+                &updates,
+                &mut watched,
+                &mut watched_tasks,
+                key,
+                origin,
+                None,
+            );
+        }
+        let _ = mesh
+            .announce(&Announce {
+                key: key.clone(),
+                title: title.clone(),
+                project: project.clone(),
+            })
+            .await;
+    }
+
     let _ = heard.send(Heard::Status {
         connected: true,
         detail: None,
@@ -595,19 +786,61 @@ async fn sync(
 
     let mut retry = tokio::time::interval(tokio::time::Duration::from_millis(250));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while let Some(next) = next(&mut ask, &mut update, &mut retry).await {
+    let mut idle_ticks = 0u32;
+    let mut failed_probes = 0u8;
+    let mut should_reconnect = false;
+    while let Some(next) = next(ask, &mut update, &mut retry).await {
         match next {
+            Next::Update(key, Update::Meta(meta)) => {
+                idle_ticks = 0;
+                failed_probes = 0;
+                known_metas.insert(key.clone(), meta.clone());
+                if !mem.on_demand {
+                    let own_other_project = own_prefix
+                        .as_deref()
+                        .is_some_and(|prefix| key.starts_with(prefix))
+                        && !watched.contains(&key);
+                    if !own_other_project {
+                        follow(
+                            &mesh,
+                            &updates,
+                            &mut watched,
+                            &mut watched_tasks,
+                            &key,
+                            origin,
+                            None,
+                        );
+                    }
+                }
+                let _ = heard.send(Heard::Meta { key, meta });
+            }
             Next::Update(_, Update::Session(announce)) => {
-                // Sessions belonging to this device that were not passed in
-                // `keys` (or shared) live in other projects on this machine
-                // and are ignored by the UI; do not replay their streams or
-                // subscribe to their live channels.
-                let own_other_project = own_prefix
-                    .as_deref()
-                    .is_some_and(|prefix| announce.key.starts_with(prefix))
-                    && !watched.contains(&announce.key);
-                if !own_other_project {
-                    follow(&mesh, &updates, &mut watched, &announce.key, &origin, None);
+                idle_ticks = 0;
+                failed_probes = 0;
+                known_announces.insert(
+                    announce.key.clone(),
+                    (announce.title.clone(), announce.project.clone()),
+                );
+                if !mem.on_demand {
+                    // Sessions belonging to this device that were not passed in
+                    // `keys` (or shared) live in other projects on this machine
+                    // and are ignored by the UI; do not replay their streams or
+                    // subscribe to their live channels.
+                    let own_other_project = own_prefix
+                        .as_deref()
+                        .is_some_and(|prefix| announce.key.starts_with(prefix))
+                        && !watched.contains(&announce.key);
+                    if !own_other_project {
+                        follow(
+                            &mesh,
+                            &updates,
+                            &mut watched,
+                            &mut watched_tasks,
+                            &announce.key,
+                            origin,
+                            None,
+                        );
+                    }
                 }
                 let _ = heard.send(Heard::Session {
                     key: announce.key,
@@ -631,7 +864,7 @@ async fn sync(
                 // against what the stream holds, and it is already on the
                 // app's screen — nothing to tell it back.
                 if let Some((pending, seed)) = state.pending_text.clone() {
-                    let settled = settle_body(&mesh, &key, state, &heard, pending, seed).await;
+                    let settled = settle_body(&mesh, &key, state, heard, pending, seed).await;
                     if settled {
                         state.pending_text = None;
                     }
@@ -680,7 +913,7 @@ async fn sync(
                     continue;
                 }
                 if let Some((pending, seed)) = state.pending_records.clone() {
-                    let settled = settle_records(&mesh, &key, state, &heard, pending, seed).await;
+                    let settled = settle_records(&mesh, &key, state, heard, pending, seed).await;
                     if settled {
                         state.pending_records = None;
                     }
@@ -697,6 +930,52 @@ async fn sync(
                 title,
                 project,
             }) => {
+                mem.shares
+                    .insert(key.clone(), (title.clone(), project.clone()));
+                if !mem.on_demand || mem.follow_keys.contains(&key) {
+                    let cmd_seen = if watched.contains(&key) {
+                        None
+                    } else {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            mesh.cmd(&key).len(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    };
+                    follow(
+                        &mesh,
+                        &updates,
+                        &mut watched,
+                        &mut watched_tasks,
+                        &key,
+                        origin,
+                        cmd_seen,
+                    );
+                }
+                if known_announces.get(&key) != Some(&(title.clone(), project.clone())) {
+                    known_announces.insert(key.clone(), (title.clone(), project.clone()));
+                    let announce = Announce {
+                        key,
+                        title,
+                        project,
+                    };
+                    let _ = mesh.announce(&announce).await;
+                }
+            }
+            Next::Ask(Ask::Meta { key, meta }) => {
+                mem.metas.insert(key.clone(), meta.clone());
+                if known_metas.get(&key) != Some(&meta)
+                    && let Ok(raw) = serde_json::to_string(&meta)
+                {
+                    known_metas.insert(key.clone(), meta);
+                    let map = mesh.db().map::<String, String>(SESSIONS_MAP);
+                    let _ = map.set(&key, &raw).await;
+                }
+            }
+            Next::Ask(Ask::Watch(key)) => {
+                mem.follow_keys.insert(key.clone());
                 let cmd_seen = if watched.contains(&key) {
                     None
                 } else {
@@ -705,46 +984,58 @@ async fn sync(
                         .ok()
                         .and_then(Result::ok)
                 };
-                follow(&mesh, &updates, &mut watched, &key, &origin, cmd_seen);
-                let announce = Announce {
-                    key,
-                    title,
-                    project,
-                };
-                let _ = mesh.announce(&announce).await;
+                follow(
+                    &mesh,
+                    &updates,
+                    &mut watched,
+                    &mut watched_tasks,
+                    &key,
+                    origin,
+                    cmd_seen,
+                );
+            }
+            Next::Ask(Ask::Unwatch(key)) => {
+                mem.follow_keys.remove(&key);
+                unfollow(&key, &mut watched, &mut watched_tasks, &mut synced);
             }
             Next::Update(key, Update::Live(text)) => {
+                idle_ticks = 0;
+                failed_probes = 0;
                 let _ = heard.send(Heard::Live { key, text });
             }
-            Next::Update(key, Update::Command(cmd)) => match cmd {
-                TurnCommand::Prompt {
-                    id,
-                    text,
-                    model,
-                    effort,
-                    ..
-                } => {
-                    let _ = heard.send(Heard::Prompt {
-                        key,
+            Next::Update(key, Update::Command(cmd)) => {
+                idle_ticks = 0;
+                failed_probes = 0;
+                match cmd {
+                    TurnCommand::Prompt {
                         id,
                         text,
                         model,
                         effort,
-                    });
+                        ..
+                    } => {
+                        let _ = heard.send(Heard::Prompt {
+                            key,
+                            id,
+                            text,
+                            model,
+                            effort,
+                        });
+                    }
+                    TurnCommand::Abort { .. } => {
+                        let _ = heard.send(Heard::Abort { key });
+                    }
                 }
-                TurnCommand::Abort { .. } => {
-                    let _ = heard.send(Heard::Abort { key });
-                }
-            },
+            }
             Next::Ask(Ask::Live { key, text }) => {
-                let channel = mesh
+                let stream = mesh
                     .db()
-                    .channel::<LiveFrame>(&live_name(&key))
+                    .stream::<LiveFrame>(&live_name(&key))
                     .type_tag(LIVE_TAG)
-                    .latest();
-                let _ = channel
-                    .publish(&LiveFrame {
-                        origin: origin.clone(),
+                    .ephemeral();
+                let _ = stream
+                    .append(&LiveFrame {
+                        origin: origin.to_string(),
                         text,
                     })
                     .await;
@@ -761,7 +1052,7 @@ async fn sync(
                     text,
                     model,
                     effort,
-                    from: origin.clone(),
+                    from: origin.to_string(),
                 };
                 for _ in 0..5 {
                     if mesh.append_cmd(&key, &cmd).await.is_ok() {
@@ -772,33 +1063,70 @@ async fn sync(
             }
             Next::Ask(Ask::Abort { key }) => {
                 let cmd = TurnCommand::Abort {
-                    from: origin.clone(),
+                    from: origin.to_string(),
                 };
                 let _ = mesh.append_cmd(&key, &cmd).await;
             }
             Next::Ask(Ask::Body { key, text }) => {
-                take_body(&mesh, &key, &mut synced, &heard, text, false).await;
+                take_body(&mesh, &key, &mut synced, heard, text, false).await;
             }
             Next::Ask(Ask::SeedBody { key, text }) => {
-                take_body(&mesh, &key, &mut synced, &heard, text, true).await;
+                take_body(&mesh, &key, &mut synced, heard, text, true).await;
             }
             Next::Ask(Ask::Log { key, records }) => {
-                take_records(&mesh, &key, &mut synced, &heard, records, false).await;
+                take_records(&mesh, &key, &mut synced, heard, records, false).await;
             }
             Next::Ask(Ask::SeedLog { key, records }) => {
-                take_records(&mesh, &key, &mut synced, &heard, records, true).await;
+                take_records(&mesh, &key, &mut synced, heard, records, true).await;
             }
             Next::Ask(Ask::PublishState { key }) => {
-                if let Some(app) = app.as_ref()
+                if is_shared_state_key(&key, false)
+                    && let Some(app) = app.as_ref()
                     && let Ok(Some(raw)) = app.raw(&key)
                 {
                     let shared = mesh.db().map::<String, String>(STATE_MAP);
                     let _ = shared.set(&key, &raw).await;
                 }
             }
-            Next::Retry => flush_pending(&mesh, &mut synced, &heard).await,
+            Next::Retry => {
+                flush_pending(&mesh, &mut synced, heard).await;
+                if reconnectable {
+                    idle_ticks += 1;
+                    if idle_ticks >= 24 {
+                        idle_ticks = 0;
+                        let ok = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            mesh.db().members(),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if ok {
+                            failed_probes = 0;
+                        } else {
+                            failed_probes += 1;
+                            if failed_probes >= 2 {
+                                let _ = heard.send(Heard::Status {
+                                    connected: false,
+                                    detail: Some("reconnecting…".into()),
+                                });
+                                should_reconnect = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+    for handle in bg_tasks {
+        handle.abort();
+    }
+    for handles in watched_tasks.into_values() {
+        for handle in handles {
+            handle.abort();
+        }
+    }
+    should_reconnect
 }
 
 enum Next {
@@ -943,12 +1271,28 @@ async fn reach(addr: std::net::SocketAddr) -> Option<Mesh> {
     None
 }
 
+fn unfollow(
+    key: &str,
+    followed: &mut HashSet<String>,
+    tasks: &mut HashMap<String, Vec<tokio::task::AbortHandle>>,
+    synced: &mut HashMap<String, Synced>,
+) {
+    followed.remove(key);
+    synced.remove(key);
+    if let Some(handles) = tasks.remove(key) {
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
+
 /// Follow a session from zero: its transcript and its log, each folded, each
 /// marked done once the entries that existed when we subscribed are read.
 fn follow(
     mesh: &Mesh,
     updates: &UnboundedSender<(String, Update)>,
     followed: &mut HashSet<String>,
+    tasks: &mut HashMap<String, Vec<tokio::task::AbortHandle>>,
     key: &str,
     origin: &str,
     initial_cmd_seen: Option<u64>,
@@ -956,132 +1300,146 @@ fn follow(
     if !followed.insert(key.to_string()) {
         return;
     }
+    let mut handles = Vec::with_capacity(4);
     {
         let mesh = mesh.clone();
         let updates = updates.clone();
         let key = key.to_string();
-        tokio::spawn(async move {
-            let stream = mesh.view(&key);
-            let len = loop {
-                match stream.len().await {
-                    Ok(n) => break n,
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                }
-            };
-            let mut text = String::new();
-            let mut seen = 0u64;
-            if len == 0 {
-                let _ = updates.send((key.clone(), Update::Text(String::new(), true, None)));
-            }
-            loop {
-                let mut lines = loop {
-                    match stream.watch(seen).await {
-                        Ok(lines) => break lines,
+        handles.push(
+            tokio::spawn(async move {
+                let stream = mesh.view(&key);
+                let len = loop {
+                    match stream.len().await {
+                        Ok(n) => break n,
                         Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                     }
                 };
-                while let Some((at, line)) = lines.recv().await {
-                    if let Ok(op) = serde_json::from_str::<View>(&line) {
-                        op.apply(&mut text);
-                    }
-                    seen = at + 1;
-                    // Fold initial replay locally instead of cloning the whole
-                    // transcript into the unbounded channel on every entry.
-                    if seen >= len {
-                        let _ =
-                            updates.send((key.clone(), Update::Text(text.clone(), true, Some(at))));
-                    }
+                let mut text = String::new();
+                let mut seen = 0u64;
+                if len == 0 {
+                    let _ = updates.send((key.clone(), Update::Text(String::new(), true, None)));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        });
+                loop {
+                    let mut lines = loop {
+                        match stream.watch(seen).await {
+                            Ok(lines) => break lines,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                            }
+                        }
+                    };
+                    while let Some((at, line)) = lines.recv().await {
+                        if let Ok(op) = serde_json::from_str::<View>(&line) {
+                            op.apply(&mut text);
+                        }
+                        seen = at + 1;
+                        // Fold initial replay locally instead of cloning the whole
+                        // transcript into the unbounded channel on every entry.
+                        if seen >= len {
+                            let _ = updates
+                                .send((key.clone(), Update::Text(text.clone(), true, Some(at))));
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .abort_handle(),
+        );
     }
     {
         let mesh = mesh.clone();
         let updates = updates.clone();
         let key = key.to_string();
-        tokio::spawn(async move {
-            let stream = mesh.log(&key);
-            let len = loop {
-                match stream.len().await {
-                    Ok(n) => break n,
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                }
-            };
-            let mut lines = {
-                let mut attempt = 0;
-                loop {
-                    match stream.watch(0).await {
-                        Ok(lines) => break lines,
-                        Err(_) if attempt < 100 => {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                        Err(_) => return,
+        handles.push(
+            tokio::spawn(async move {
+                let stream = mesh.log(&key);
+                let len = loop {
+                    match stream.len().await {
+                        Ok(n) => break n,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                     }
-                }
-            };
-            let mut records = Vec::new();
-            let mut seen = 0u64;
-            if len == 0 {
-                let _ = updates.send((key.clone(), Update::Records(Vec::new(), true, None)));
-            }
-            loop {
-                while let Some((at, line)) = lines.recv().await {
-                    if let Ok(record) = serde_json::from_str::<Record>(&line) {
-                        apply_record(&mut records, record);
-                    }
-                    seen = at + 1;
-                    // Fold rewrites and initial replay locally: cloning an
-                    // unfolded log on every entry turns N rewrites into O(N^2)
-                    // heap queued in the unbounded channel.
-                    if seen >= len {
-                        let _ = updates.send((
-                            key.clone(),
-                            Update::Records(records.clone(), true, Some(at)),
-                        ));
-                    }
-                }
-                let Ok(next) = stream.watch(seen).await else {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
                 };
-                lines = next;
-            }
-        });
+                let mut lines = {
+                    let mut attempt = 0;
+                    loop {
+                        match stream.watch(0).await {
+                            Ok(lines) => break lines,
+                            Err(_) if attempt < 100 => {
+                                attempt += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                };
+                let mut records = Vec::new();
+                let mut seen = 0u64;
+                if len == 0 {
+                    let _ = updates.send((key.clone(), Update::Records(Vec::new(), true, None)));
+                }
+                loop {
+                    while let Some((at, line)) = lines.recv().await {
+                        if let Ok(record) = serde_json::from_str::<Record>(&line) {
+                            apply_record(&mut records, record);
+                        }
+                        seen = at + 1;
+                        // Fold rewrites and initial replay locally: cloning an
+                        // unfolded log on every entry turns N rewrites into O(N^2)
+                        // heap queued in the unbounded channel.
+                        if seen >= len {
+                            let _ = updates.send((
+                                key.clone(),
+                                Update::Records(records.clone(), true, Some(at)),
+                            ));
+                        }
+                    }
+                    let Ok(next) = stream.watch(seen).await else {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    lines = next;
+                }
+            })
+            .abort_handle(),
+        );
     }
-    // The live channel is ephemeral: no replay, only what the answering app
-    // streams while its run is in flight. Subscribe before returning so a
-    // window opened mid-run sees the next snapshot.
+    // The live tail uses a memory-only ephemeral stream: works over outbound
+    // QUIC relays without Raft `_subs` leases, and replays only the single
+    // newest frame if a viewer opens mid-run.
     {
         let mesh = mesh.clone();
         let updates = updates.clone();
         let key = key.to_string();
         let origin = origin.to_string();
-        tokio::spawn(async move {
-            loop {
-                let channel = mesh
+        handles.push(
+            tokio::spawn(async move {
+                let stream = mesh
                     .db()
-                    .channel::<LiveFrame>(&live_name(&key))
+                    .stream::<LiveFrame>(&live_name(&key))
                     .type_tag(LIVE_TAG)
-                    .latest();
-                let Ok(mut rx) = channel.subscribe().await else {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    continue;
+                    .ephemeral();
+                let mut seen = loop {
+                    match stream.len().await {
+                        Ok(n) => break n.saturating_sub(1),
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                    }
                 };
-                while let Some(event) = rx.recv().await {
-                    match event {
-                        mycelium::ChannelEvent::Message(_, frame) if frame.origin != origin => {
+                loop {
+                    let Ok(mut lines) = stream.watch(seen).await else {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    };
+                    while let Some((at, frame)) = lines.recv().await {
+                        seen = at + 1;
+                        if frame.origin != origin {
                             let _ = updates.send((key.clone(), Update::Live(frame.text)));
                         }
-                        mycelium::ChannelEvent::Message(_, _)
-                        | mycelium::ChannelEvent::Gap(_)
-                        | mycelium::ChannelEvent::PublisherClosed(_) => {}
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-        });
+            })
+            .abort_handle(),
+        );
     }
     // Remote turn commands (prompt/abort): start at the current stream length
     // so commands from before this process started are never re-executed on
@@ -1091,39 +1449,45 @@ fn follow(
         let updates = updates.clone();
         let key = key.to_string();
         let origin = origin.to_string();
-        tokio::spawn(async move {
-            let stream = mesh.cmd(&key);
-            let mut seen = match initial_cmd_seen {
-                Some(n) => n,
-                None => loop {
-                    match stream.len().await {
-                        Ok(n) => break n,
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                    }
-                },
-            };
-            loop {
-                let Ok(mut lines) = stream.watch(seen).await else {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    continue;
-                };
-                while let Some((at, line)) = lines.recv().await {
-                    seen = at + 1;
-                    if let Ok(cmd) = serde_json::from_str::<TurnCommand>(&line) {
-                        let sender = match &cmd {
-                            TurnCommand::Prompt { from, .. } | TurnCommand::Abort { from } => {
-                                from.as_str()
+        handles.push(
+            tokio::spawn(async move {
+                let stream = mesh.cmd(&key);
+                let mut seen = match initial_cmd_seen {
+                    Some(n) => n,
+                    None => loop {
+                        match stream.len().await {
+                            Ok(n) => break n,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await
                             }
-                        };
-                        if sender != origin {
-                            let _ = updates.send((key.clone(), Update::Command(cmd)));
+                        }
+                    },
+                };
+                loop {
+                    let Ok(mut lines) = stream.watch(seen).await else {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    };
+                    while let Some((at, line)) = lines.recv().await {
+                        seen = at + 1;
+                        if let Ok(cmd) = serde_json::from_str::<TurnCommand>(&line) {
+                            let sender = match &cmd {
+                                TurnCommand::Prompt { from, .. } | TurnCommand::Abort { from } => {
+                                    from.as_str()
+                                }
+                            };
+                            if sender != origin {
+                                let _ = updates.send((key.clone(), Update::Command(cmd)));
+                            }
                         }
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-        });
+            })
+            .abort_handle(),
+        );
     }
+    tasks.insert(key.to_string(), handles);
 }
 
 /// Fold one record into `out`: a rewrite replaces everything before it, and a

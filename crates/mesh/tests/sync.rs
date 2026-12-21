@@ -597,3 +597,165 @@ async fn remote_prompt_and_abort_reach_owner_without_echoing_sender() {
     node.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_syncs_metadata_in_real_time_and_follows_selected_session_only() {
+    let dir = temp("on-demand");
+    let addr = free_addr();
+    let (node, here) = Mesh::serve(addr, &dir).await.unwrap();
+
+    let s1 = key("pc-dev", 1);
+    let s2 = key("pc-dev", 2);
+    let app_a_local = shroom_mesh::Local::open(dir.join("local-a")).unwrap();
+    let app_a = app_a_local.app();
+    app_a.set("settings", r#"{"model":"pc/fast"}"#);
+    app_a.set("available_models", r#"[{"id":"pc/fast"}]"#);
+    // Heavy / PC-only keys must not flood on-demand mobile clients.
+    app_a.set("models", r#"{"huge":"blob"}"#);
+    app_a.set("ext/demo.wasm", "AQID");
+    app_a.set("agent/1/a1", "{}");
+
+    let a = Link::start_shared(here, vec![s1.clone(), s2.clone()], app_a);
+    a.publish_state("settings");
+    a.publish_state("available_models");
+    a.publish_state("models");
+    a.publish_state("ext/demo.wasm");
+    a.publish_state("agent/1/a1");
+
+    a.share(&s1, "old idle chat", "/repo-old");
+    a.body(&s1, "old body\n");
+    a.meta(
+        &s1,
+        shroom_mesh::SessionMeta {
+            title: "old idle chat".into(),
+            project: "/repo-old".into(),
+            updated_ms: 1_000,
+            running: false,
+            model: None,
+        },
+    );
+
+    a.share(&s2, "active pc chat", "/repo-new");
+    a.body(&s2, "active body\n");
+    a.log(&s2, &[prompt("working")]);
+    a.meta(
+        &s2,
+        shroom_mesh::SessionMeta {
+            title: "active pc chat".into(),
+            project: "/repo-new".into(),
+            updated_ms: 2_000,
+            running: true,
+            model: Some("pc/fast".into()),
+        },
+    );
+    a.live(&s2, "✻ thinking live\n");
+
+    let app_b_local = shroom_mesh::Local::open(dir.join("local-b")).unwrap();
+    let app_b = app_b_local.app();
+    let b = Link::open_on_demand(shroom_mesh::Where::Join(addr), app_b.clone());
+
+    // Metadata for both sessions arrives immediately without any Body/Log replay.
+    let mut got_s1 = false;
+    let mut got_s2 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(got_s1 && got_s2) {
+        while let Some(ev) = b.poll() {
+            match ev {
+                Heard::Meta { key, meta } if key == s1 && meta.title == "old idle chat" => {
+                    got_s1 = true;
+                }
+                Heard::Meta { key, meta }
+                    if key == s2 && meta.running && meta.updated_ms == 2_000 =>
+                {
+                    got_s2 = true;
+                }
+                Heard::Body { key, .. } | Heard::Log { key, .. } => {
+                    panic!("on-demand client eagerly replayed unwatched session {key}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "metadata did not arrive in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        app_b.get("available_models").as_deref(),
+        Some(r#"[{"id":"pc/fast"}]"#)
+    );
+    assert_eq!(app_b.get("models"), None, "heavy catalog skipped on mobile");
+    assert_eq!(
+        app_b.get("ext/demo.wasm"),
+        None,
+        "wasm binaries skipped on mobile"
+    );
+    assert_eq!(
+        app_b.get("agent/1/a1"),
+        None,
+        "subagent blobs skipped on mobile"
+    );
+
+    // Selecting s2 watches ONLY s2 and delivers its body, log, and live tail.
+    b.watch_session(&s2);
+    let mut got_body = false;
+    let mut got_log = false;
+    let mut got_live = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(got_body && got_log && got_live) {
+        while let Some(ev) = b.poll() {
+            match ev {
+                Heard::Body { key, text } if key == s2 && text == "active body\n" => {
+                    got_body = true;
+                }
+                Heard::Log { key, records } if key == s2 && !records.is_empty() => {
+                    got_log = true;
+                }
+                Heard::Live { key, text } if key == s2 && text.contains("thinking live") => {
+                    got_live = true;
+                }
+                Heard::Body { key, .. } | Heard::Log { key, .. } if key == s1 => {
+                    panic!("unwatched session {s1} leaked into b");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watched session did not deliver body={got_body} log={got_log} live={got_live}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Unwatching s2 stops live updates while metadata updates still arrive.
+    b.unwatch_session(&s2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while b.poll().is_some() {}
+    a.live(&s2, "should not arrive after unwatch");
+    a.meta(
+        &s2,
+        shroom_mesh::SessionMeta {
+            title: "active pc chat".into(),
+            project: "/repo-new".into(),
+            updated_ms: 3_000,
+            running: false,
+            model: Some("pc/fast".into()),
+        },
+    );
+    let meta = hear(&b, |ev| {
+        matches!(ev, Heard::Meta { key, meta } if key == &s2 && !meta.running && meta.updated_ms == 3_000)
+    })
+    .await;
+    assert!(matches!(meta, Heard::Meta { .. }));
+    while let Some(ev) = b.poll() {
+        assert!(
+            !matches!(ev, Heard::Live { .. }),
+            "live streamed after unwatch: {ev:?}"
+        );
+    }
+
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
