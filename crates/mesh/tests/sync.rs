@@ -698,17 +698,16 @@ async fn on_demand_syncs_metadata_in_real_time_and_follows_selected_session_only
         "subagent blobs skipped on mobile"
     );
 
-    // Selecting s2 watches ONLY s2 and delivers its body, log, and live tail.
+    // Selecting s2 watches ONLY s2 and delivers its log and live tail (skips view).
     b.watch_session(&s2);
-    let mut got_body = false;
     let mut got_log = false;
     let mut got_live = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while !(got_body && got_log && got_live) {
+    while !(got_log && got_live) {
         while let Some(ev) = b.poll() {
             match ev {
-                Heard::Body { key, text } if key == s2 && text == "active body\n" => {
-                    got_body = true;
+                Heard::Body { key, .. } => {
+                    panic!("on-demand mode should skip view stream, got body for {key}");
                 }
                 Heard::Log { key, records } if key == s2 && !records.is_empty() => {
                     got_log = true;
@@ -716,7 +715,7 @@ async fn on_demand_syncs_metadata_in_real_time_and_follows_selected_session_only
                 Heard::Live { key, text } if key == s2 && text.contains("thinking live") => {
                     got_live = true;
                 }
-                Heard::Body { key, .. } | Heard::Log { key, .. } if key == s1 => {
+                Heard::Log { key, .. } if key == s1 => {
                     panic!("unwatched session {s1} leaked into b");
                 }
                 _ => {}
@@ -724,7 +723,7 @@ async fn on_demand_syncs_metadata_in_real_time_and_follows_selected_session_only
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "watched session did not deliver body={got_body} log={got_log} live={got_live}"
+            "watched session did not deliver log={got_log} live={got_live}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

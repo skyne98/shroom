@@ -742,6 +742,7 @@ async fn sync(
         );
     }
 
+    let with_view = !mem.on_demand;
     for key in mem.follow_keys.iter().cloned().collect::<Vec<_>>() {
         let cmd_seen =
             tokio::time::timeout(std::time::Duration::from_secs(1), mesh.cmd(&key).len())
@@ -756,6 +757,7 @@ async fn sync(
             &key,
             origin,
             cmd_seen,
+            with_view,
         );
     }
     for (key, (title, project)) in &mem.shares {
@@ -768,6 +770,7 @@ async fn sync(
                 key,
                 origin,
                 None,
+                with_view,
             );
         }
         let _ = mesh
@@ -809,6 +812,7 @@ async fn sync(
                             &key,
                             origin,
                             None,
+                            with_view,
                         );
                     }
                 }
@@ -839,6 +843,7 @@ async fn sync(
                             &announce.key,
                             origin,
                             None,
+                            with_view,
                         );
                     }
                 }
@@ -952,6 +957,7 @@ async fn sync(
                         &key,
                         origin,
                         cmd_seen,
+                        with_view,
                     );
                 }
                 if known_announces.get(&key) != Some(&(title.clone(), project.clone())) {
@@ -992,6 +998,7 @@ async fn sync(
                     &key,
                     origin,
                     cmd_seen,
+                    with_view,
                 );
             }
             Next::Ask(Ask::Unwatch(key)) => {
@@ -1288,6 +1295,8 @@ fn unfollow(
 
 /// Follow a session from zero: its transcript and its log, each folded, each
 /// marked done once the entries that existed when we subscribed are read.
+const TRIM_FROM: u64 = 16;
+
 fn follow(
     mesh: &Mesh,
     updates: &UnboundedSender<(String, Update)>,
@@ -1296,12 +1305,13 @@ fn follow(
     key: &str,
     origin: &str,
     initial_cmd_seen: Option<u64>,
+    with_view: bool,
 ) {
     if !followed.insert(key.to_string()) {
         return;
     }
     let mut handles = Vec::with_capacity(4);
-    {
+    if with_view {
         let mesh = mesh.clone();
         let updates = updates.clone();
         let key = key.to_string();
@@ -1374,12 +1384,17 @@ fn follow(
                 };
                 let mut records = Vec::new();
                 let mut seen = 0u64;
+                let mut last_rewrite: Option<u64> = None;
+                let mut trimmed_replay = !with_view;
                 if len == 0 {
                     let _ = updates.send((key.clone(), Update::Records(Vec::new(), true, None)));
                 }
                 loop {
                     while let Some((at, line)) = lines.recv().await {
                         if let Ok(record) = serde_json::from_str::<Record>(&line) {
+                            if matches!(record, Record::Rewrite { .. }) {
+                                last_rewrite = Some(at);
+                            }
                             apply_record(&mut records, record);
                         }
                         seen = at + 1;
@@ -1387,6 +1402,14 @@ fn follow(
                         // unfolded log on every entry turns N rewrites into O(N^2)
                         // heap queued in the unbounded channel.
                         if seen >= len {
+                            if !trimmed_replay {
+                                trimmed_replay = true;
+                                if let Some(rw) = last_rewrite.filter(|rw| *rw >= TRIM_FROM)
+                                    && stream.first().await.ok().is_some_and(|first| first < rw)
+                                {
+                                    let _ = stream.trim(rw).await;
+                                }
+                            }
                             let _ = updates.send((
                                 key.clone(),
                                 Update::Records(records.clone(), true, Some(at)),
@@ -1698,18 +1721,29 @@ async fn publish_text(
     if before == after {
         return Ok(None);
     }
+    let is_set;
     let op = match after.strip_prefix(before) {
-        Some(more) => View::Append {
-            text: more.to_string(),
-        },
-        None => View::Set {
-            text: after.to_string(),
-        },
+        Some(more) => {
+            is_set = false;
+            View::Append {
+                text: more.to_string(),
+            }
+        }
+        None => {
+            is_set = true;
+            View::Set {
+                text: after.to_string(),
+            }
+        }
     };
-    mesh.append_view(key, &op)
+    let idx = mesh
+        .append_view(key, &op)
         .await
-        .map(Some)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if is_set && idx >= TRIM_FROM {
+        let _ = mesh.view(key).trim(idx).await;
+    }
+    Ok(Some(idx))
 }
 
 /// Append a startup conversation snapshot conditionally, so two apps
@@ -1783,7 +1817,14 @@ async fn rewrite(mesh: &Mesh, key: &str, after: &[Record]) -> Result<Vec<u64>, S
     let rewrite = Record::Rewrite {
         records: after.to_vec(),
     };
-    mesh.append(key, &[rewrite])
+    let indices = mesh
+        .append(key, &[rewrite])
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(&idx) = indices.first()
+        && idx >= TRIM_FROM
+    {
+        let _ = mesh.log(key).trim(idx).await;
+    }
+    Ok(indices)
 }
