@@ -6,9 +6,9 @@
 mod agent;
 pub mod agents;
 pub mod compact;
-pub mod disk;
 pub mod git;
 mod provider;
+pub mod sqlite;
 pub mod store;
 pub mod transcript;
 mod workspace;
@@ -16,8 +16,10 @@ mod workspace;
 pub use agent::{Agent, IDLE_PROGRAMS, Inbox, JsTool, Run, Update, drain, js_mcp_tools};
 pub use agents::Agents;
 pub use compact::{Compactor, Summarizer};
-pub use disk::{AppStore, DiskStore, LocalStore, project_segment};
 pub use provider::{Provider, Shared as SharedProvider};
+pub use sqlite::{
+    AppStore, LocalStore, ProjectStore, SQL_DOCS, SqlResult, project_segment, sql_docs,
+};
 pub use store::{Directory, Slot, Store};
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::{Checkout, Git, Workspace};

@@ -47,9 +47,10 @@ edit(path, old, new, {all?})                 exact text replace; throws if old i
 ls(path='.') -> string[]                     sorted names, directories end with /
 sh(cmd, {cwd?, timeout?, input?}) -> {code, out, err}  bash -c; never throws on exit code; input: text for its
                                              stdin (else it has none);
-                                             out/err lose trailing whitespace, and past 10000 chars their middle
-                                             is cut (marked): not a byte-exact copy to write back
-console.log(...)                             add a line to the output
+                                             out/err lose only trailing whitespace (full output up to 16 MB;
+                                             past 16 MB the tail is dropped with a note on err)
+console.log(...)                             add a line to the output (returned at end)
+msg(...)                                     post a live status message into the execution log right now
 Every call starts immediately and runs concurrently: await only where you need the value.
 Calls you never await still finish before the program ends; their failures are reported.
 Each tool also takes one object, e.g. edit({path, old, new}) or sh({cmd, timeout}).
@@ -112,7 +113,7 @@ pub enum Report {
 /// What the model gets back, plus totals for the log.
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    /// Console lines + return value (or the error), truncated to MAX_OUTPUT.
+    /// Console lines + return value (or the error), returned in full.
     pub text: String,
     pub error: Option<String>,
     pub calls: usize,
@@ -604,7 +605,7 @@ async fn run_inner(
     let text = if out.trim().is_empty() && images.is_empty() {
         format!("ok · {calls} calls · no output (return or console.log what you need to see)")
     } else {
-        clip(&out, MAX_OUTPUT)
+        out
     };
     let left = env.dir();
     Outcome {
@@ -690,6 +691,7 @@ const __tool = (name) => (...args) => {
 };
 
 console.error = console.warn = console.info = console.debug = console.log;
+globalThis.msg = (...a) => __tool('msg')(a.map(__fmt).join(' '));
 // A returned value may hold calls that were never awaited: resolve them.
 const __settle = async (v, d = 0) => {
   if (v && typeof v.then === 'function') v = await v;
@@ -900,6 +902,26 @@ async fn call_tool(
     tools: Option<Arc<dyn Tools>>,
     host: Option<Arc<dyn Host>>,
 ) -> Value {
+    if name == "msg" {
+        let text = args.first().and_then(Value::as_str).unwrap_or_default();
+        if !text.trim().is_empty() {
+            let output = if text.contains('\n') {
+                text.to_string()
+            } else {
+                String::new()
+            };
+            let _ = env.log.send(Report::Call(Call {
+                id,
+                running: false,
+                verb: "msg".into(),
+                target: one_line(text),
+                info: String::new(),
+                ok: true,
+                output,
+            }));
+        }
+        return json!({ "value": null });
+    }
     let host = host.filter(|host| host.names().contains(&name));
     let target = match (&host, &tools) {
         (Some(host), _) => one_line(&host.target(name, &args)),
@@ -1596,7 +1618,7 @@ impl Job {
         ) {
             (Some(error), _) => format!(
                 "failed after {after}: {}",
-                clip(&one_line(error.as_str().unwrap_or_default()), 300)
+                short_line(&one_line(error.as_str().unwrap_or_default()), 300)
             ),
             (None, Some(0)) => format!("finished after {after} (exit 0)"),
             (None, Some(code)) => format!("exited with code {code} after {after}"),
@@ -1636,7 +1658,7 @@ impl Job {
         format!(
             "<job-notification>\n<id>{id}</id>\n<call>{call}</call>\n<status>waiting</status>\n<summary>Job {id} \"{call}\" seems to be waiting for input: nothing for {} after: {}</summary>\n</job-notification>\n{hint}",
             span(quiet),
-            clip(line, 300)
+            short_line(line, 300)
         )
     }
 
@@ -1709,8 +1731,8 @@ impl Job {
         let mut report = json!({
             "id": self.id,
             "status": self.status(),
-            "out": clip(out.trim_end(), MAX_OUTPUT),
-            "err": clip(err.trim_end(), MAX_OUTPUT),
+            "out": out.trim_end(),
+            "err": err.trim_end(),
         });
         if let Ok(state) = self.state.lock()
             && let JobState::Ended(answer, _) = &*state
@@ -3034,15 +3056,14 @@ async fn sh(env: &Env, cmd: &str, opts: Option<&Value>, live: &Live) -> Done {
     };
     let value = json!({
         "code": code,
-        "out": clip(out.trim_end(), MAX_OUTPUT),
-        "err": clip(err.trim_end(), MAX_OUTPUT),
+        "out": out.trim_end(),
+        "err": err.trim_end(),
     });
     // A failing command is still a successful call: the script decides.
     Ok((value, info))
 }
 
-/// Most bytes kept from one pipe: the model only ever sees MAX_OUTPUT of
-/// it, so the rest only costs memory.
+/// Most bytes kept from one pipe, bounding memory for runaway commands.
 const PIPE_CAP: usize = 16 << 20;
 
 /// Bytes read so far from a pipe, readable while the reader still runs, and
@@ -3465,6 +3486,21 @@ fn preview_text(text: &str) -> String {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Single-line snippet clipped to `max` characters with no multi-line header.
+fn short_line(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let keep = max / 2;
+    let head: String = text.chars().take(keep).collect();
+    let tail: String = {
+        let mut tail: Vec<char> = text.chars().rev().take(max - keep).collect();
+        tail.reverse();
+        tail.into_iter().collect()
+    };
+    format!("{head}…{tail}")
 }
 
 /// Keep head and tail of long output, Tura-style: the model sees how much
@@ -5101,5 +5137,79 @@ print(f"\r\nyou pressed {ch!r} tty={sys.stdin.isatty()}", flush=True)
         assert!(clipped.starts_with("Total output lines: 1"));
         assert!(clipped.ends_with("xxEND"));
         assert!(clipped.contains("43 characters truncated"));
+    }
+
+    #[test]
+    fn short_line_has_no_header() {
+        let text = format!("HEAD{}TAIL", "x".repeat(400));
+        let cut = short_line(&text, 40);
+        assert!(!cut.contains('\n'));
+        assert!(!cut.contains("Total output lines"));
+        assert!(cut.starts_with("HEAD") && cut.ends_with("TAIL"));
+        assert!(cut.contains('…'));
+        assert_eq!(short_line("short", 40), "short");
+    }
+
+    #[tokio::test]
+    async fn sh_and_run_return_full_output_past_max_output() {
+        let dir = std::env::temp_dir().join(format!("shroom-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            "const r = await sh(\"printf HEAD; printf 'x%.0s' {1..20000}; printf TAIL\"); return r.out;",
+            &dir,
+            Limits::default(),
+            log,
+        )
+        .await;
+        assert_eq!(outcome.error, None);
+        let expected = format!("HEAD{}TAIL", "x".repeat(20_000));
+        assert_eq!(outcome.text, expected);
+        assert!(!outcome.text.contains("Total output lines:"));
+        assert!(!outcome.text.contains("characters truncated"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn msg_emits_live_call_row_during_execution() {
+        let dir = std::env::temp_dir().join(format!("shroom-msg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut fut = std::pin::pin!(run(
+            "msg('step', 1); msg('line a\\nline b'); msg('   '); await sh('sleep 0.2'); return 'ok';",
+            &dir,
+            Limits::default(),
+            log,
+        ));
+        let mut seen = Vec::new();
+        let mut first_at = None;
+        let outcome = loop {
+            tokio::select! {
+                Some(report) = rx.recv() => {
+                    if let Report::Call(call) = report {
+                        if call.verb == "msg" {
+                            assert!(!call.running, "msg emits a finished row immediately");
+                            assert!(call.ok);
+                            first_at.get_or_insert_with(Instant::now);
+                            seen.push(call);
+                        }
+                    }
+                }
+                res = &mut fut => break res,
+            }
+        };
+        let done_at = Instant::now();
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.text, "ok");
+        assert_eq!(seen.len(), 2, "blank msg is skipped: {seen:?}");
+        assert!(
+            done_at.duration_since(first_at.unwrap()) >= Duration::from_millis(100),
+            "msg arrived live while sh was still running"
+        );
+        assert_eq!(seen[0].target, "step 1");
+        assert_eq!(seen[0].output, "");
+        assert_eq!(seen[1].target, "line a line b");
+        assert_eq!(seen[1].output, "line a\nline b");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,8 +20,8 @@ use shroom_harness::engine::agents::{
     DOCS as AGENT_DOCS, Event as AgentEvent, Info as AgentInfo, Spec, Status,
 };
 use shroom_harness::engine::{
-    Agent, Agents, AppStore, CancellationToken, Compactor, DiskStore, Inbox, LocalStore, Run, Slot,
-    Store, Summarizer, Update as AgentUpdate, git, transcript,
+    Agent, Agents, AppStore, CancellationToken, Compactor, Inbox, LocalStore, ProjectStore, Run,
+    Slot, Store, Summarizer, Update as AgentUpdate, git, project_segment, sql_docs, transcript,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -373,6 +373,8 @@ struct Job {
     /// The session's checkpoint folder and this prompt's mark: the files
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
+    /// Project id in the SQLite store (for `sessions.sql` docs and scoping).
+    project_id: String,
     /// Persistent HOME for this session's agy process (`agy/<project>/<doc>`),
     /// so restarts and idle evictions resume via `session/resume`.
     agy_home: PathBuf,
@@ -578,7 +580,7 @@ const MAX_AUTO_RUNS: usize = 1000;
 impl Worker {
     /// The agent runs on its own thread with its own tokio runtime, so neither
     /// client's event loop ever blocks on the network or a tool.
-    fn spawn(compactor: Arc<Compactor>, app: AppStore, images: PathBuf) -> Self {
+    fn spawn(compactor: Arc<Compactor>, local: LocalStore, app: AppStore, images: PathBuf) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (outbox, msgs) = mpsc::channel::<Msg>();
         let doc_jobs = DocJobs::default();
@@ -632,6 +634,7 @@ impl Worker {
                     inbox: steer,
                     catalog,
                     checkpoint: (marks, mark),
+                    project_id,
                     agy_home,
                     plugins,
                 } = job;
@@ -656,14 +659,20 @@ impl Worker {
                     }),
                     images: images.clone(),
                 };
-                let host = agents.host(scope.clone(), spec);
+                let agent_host = agents.host(scope.clone(), spec);
+                let sql_host = local.sql_host(&project_id, doc);
+                let sql_doc = sql_docs(&project_id, doc);
                 let (host, docs) = match plugins {
                     Some((tools, docs)) => (
-                        Arc::new(Hosts::new(vec![host, tools]))
+                        Arc::new(Hosts::new(vec![agent_host, sql_host, tools]))
                             as Arc<dyn shroom_harness::js::Host>,
-                        format!("{AGENT_DOCS}\n\n{docs}"),
+                        format!("{AGENT_DOCS}\n\n{sql_doc}\n\n{docs}"),
                     ),
-                    None => (host, AGENT_DOCS.to_string()),
+                    None => (
+                        Arc::new(Hosts::new(vec![agent_host, sql_host]))
+                            as Arc<dyn shroom_harness::js::Host>,
+                        format!("{AGENT_DOCS}\n\n{sql_doc}"),
+                    ),
                 };
                 // A subscription model (agy) calls the js tool over MCP. Its
                 // handler waits for this turn's agent, which is built from the
@@ -1756,7 +1765,7 @@ fn call_line(call: &shroom_harness::js::Call, started: std::time::Instant, outpu
         (false, false) => ("✗", call.info.clone()),
     };
     // Its output last: older bodies have no fifth field, and show none.
-    let output = if !output || call.running || call.output.is_empty() {
+    let output = if (!output && call.verb != "msg") || call.running || call.output.is_empty() {
         String::new()
     } else {
         format!("\t{}", crate::escape_output(&call.output))
@@ -2695,11 +2704,11 @@ pub(crate) enum Command {
 /// The client's document backend on the disk store: one atomic file per
 /// session document (`<doc>.doc`).
 struct Docs {
-    store: DiskStore,
+    store: ProjectStore,
 }
 
 impl Docs {
-    fn new(store: DiskStore) -> Self {
+    fn new(store: ProjectStore) -> Self {
         Self { store }
     }
 
@@ -3057,7 +3066,12 @@ impl Chat {
         let (prepare_tx, preparing) = mpsc::channel();
         let mut chat = Self {
             client,
-            worker: Worker::spawn(compactor.clone(), app.clone(), dir.join("images")),
+            worker: Worker::spawn(
+                compactor.clone(),
+                local.clone(),
+                app.clone(),
+                dir.join("images"),
+            ),
             compactor,
             context: HashMap::new(),
             steer: None,
@@ -6984,70 +6998,27 @@ impl Chat {
 
     /// Move session `doc` into project `target`: its document and its
     /// conversation, under its own id when that is free, else the next one
-    /// (ids are per project).
+    /// (ids are per project). Done in one atomic SQLite transaction.
     fn move_session(&mut self, doc: DocId, target: &std::path::Path) -> DocId {
-        // Queued saves and file work land before the copy reads them.
+        // Queued saves and file work land before the move reads them.
         self.client.flush();
-
         self.flush_writes();
-        let target_store = self.local.store(target);
         let current_store = self.local.store(&self.project);
-        let id = self.free_id(&target_store, doc);
-        if let Some(text) = current_store.read(doc, Slot::Document) {
-            // The document carries its id: a moved session says where it is.
-            let updated = match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(mut value) => {
-                    value["id"] = serde_json::json!(id);
-                    serde_json::to_string(&value).unwrap_or_else(|_| text.clone())
-                }
-                Err(_) => text.clone(),
-            };
-            let _ = target_store.write_checked(id, Slot::Document, &updated);
-            current_store.remove(doc, Slot::Document);
-        } else if let Some(text) = self
-            .document(doc)
-            .and_then(|d| serde_json::to_string(d).ok())
+        if current_store.read(doc, Slot::Document).is_none()
+            && let Some(text) = self
+                .document(doc)
+                .and_then(|d| serde_json::to_string(d).ok())
         {
-            let _ = target_store.write_checked(id, Slot::Document, &text);
+            let _ = current_store.write_checked(doc, Slot::Document, &text);
         }
-        if let Some(at) = current_store.used(doc) {
-            target_store.set_used(id, at);
-            current_store.remove_used(doc);
-        }
-        for slot in [Slot::Live, Slot::Log, Slot::Shared, Slot::Model] {
-            if let Some(text) = current_store.read(doc, slot) {
-                let _ = target_store.write_checked(id, slot, &text);
-                current_store.remove(doc, slot);
-            }
-        }
+        let id = self
+            .local
+            .move_session(&self.project, target, doc)
+            .unwrap_or(doc);
         if id != doc {
             self.rekey(doc, id);
         }
         id
-    }
-
-    /// `doc`'s id in `store`: its own when nothing there has it, else the
-    /// next id no session there uses.
-    fn free_id(&self, store: &DiskStore, doc: DocId) -> DocId {
-        let taken = |id: DocId| {
-            [
-                Slot::Document,
-                Slot::Live,
-                Slot::Log,
-                Slot::Shared,
-                Slot::Model,
-            ]
-            .into_iter()
-            .any(|slot| store.read(id, slot).is_some())
-        };
-        if !taken(doc) {
-            return doc;
-        }
-        let mut next = doc;
-        while taken(next) {
-            next += 1;
-        }
-        next
     }
 
     /// A session's id changed: everything kept for it follows, and messages
@@ -7675,6 +7646,7 @@ impl Chat {
             summarizers: self.summarizers(model),
             inbox: inbox.clone(),
             catalog: self.catalog.clone(),
+            project_id: project_segment(&self.project),
             checkpoint: (self.checkpoints(doc), mark),
             agy_home: self.agy_home(doc),
             plugins,

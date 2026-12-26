@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 tokio-util = "0.7"
 # Turn timestamps: local time, weekday and UTC offset for the model.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Local durable store (WAL + FTS5) and read-only session SQL queries.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "cache"] }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

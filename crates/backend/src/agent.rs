@@ -1817,6 +1817,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn long_sh_output_spills_exact_full_result_to_file() {
+        let dir = std::env::temp_dir().join(format!("shroom-sh-spill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = shroom_js::run(
+            "return (await sh(\"printf HEAD; printf 'x%.0s' {1..20000}; printf TAIL\")).out;",
+            &dir,
+            shroom_js::Limits::default(),
+            log,
+        )
+        .await;
+        assert_eq!(outcome.error, None);
+        let kept = spill(&outcome.text, &dir);
+        let path = kept
+            .split(" in ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        let expected = format!("HEAD{}TAIL", "x".repeat(20_000));
+        assert_eq!(saved, expected, "spill file holds exact full output");
+        assert!(!saved.contains("Total output lines:"));
+        assert!(!saved.contains("characters truncated"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn tool_call_shenanigans_are_accepted_or_explained() {
         let ok = |name: &str, args: Value| code_for(name, &args).map(|(code, _)| code);

@@ -1655,6 +1655,31 @@ fn program_laid(lines: &[Line], width: usize, live: bool, outputs: Option<(usize
         let target = fields.next().unwrap_or_default();
         let info = fields.next().unwrap_or_default();
         let output = crate::unescape_output(fields.next().unwrap_or_default());
+        if verb == "msg" {
+            let marker = vec![run("  MSG: ", ACCENT)];
+            let hang = vec![run("       ", TEXT)];
+            let text_paint = if pixels() { TEXT.sans() } else { TEXT };
+            let body = if output.is_empty() {
+                target
+            } else {
+                output.as_str()
+            };
+            for (index, line) in body.split('\n').enumerate() {
+                let first = if index == 0 {
+                    marker.clone()
+                } else {
+                    hang.clone()
+                };
+                rows.extend(wrap(
+                    first,
+                    hang.clone(),
+                    vec![run(line, text_paint)],
+                    width,
+                    None,
+                ));
+            }
+            continue;
+        }
         let key = match (outputs, at) {
             (Some((first, _)), Some(at)) if !running && !output.is_empty() => {
                 Some(first + first_call + at)
@@ -3093,5 +3118,43 @@ mod tests {
         let rows = wrap(Vec::new(), Vec::new(), mixed, 80, None);
         let texts: Vec<&str> = rows[0].iter().map(|run| run.text.as_str()).collect();
         assert_eq!(texts, ["plain ", "loud", " again"]);
+    }
+
+    #[test]
+    fn msg_row_renders_as_visible_message() {
+        let multi = crate::escape_output("first line\nsecond line");
+        let body = vec![
+            format!("{}Run it\t1 call · 0.2s", crate::PROGRAM),
+            format!("{}✓\tmsg\tBuilding now\t", crate::CALL),
+            format!("{}✓\tmsg\tfirst line second line\t\t{multi}", crate::CALL),
+        ];
+        let lines = crate::transcript(&body);
+        let program = lines
+            .iter()
+            .position(|line| line.role == Role::Program)
+            .unwrap();
+        let open = std::collections::HashMap::from([(program, true)]);
+        let fold = Fold {
+            open: Some(&open),
+            ..Fold::default()
+        };
+        let laid = transcript_rows(&body, 60, None, fold);
+        let rows = texts(&laid.rows);
+        assert!(
+            rows.iter().any(|r| r == "  │ MSG: Building now"),
+            "got: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r == "  │ MSG: first line"),
+            "got: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r == "  │      second line"),
+            "got: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.contains("✓ msg")),
+            "no checkmark/verb column: {rows:?}"
+        );
     }
 }

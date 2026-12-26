@@ -28,9 +28,6 @@ const CHILD_TURNS: usize = 16;
 /// `wait` gives up after this long by default (the program's own limit is
 /// 1 minute).
 const WAIT: Duration = Duration::from_secs(30);
-/// Report characters returned to the parent.
-const REPORT: usize = 8_000;
-
 /// For the parent's system prompt.
 pub const DOCS: &str = "Subagents (each one a separate model run with a fresh context that sees only its task):
 agents.spawn(task, {title, write?, isolation?, model?}) -> id  start one in the background; it outlives this program.
@@ -751,20 +748,12 @@ fn number(id: &str) -> u64 {
     id.trim_start_matches('a').parse().unwrap_or(0)
 }
 
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(max).collect();
-    format!("{head}\n…[report cut; agents.send(id, 'shorter please') asks again]")
-}
-
 fn public(info: &Info) -> Value {
     let mut value = json!({
         "id": info.id,
         "task": info.task,
         "status": info.status.label(),
-        "report": clip(&info.report, REPORT),
+        "report": info.report,
         "turns": info.turns,
         "cost": (info.cost * 10_000.0).round() / 10_000.0,
         "write": info.write,
