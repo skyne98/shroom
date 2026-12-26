@@ -361,6 +361,263 @@ fn send_osc(sequence: &str) {
     let _ = out.flush();
 }
 
+/// One contiguous linked segment on a screen row, ready for OSC 8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkSpan {
+    row: u16,
+    col: u16,
+    width: u16,
+    url: String,
+    id: u64,
+}
+
+/// Strip control characters so a URL can safely sit inside an OSC 8 sequence.
+fn clean_osc_url(url: &str) -> String {
+    url.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+/// Extract linked spans from the finished frame rows before `line()` consumes
+/// them. Wrapped fragments sharing an `Arc` get the same OSC 8 `id` so modern
+/// terminals highlight, open, and copy the whole multi-line link as one unit.
+fn collect_links(rows: &[Row]) -> Vec<LinkSpan> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use unicode_width::UnicodeWidthChar;
+
+    let mut ids: HashMap<usize, u64> = HashMap::new();
+    let mut next_id = 1u64;
+    let mut spans = Vec::new();
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut col = 0usize;
+        for run in row {
+            let width: usize = run.text.chars().map(|c| c.width().unwrap_or(0)).sum();
+            if let Some(arc) = &run.link
+                && width > 0
+            {
+                let url = clean_osc_url(arc);
+                if !url.is_empty() {
+                    let key = Arc::as_ptr(arc) as *const () as usize;
+                    let id = *ids.entry(key).or_insert_with(|| {
+                        let assigned = next_id;
+                        next_id += 1;
+                        assigned
+                    });
+                    spans.push(LinkSpan {
+                        row: row_idx as u16,
+                        col: col as u16,
+                        width: width as u16,
+                        url,
+                        id,
+                    });
+                }
+            }
+            col += width;
+        }
+    }
+    spans
+}
+
+fn push_sgr_color(out: &mut String, base: u8, color: Color) {
+    use std::fmt::Write;
+    match color {
+        Color::Reset => {
+            let _ = write!(out, ";{}", base + 9);
+        }
+        Color::Rgb(r, g, b) => {
+            let _ = write!(out, ";{};2;{r};{g};{b}", base + 8);
+        }
+        Color::Indexed(index) => {
+            let _ = write!(out, ";{};5;{index}", base + 8);
+        }
+        Color::Black => {
+            let _ = write!(out, ";{base}");
+        }
+        Color::Red => {
+            let _ = write!(out, ";{}", base + 1);
+        }
+        Color::Green => {
+            let _ = write!(out, ";{}", base + 2);
+        }
+        Color::Yellow => {
+            let _ = write!(out, ";{}", base + 3);
+        }
+        Color::Blue => {
+            let _ = write!(out, ";{}", base + 4);
+        }
+        Color::Magenta => {
+            let _ = write!(out, ";{}", base + 5);
+        }
+        Color::Cyan => {
+            let _ = write!(out, ";{}", base + 6);
+        }
+        Color::Gray => {
+            let _ = write!(out, ";{}", base + 7);
+        }
+        Color::DarkGray => {
+            let _ = write!(out, ";{}", base + 60);
+        }
+        Color::LightRed => {
+            let _ = write!(out, ";{}", base + 61);
+        }
+        Color::LightGreen => {
+            let _ = write!(out, ";{}", base + 62);
+        }
+        Color::LightYellow => {
+            let _ = write!(out, ";{}", base + 63);
+        }
+        Color::LightBlue => {
+            let _ = write!(out, ";{}", base + 64);
+        }
+        Color::LightMagenta => {
+            let _ = write!(out, ";{}", base + 65);
+        }
+        Color::LightCyan => {
+            let _ = write!(out, ";{}", base + 66);
+        }
+        Color::White => {
+            let _ = write!(out, ";{}", base + 67);
+        }
+    }
+}
+
+fn cell_sgr(cell: &ratatui::buffer::Cell) -> String {
+    let mut s = String::from("\x1b[0");
+    push_sgr_color(&mut s, 30, cell.fg);
+    push_sgr_color(&mut s, 40, cell.bg);
+    if cell.modifier.contains(Modifier::BOLD) {
+        s.push_str(";1");
+    }
+    if cell.modifier.contains(Modifier::DIM) {
+        s.push_str(";2");
+    }
+    if cell.modifier.contains(Modifier::ITALIC) {
+        s.push_str(";3");
+    }
+    if cell.modifier.contains(Modifier::UNDERLINED) {
+        s.push_str(";4");
+    }
+    if cell.modifier.contains(Modifier::CROSSED_OUT) {
+        s.push_str(";9");
+    }
+    s.push('m');
+    s
+}
+
+/// Build the ANSI/OSC 8 overlay that attaches hyperlinks to linked cells using
+/// the finished ratatui buffer (so colours, selection, and `fx.rs` stay exact)
+/// and erases hyperlinks from cells that dropped theirs since the last frame.
+fn osc8_overlay(
+    buf: &ratatui::buffer::Buffer,
+    area: Rect,
+    spans: &[LinkSpan],
+    masked: &[Rect],
+    prev: &std::collections::BTreeMap<(u16, u16), (u64, String)>,
+    caret: Option<(u16, u16)>,
+    tmux: bool,
+) -> (
+    String,
+    std::collections::BTreeMap<(u16, u16), (u64, String)>,
+) {
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+
+    let mut curr: BTreeMap<(u16, u16), (u64, String)> = BTreeMap::new();
+    for span in spans {
+        let y = area.y.saturating_add(span.row);
+        if y >= area.bottom() {
+            continue;
+        }
+        for offset in 0..span.width {
+            let x = area.x.saturating_add(span.col.saturating_add(offset));
+            if x >= area.right() {
+                break;
+            }
+            let pos = ratatui::layout::Position { x, y };
+            if masked.iter().any(|rect| rect.contains(pos)) {
+                continue;
+            }
+            let Some(cell) = buf.cell(pos) else {
+                continue;
+            };
+            if cell.symbol().is_empty() {
+                continue;
+            }
+            curr.insert((y, x), (span.id, span.url.clone()));
+        }
+    }
+    let stale: Vec<(u16, u16)> = prev
+        .iter()
+        .filter(|(pos, old)| curr.get(*pos) != Some(*old))
+        .map(|(pos, _)| *pos)
+        .filter(|(y, x)| *y < area.bottom() && *x < area.right() && !curr.contains_key(&(*y, *x)))
+        .collect();
+    if curr.is_empty() && stale.is_empty() {
+        return (String::new(), curr);
+    }
+
+    let mut out = String::new();
+    let close = tmux_wrap("\x1b]8;;\x1b\\", tmux);
+    // Erase hyperlinks on cells that no longer carry one (ratatui skips
+    // cells whose text and style are unchanged across frames).
+    let mut last_pos: Option<(u16, u16)> = None;
+    if !stale.is_empty() {
+        out.push_str(&close);
+        for (y, x) in stale {
+            let Some(cell) = buf.cell(ratatui::layout::Position { x, y }) else {
+                continue;
+            };
+            if cell.symbol().is_empty() {
+                continue;
+            }
+            if last_pos != Some((y, x)) {
+                let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+            }
+            out.push_str(&cell_sgr(cell));
+            out.push_str(cell.symbol());
+            last_pos = Some((y, x.saturating_add(1)));
+        }
+    }
+
+    // Paint linked cells grouped into contiguous same-link runs.
+    let mut active: Option<(u64, String)> = None;
+    last_pos = None;
+    for (&(y, x), (id, url)) in &curr {
+        let Some(cell) = buf.cell(ratatui::layout::Position { x, y }) else {
+            continue;
+        };
+        if cell.symbol().is_empty() {
+            continue;
+        }
+        let need_move = last_pos != Some((y, x));
+        let same_link = active
+            .as_ref()
+            .is_some_and(|(aid, aurl)| *aid == *id && aurl == url);
+        if need_move || !same_link {
+            if !same_link && active.is_some() {
+                out.push_str(&close);
+            }
+            if need_move {
+                let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+            }
+            if !same_link || need_move {
+                out.push_str(&tmux_wrap(&format!("\x1b]8;id={id};{url}\x1b\\"), tmux));
+            }
+            active = Some((*id, url.clone()));
+        }
+        out.push_str(&cell_sgr(cell));
+        out.push_str(cell.symbol());
+        last_pos = Some((y, x.saturating_add(1)));
+    }
+    if active.is_some() {
+        out.push_str(&close);
+    }
+    out.push_str("\x1b[0m");
+    if let Some((x, y)) = caret {
+        let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+    }
+    (out, curr)
+}
+
 /// A desktop notification through the terminal (OSC 777, or OSC 9 where
 /// that is the one understood), with a bell for terminals that only mark
 /// the tab.
@@ -694,6 +951,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     // The terminal size the last frame was drawn at, to spot a resize
     // that arrived without its event reaching the loop.
     let mut drawn_size = (0u16, 0u16);
+    // Cells that received OSC 8 hyperlinks on the previous frame, so stale
+    // links are cleared even when ratatui leaves the cell's text untouched.
+    let mut prev_links: std::collections::BTreeMap<(u16, u16), (u64, String)> = Default::default();
     let mut effects = fx::Effects::new(shroom_ui::motion::reduced_from_env());
     // Started by a binary that replaced its predecessor: come in the way it
     // went out.
@@ -765,6 +1025,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
             {
                 if drawn_size != (0, 0) {
                     let _ = terminal.clear();
+                    prev_links.clear();
                     if let Some(kitty) = pictures.as_mut() {
                         let _ = kitty.clear(&mut std::io::stdout());
                     }
@@ -772,6 +1033,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 drawn_size = size;
             }
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
+            let mut osc8 = String::new();
             terminal.draw(|frame| {
                 let area = frame.area();
                 let frame_t = std::time::Instant::now();
@@ -780,6 +1042,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 shown = screen.pictures.clone();
                 let busy = screen.busy.map(|row| row as u16);
                 let caret = caret_at(&screen.rows);
+                let links = collect_links(&screen.rows);
                 let lines: Vec<Line> = screen.rows.into_iter().map(line).collect();
                 let mut grid = Paragraph::new(lines);
                 if opaque {
@@ -787,18 +1050,22 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 }
                 frame.render_widget(grid, area);
                 drawn = Drawn::default();
+                let mut masked: Vec<Rect> = Vec::new();
                 for bar in &screen.bars {
                     draw_bar(frame.buffer_mut(), area, bar);
                     drawn.bars.push(bar_spot(area, bar));
                 }
                 if let Some(widget) = screen.widget {
-                    drawn.close = Some(draw_widget(frame, area, widget));
+                    let (rect, close) = draw_widget(frame, area, widget);
+                    masked.push(rect);
+                    drawn.close = Some(close);
                 }
                 let popup = screen.popup.map(|popup| {
                     let placed = draw_popup(frame, area, popup);
                     if let Some(bar) = &placed.bar {
                         drawn.bars.push(bar_spot(placed.inner, bar));
                     }
+                    masked.push(placed.rect);
                     drawn.popup = Some((placed.rect, placed.inner, placed.items));
                     (placed.rect, placed.caret)
                 });
@@ -813,19 +1080,47 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
                 // The terminal's own cursor sits where typing goes, so an
                 // input method opens there: the popup's field, once it has
                 // unfolded, else the prompt's caret.
-                match popup {
-                    Some((_, Some(at))) if !effects.opening() => frame.set_cursor_position(at),
-                    Some(_) => {}
+                let final_caret = match popup {
+                    Some((_, Some(at))) if !effects.opening() => {
+                        frame.set_cursor_position(at);
+                        Some(at)
+                    }
+                    Some(_) => None,
                     None => {
                         if let Some((row, col)) = caret
                             && row < area.height
                             && col < area.width
                         {
-                            frame.set_cursor_position((area.x + col, area.y + row));
+                            let at = (area.x + col, area.y + row);
+                            frame.set_cursor_position(at);
+                            Some(at)
+                        } else {
+                            None
                         }
                     }
-                }
+                };
+                let visible_links = if effects.covering() || leaving.is_some() {
+                    &[][..]
+                } else {
+                    &links
+                };
+                let (overlay, next_links) = osc8_overlay(
+                    frame.buffer_mut(),
+                    area,
+                    visible_links,
+                    &masked,
+                    &prev_links,
+                    final_caret,
+                    std::env::var_os("TMUX").is_some(),
+                );
+                osc8 = overlay;
+                prev_links = next_links;
             })?;
+            if !osc8.is_empty() {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(osc8.as_bytes());
+                let _ = out.flush();
+            }
             seg_render = draw_t.elapsed();
             let tail_t = std::time::Instant::now();
             if let Some(kitty) = pictures.as_mut() {
@@ -967,6 +1262,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, chat: &mut Chat) -> std::io::Res
     if let Some(sequence) = agent_status.clear() {
         send_osc(&sequence);
     }
+    send_osc("\x1b]8;;\x1b\\");
     // Pictures live outside the cell grid: take them down on the way out.
     if let Some(kitty) = pictures.as_mut() {
         let _ = kitty.clear(&mut std::io::stdout());
@@ -1005,7 +1301,11 @@ fn bar_spot(area: Rect, bar: &shroom_ui::layout::Bar) -> (usize, u16, std::ops::
 /// The corner card (usage): a bordered box pinned to the top right, over the
 /// rows, so the transcript keeps its full width. Returns where its close
 /// button (× on the top border) is.
-fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::Widget) -> Rect {
+fn draw_widget(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    widget: shroom_ui::chat::Widget,
+) -> (Rect, Rect) {
     let widest = widget
         .rows
         .iter()
@@ -1044,12 +1344,13 @@ fn draw_widget(frame: &mut ratatui::Frame, area: Rect, widget: shroom_ui::chat::
     frame.render_widget(Paragraph::new(rows), inner);
     // " × " ends one cell before the corner; the × is its middle, and a
     // click on either space beside it counts.
-    Rect {
+    let close = Rect {
         x: rect.right().saturating_sub(4),
         y: rect.y,
         width: 3,
         height: 1,
-    }
+    };
+    (rect, close)
 }
 
 /// A popup as drawn: its box, the inside, the item each inner row picks,
@@ -1366,5 +1667,60 @@ mod tests {
             KeyModifiers::NONE,
             KeyEventKind::Release,
         ))]));
+    }
+
+    #[test]
+    fn osc8_groups_wrapped_fragments_masks_popups_and_clears_stale() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let url: Arc<str> = Arc::from("https://example.com/long");
+        let paint = shroom_ui::layout::Paint::fg(0x7ab4f5);
+        let rows = vec![
+            vec![shroom_ui::layout::link_run(
+                "https://exam",
+                paint,
+                url.clone(),
+            )],
+            vec![shroom_ui::layout::link_run("ple.com/long", paint, url)],
+        ];
+        let spans = super::collect_links(&rows);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            spans[0].id, spans[1].id,
+            "wrapped pieces share one OSC 8 id"
+        );
+
+        let area = Rect::new(0, 0, 16, 4);
+        let mut buf = Buffer::empty(area);
+        buf.set_string(0, 0, "https://exam", super::style(paint));
+        buf.set_string(0, 1, "ple.com/long", super::style(paint));
+
+        let mask = [Rect::new(6, 0, 10, 1)];
+        let (out, state) = super::osc8_overlay(
+            &buf,
+            area,
+            &spans,
+            &mask,
+            &BTreeMap::new(),
+            Some((0, 3)),
+            false,
+        );
+        assert!(out.contains("\x1b]8;id=1;https://example.com/long\x1b\\"));
+        assert!(
+            out.ends_with("\x1b[4;1H"),
+            "restores cursor to caret: {out:?}"
+        );
+        assert!(!state.contains_key(&(0, 6)), "masked cell excluded");
+        assert!(state.contains_key(&(0, 0)));
+        assert!(state.contains_key(&(1, 0)));
+
+        // Next frame without links clears every previously linked cell.
+        let (cleared, next_state) = super::osc8_overlay(&buf, area, &[], &[], &state, None, false);
+        assert!(next_state.is_empty());
+        assert!(cleared.starts_with("\x1b]8;;\x1b\\"));
+        assert!(!cleared.contains("id=1"));
     }
 }

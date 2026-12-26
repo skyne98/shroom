@@ -43,6 +43,8 @@ pub struct Theme {
     /// Subagents: their rail, badge and marker, so delegated work never
     /// reads like the main answer.
     pub agent: u32,
+    /// Hyperlinks (underlined; readable on bg and surface).
+    pub link: u32,
 }
 
 pub const NIGHT: Theme = Theme {
@@ -57,6 +59,7 @@ pub const NIGHT: Theme = Theme {
     faint: 0x525252,
     muted: 0x8e8e8e,
     agent: 0xb48ef0,
+    link: 0x7ab4f5,
     // The accent at ~35% over the background, as zeron's selection.
     select: 0x2f4a36,
     error: 0xf07882,

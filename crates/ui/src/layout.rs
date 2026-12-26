@@ -7,6 +7,7 @@
 //! where they really end; tool rows, code and tables stay monospace.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::editor::Editor;
 use crate::highlight::Token;
@@ -189,13 +190,60 @@ pub enum Panel {
 pub struct Run {
     pub text: String,
     pub paint: Paint,
+    /// Target URL when this run is part of a hyperlink. Wrapped fragments
+    /// share the same `Arc` so terminals group them under one OSC 8 id.
+    pub link: Option<Arc<str>>,
 }
 
 pub fn run(text: impl Into<String>, paint: Paint) -> Run {
     Run {
         text: text.into(),
         paint,
+        link: None,
     }
+}
+
+pub fn link_run(text: impl Into<String>, paint: Paint, link: Arc<str>) -> Run {
+    Run {
+        text: text.into(),
+        paint,
+        link: Some(link),
+    }
+}
+
+/// Visual style of a linked run: underlined, and using the link colour for
+/// non-dim/non-code foregrounds so inline code and secondary `(url)` stay calm.
+fn link_paint(mut paint: Paint) -> Paint {
+    paint.underline = true;
+    if paint.fg != NIGHT.dim && paint.fg != NIGHT.code && paint.fg != NIGHT.muted {
+        paint.fg = NIGHT.link;
+    }
+    paint
+}
+
+/// Split plain text into runs, linking any bare `http://`, `https://`, or
+/// `file://` URLs. Shares the same `Arc<str>` across each URL so wrapping
+/// keeps all pieces bound together.
+pub fn linkify(text: &str, paint: Paint) -> Row {
+    let urls = markdown::find_urls(text);
+    if urls.is_empty() {
+        return vec![run(text, paint)];
+    }
+    let mut out = Vec::with_capacity(urls.len() * 2 + 1);
+    let mut at = 0;
+    let url_paint = link_paint(paint);
+    for range in urls {
+        if range.start > at {
+            out.push(run(&text[at..range.start], paint));
+        }
+        let url = &text[range.start..range.end];
+        out.push(link_run(url, url_paint, Arc::from(url)));
+        at = range.end;
+    }
+    if at < text.len() {
+        out.push(run(&text[at..], paint));
+    }
+    out
 }
 
 /// One screen line. Never wider than the width it was laid out for.
@@ -269,13 +317,25 @@ pub fn paint_cols(row: &mut Row, cols: Range<usize>, paint: Paint) {
         let (head, rest) = split_cells(&part.text, from);
         let (inside, tail) = split_cells(rest, to - from);
         if !head.is_empty() {
-            out.push(run(head.to_string(), part.paint));
+            out.push(Run {
+                text: head.to_string(),
+                paint: part.paint,
+                link: part.link.clone(),
+            });
         }
         if !inside.is_empty() {
-            out.push(run(inside.to_string(), paint));
+            out.push(Run {
+                text: inside.to_string(),
+                paint,
+                link: part.link.clone(),
+            });
         }
         if !tail.is_empty() {
-            out.push(run(tail.to_string(), part.paint));
+            out.push(Run {
+                text: tail.to_string(),
+                paint: part.paint,
+                link: part.link.clone(),
+            });
         }
     }
     *row = out;
@@ -448,14 +508,28 @@ pub fn cross(row: &mut Row, width: usize, on: bool, over: bool) {
 /// costs several times what the words do: a 77-column line of prose is fifteen
 /// runs where it needs one.
 fn push(row: &mut Row, text: &str, paint: Paint) {
+    push_link(row, text, paint, None);
+}
+
+fn push_link(row: &mut Row, text: &str, paint: Paint, link: Option<&Arc<str>>) {
+    let same_link = |a: Option<&Arc<str>>, b: Option<&Arc<str>>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    };
     if !text.is_empty()
         && let Some(last) = row.last_mut()
         && last.paint == paint
+        && same_link(last.link.as_ref(), link)
     {
         last.text.push_str(text);
         return;
     }
-    row.push(run(text, paint));
+    row.push(Run {
+        text: text.to_string(),
+        paint,
+        link: link.cloned(),
+    });
 }
 
 /// Word-wrap `body` to `width` cells. Row one starts with `first`, later rows
@@ -493,6 +567,7 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
     let mut at_space = false;
     for span in body {
         let paint = span.paint;
+        let link = span.link.as_ref();
         for word in span.text.split_inclusive(' ') {
             let mut rest = word;
             while !rest.is_empty() {
@@ -500,7 +575,7 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
                     // Trailing spaces may hang past the edge; clip them.
                     let fits = fit_prefix(rest, paint, width as f32 - col);
                     col += text_width(&fits, paint);
-                    push(&mut row, &fits, paint);
+                    push_link(&mut row, &fits, paint, link);
                     empty = false;
                     at_space = rest.ends_with(' ');
                     break;
@@ -526,7 +601,7 @@ pub fn wrap(first: Row, hang: Row, body: Row, width: usize, fill: Option<Paint>)
                 };
                 col += text_width(&piece, paint);
                 rest = &rest[piece.len()..];
-                push(&mut row, &piece, paint);
+                push_link(&mut row, &piece, paint, link);
                 empty = false;
                 at_space = false;
             }
@@ -876,7 +951,7 @@ fn lines_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold, liv
                 rows.extend(wrap(
                     Row::new(),
                     Row::new(),
-                    vec![run(text, BAND.sans())],
+                    linkify(text, BAND.sans()),
                     most,
                     None,
                 ));
@@ -907,7 +982,7 @@ fn lines_rows(parsed: &[Line], width: usize, copy: Option<&str>, fold: Fold, liv
                 laid.rows.extend(wrap(
                     vec![first],
                     vec![run("  ", BAND)],
-                    vec![run(text, BAND.sans())],
+                    linkify(text, BAND.sans()),
                     width,
                     Some(BAND),
                 ));
@@ -1123,7 +1198,7 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize, fold: Fol
                 rows.extend(wrap(
                     vec![indent(), gutter()],
                     vec![indent(), gutter()],
-                    vec![run(line.text.clone(), thought())],
+                    linkify(&line.text, thought()),
                     width,
                     None,
                 ));
@@ -1511,7 +1586,7 @@ fn thinking_rows(lines: &[Line], width: usize, show: bool, live: bool) -> Vec<Ro
                 tail.extend(wrap(
                     vec![run("  ", DIM)],
                     vec![run("  ", DIM)],
-                    vec![run(line.text.clone(), thought())],
+                    linkify(&line.text, thought()),
                     width,
                     None,
                 ));
@@ -1791,7 +1866,7 @@ fn output_rows(output: &str, ok: bool, open: bool, width: usize) -> Vec<Row> {
         let left = vec![lead()];
         if rest == 0 && gist.width() <= room {
             let mut row = left;
-            row.push(run(gist, paint));
+            row.extend(linkify(gist, paint));
             return vec![row];
         }
         let note = if rest == 0 {
@@ -1816,13 +1891,7 @@ fn output_rows(output: &str, ok: bool, open: bool, width: usize) -> Vec<Row> {
         } else {
             paint
         };
-        rows.extend(wrap(
-            first,
-            vec![hang()],
-            vec![run(*line, paint)],
-            width,
-            None,
-        ));
+        rows.extend(wrap(first, vec![hang()], linkify(line, paint), width, None));
     }
     rows
 }
@@ -2007,7 +2076,18 @@ fn styled_span(block: &markdown::Block, span: &markdown::Span, at: usize, bullet
             return run(span.text.replace('┼', "─"), Paint::fg(NIGHT.faint));
         }
     }
-    run(span.text.clone(), paint)
+    let link = span.url.as_deref().map(Arc::from);
+    if link.is_some() {
+        paint.underline = true;
+        if span.ink != Ink::Dim && span.ink != Ink::Code {
+            paint.fg = NIGHT.link;
+        }
+    }
+    Run {
+        text: span.text.clone(),
+        paint,
+        link,
+    }
 }
 
 /// Byte length of a leading `1. ` in a top-level bold paragraph.
@@ -2137,9 +2217,21 @@ pub fn answer_rows(text: &str, width: usize, copy: Option<&str>) -> Laid {
                 {
                     let mut number = ACCENT;
                     number.face = Face::Sans;
+                    let rest_link = span.url.as_deref().map(Arc::from);
+                    let mut rest_paint = ink(span.ink);
+                    if rest_link.is_some() {
+                        rest_paint.underline = true;
+                        if span.ink != Ink::Dim && span.ink != Ink::Code {
+                            rest_paint.fg = NIGHT.link;
+                        }
+                    }
                     return vec![
                         run(span.text[..cut].to_string(), number),
-                        run(span.text[cut..].to_string(), ink(span.ink)),
+                        Run {
+                            text: span.text[cut..].to_string(),
+                            paint: rest_paint,
+                            link: rest_link,
+                        },
                     ];
                 }
                 vec![styled_span(block, span, at, bullet)]
@@ -2568,7 +2660,11 @@ pub fn slice(row: &[Run], cols: Range<usize>) -> Row {
             && col >= cols.start
             && col < cols.end.max(cols.start + 1);
         if !text.is_empty() || mark {
-            out.push(run(text, part.paint));
+            out.push(Run {
+                text,
+                paint: part.paint,
+                link: part.link.clone(),
+            });
         }
     }
     out
@@ -3156,5 +3252,60 @@ mod tests {
             rows.iter().all(|r| !r.contains("✓ msg")),
             "no checkmark/verb column: {rows:?}"
         );
+    }
+
+    #[test]
+    fn wrapped_url_keeps_same_arc_and_soft_split() {
+        let url = "https://example.com/one/two/three/four/five/six/seven";
+        let laid = answer_rows(&format!("See {url} here"), 24, None);
+        let linked: Vec<&Run> = laid
+            .rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|run| run.link.as_deref() == Some(url))
+            .collect();
+        assert!(linked.len() >= 2, "expected wrapped URL: {:?}", laid.rows);
+        let first_arc = linked[0].link.as_ref().unwrap();
+        for run in &linked {
+            assert!(Arc::ptr_eq(run.link.as_ref().unwrap(), first_arc));
+            assert!(run.paint.underline);
+            assert_eq!(run.paint.fg, NIGHT.link);
+        }
+        assert_eq!(
+            linked.iter().map(|r| r.text.as_str()).collect::<String>(),
+            url
+        );
+        // Every row splitting the URL ends with SOFT_SPLIT so copying joins it seamlessly.
+        let url_rows: Vec<usize> = laid
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().any(|r| r.link.as_deref() == Some(url)))
+            .map(|(i, _)| i)
+            .collect();
+        for &row_idx in &url_rows[..url_rows.len() - 1] {
+            assert_eq!(soft_break(&laid.rows[row_idx]), Some(""));
+        }
+    }
+
+    #[test]
+    fn truncated_output_gist_does_not_linkify_clipped_url() {
+        let url = "https://example.com/very/long/url/that/gets/clipped/off";
+        let collapsed = output_rows(url, true, false, 24);
+        assert!(
+            collapsed
+                .iter()
+                .flat_map(|r| r.iter())
+                .all(|run| run.link.is_none()),
+            "clipped URL must not become a broken link"
+        );
+        let expanded = output_rows(url, true, true, 24);
+        let joined: String = expanded
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|run| run.link.as_deref() == Some(url))
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(joined, url);
     }
 }

@@ -3904,7 +3904,13 @@ impl Chat {
             let line = if starts(n) {
                 line.chars().skip(gutter).collect::<String>()
             } else {
-                line.trim_start().to_string()
+                // Wrapped lines inside blockquotes repeat `│ ` bars; drop them
+                // so a wrapped link or sentence copies cleanly as one line.
+                let mut rest = line.trim_start();
+                while let Some(after) = rest.strip_prefix("│ ") {
+                    rest = after;
+                }
+                rest.to_string()
             };
             text.push_str(&line);
             if n + 1 < rows.len() {
@@ -3919,6 +3925,25 @@ impl Chat {
     fn content_at(&self, row: usize) -> usize {
         let (start, pad) = self.shown_from;
         start + row.saturating_sub(pad)
+    }
+
+    /// Link URL under cell `col` of content row `index`, if any.
+    fn link_at(&self, index: usize, col: usize) -> Option<String> {
+        let row = self.content_row(index)?;
+        let mut at = 0usize;
+        for part in row {
+            let width: usize = part
+                .text
+                .chars()
+                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                .sum();
+            let end = at + width;
+            if col >= at && col < end {
+                return part.link.map(|url| url.to_string());
+            }
+            at = end;
+        }
+        None
     }
 
     /// Cells of the word around `col` in a content row.
@@ -4089,6 +4114,18 @@ impl Chat {
             }
             None if self.mode == Mode::Chat && row < self.viewport => {
                 let index = self.content_at(row);
+                if mods.ctrl
+                    && count == 1
+                    && let Some(url) = self.link_at(index, col)
+                {
+                    return Outcome::Open(url.into());
+                }
+                if count == 2
+                    && let Some(url) = self.link_at(index, col)
+                {
+                    self.picked = None;
+                    return self.copied(url);
+                }
                 self.picked = Some(match count {
                     1 if mods.shift => match self.picked {
                         Some((anchor, _)) => (anchor, (index, col)),
@@ -8798,7 +8835,32 @@ impl Chat {
             })
             .enumerate()
             .map(|(row, mut zones)| {
-                if zones.is_empty() && self.max_scroll > 0 && row < viewport {
+                if zones.is_empty() && row < viewport {
+                    if let Some(runs) = screen.get(row) {
+                        let mut at = 0usize;
+                        for part in runs {
+                            let width: usize = part
+                                .text
+                                .chars()
+                                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                                .sum();
+                            let end = at + width;
+                            if part.link.is_some() && width > 0 {
+                                match zones.last_mut() {
+                                    Some((prev, Cursor::Pointer)) if prev.end == at => {
+                                        prev.end = end;
+                                    }
+                                    _ => zones.push((at..end, Cursor::Pointer)),
+                                }
+                            }
+                            at = end;
+                        }
+                    }
+                }
+                if self.max_scroll > 0
+                    && row < viewport
+                    && !zones.iter().any(|(range, _)| range.end >= cols)
+                {
                     zones.push((cols - 1..cols, Cursor::Pointer));
                 }
                 zones
@@ -10215,6 +10277,92 @@ mod tests {
             matches!(outcome, super::Outcome::Copy(ref code) if code == "cargo test\ncargo fmt"),
             "{outcome:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn double_click_copies_full_wrapped_link_and_ctrl_click_opens() {
+        let url = "https://example.com/alpha/beta/gamma/delta/epsilon/zeta";
+        let body = format!(
+            "{}{}",
+            crate::user_turn("link?"),
+            super::serialize(&[super::Segment::Text(format!("Check {url}"))])
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let frame = chat.frame(32, 24);
+        let (row_idx, col_idx) = frame
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(r, row)| {
+                let mut col = 0usize;
+                for run in row {
+                    let w: usize = run
+                        .text
+                        .chars()
+                        .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                        .sum();
+                    if run.link.as_deref() == Some(url) && w > 0 {
+                        return Some((r, col));
+                    }
+                    col += w;
+                }
+                None
+            })
+            .expect("wrapped link on screen");
+        // Pointer cursor sits over the link.
+        assert!(
+            frame.cursors[row_idx]
+                .iter()
+                .any(|(range, c)| range.contains(&col_idx) && *c == super::Cursor::Pointer),
+            "cursors: {:?}",
+            frame.cursors[row_idx]
+        );
+        // Double-click copies the entire unbroken URL.
+        assert_eq!(
+            chat.click(row_idx, col_idx, 2, super::Mods::default()),
+            super::Outcome::Copy(url.to_string())
+        );
+        // Ctrl+click opens it.
+        assert_eq!(
+            chat.click(
+                row_idx,
+                col_idx,
+                1,
+                super::Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                }
+            ),
+            super::Outcome::Open(url.into())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picked_text_joins_wrapped_link_inside_blockquote_without_bars() {
+        let url = "https://example.com/one/two/three/four/five/six";
+        let body = format!(
+            "{}{}",
+            crate::user_turn("quote"),
+            super::serialize(&[super::Segment::Text(format!("> {url}"))])
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_mouse().with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+        let frame = chat.frame(26, 24);
+        let first_url_row = frame
+            .rows
+            .iter()
+            .position(|row| row.iter().any(|r| r.link.as_deref() == Some(url)))
+            .expect("url row");
+        // Triple-click selects the entire wrapped blockquote line.
+        chat.click(first_url_row, 4, 3, super::Mods::default());
+        let copied = chat.selected_text().expect("selected text");
+        assert!(copied.contains(url), "expected unbroken URL in {copied:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
