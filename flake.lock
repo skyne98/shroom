@@ -15,18 +15,6 @@
         "type": "github"
       }
     },
-    "mycelium": {
-      "flake": false,
-      "locked": {
-        "path": "../mycelium/crates",
-        "type": "path"
-      },
-      "original": {
-        "path": "../mycelium/crates",
-        "type": "path"
-      },
-      "parent": []
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1793110635,
@@ -46,7 +34,6 @@
     "root": {
       "inputs": {
         "crane": "crane",
-        "mycelium": "mycelium",
         "nixpkgs": "nixpkgs"
       }
     }
