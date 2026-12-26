@@ -2798,6 +2798,9 @@ pub struct Chat {
     /// Store writes queued or being written, per session: reading one
     /// session's record waits for its own writes, never for another's fsync.
     pending_writes: Arc<std::sync::Mutex<HashMap<DocId, usize>>>,
+    /// Last saved transcript prefix per session so appends serialize only new
+    /// messages (and fall back cleanly on compaction, rewind, or external edits).
+    saved_logs: std::sync::Mutex<HashMap<DocId, SavedLog>>,
     /// App-wide disk state (settings, keys, extensions, agents, limits).
     app: AppStore,
     /// When this app last wrote each session (at dispatch): the picker's
@@ -3109,6 +3112,7 @@ impl Chat {
             app: app.clone(),
             writes: std::sync::OnceLock::new(),
             pending_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            saved_logs: std::sync::Mutex::new(HashMap::new()),
             project,
             usage: Usage::default(),
             call_usage: Usage::default(),
@@ -4870,9 +4874,27 @@ impl Chat {
 
     /// Queues a store write, counting it against its session until the
     /// writer has landed it (see `flush_writes_for`).
+    /// When the backing store is already async (SQLite), writes bypass
+    /// `spawn_writer` so there is only one background writer thread.
     fn queue(&self, save: Save) {
+        if self.store.is_async() {
+            match save {
+                Save::Put(doc, slot, text) => self.store.write(doc, slot, &text),
+                Save::Remove(doc, slot) => self.store.remove(doc, slot),
+                Save::PutLog(doc, lines) => self.store.write_log(doc, &lines),
+                Save::RemoveLog(doc) => self.store.remove_log(doc),
+                Save::Flush(ack) => {
+                    self.store.flush();
+                    let _ = ack.send(());
+                }
+            }
+            return;
+        }
         let doc = match &save {
-            Save::Put(doc, ..) | Save::Remove(doc, _) => Some(*doc),
+            Save::Put(doc, ..)
+            | Save::Remove(doc, _)
+            | Save::PutLog(doc, _)
+            | Save::RemoveLog(doc) => Some(*doc),
             Save::Flush(_) => None,
         };
         if let Some(doc) = doc {
@@ -4901,6 +4923,10 @@ impl Chat {
     /// Waits for everything queued to land: quitting, or restarting into a
     /// new binary, must not lose the last checkpoint.
     fn flush_writes(&self) {
+        if self.store.is_async() {
+            self.store.flush();
+            return;
+        }
         let Some(writer) = self.writes.get() else {
             return;
         };
@@ -4914,6 +4940,11 @@ impl Chat {
     /// reading its last checkpoint must see it, without waiting behind
     /// another session's fsync on a busy disk.
     fn flush_writes_for(&self, doc: DocId) {
+        if self.store.is_async() {
+            // ProjectStore serves read-your-writes from its pending overlay
+            // (and waits automatically for pending appends in read_log).
+            return;
+        }
         {
             let pending = self
                 .pending_writes
@@ -4932,8 +4963,84 @@ impl Chat {
         }
     }
 
+    fn record_saved_log(&self, doc: DocId, saved: Option<SavedLog>) {
+        let mut logs = self.saved_logs.lock().unwrap_or_else(|e| e.into_inner());
+        match saved {
+            Some(entry) => {
+                logs.insert(doc, entry);
+            }
+            None => {
+                logs.remove(&doc);
+            }
+        }
+    }
+
+    fn saved_log_from_lines(lines: &[String]) -> Option<SavedLog> {
+        let first = lines.first()?;
+        let last = lines.last()?;
+        Some(SavedLog {
+            count: lines.len(),
+            first_line: first.clone(),
+            last_line: last.clone(),
+        })
+    }
+
+    /// Replace `doc`'s saved conversation completely (used on rewind and compaction).
+    fn replace_conversation(&self, doc: DocId, messages: &[Message]) {
+        if messages.is_empty() {
+            self.record_saved_log(doc, None);
+            self.queue(Save::RemoveLog(doc));
+            return;
+        }
+        let lines = transcript::record_lines(messages);
+        let saved = Self::saved_log_from_lines(&lines);
+        self.record_saved_log(doc, saved);
+        self.queue(Save::PutLog(doc, lines));
+    }
+
+    /// Save `doc`'s conversation, serializing only the newly appended tail when
+    /// the saved prefix matches and the store supports fast appends.
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
-        self.queue(Save::Put(doc, Slot::Log, transcript::write(messages)));
+        if messages.is_empty() {
+            self.record_saved_log(doc, None);
+            self.queue(Save::RemoveLog(doc));
+            return;
+        }
+        if self.store.is_async() {
+            let prev = self
+                .saved_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&doc)
+                .cloned();
+            if let Some(prev) = prev
+                && prev.count > 0
+                && messages.len() >= prev.count
+                && transcript::record_line(&messages[0]).as_deref()
+                    == Some(prev.first_line.as_str())
+                && transcript::record_line(&messages[prev.count - 1]).as_deref()
+                    == Some(prev.last_line.as_str())
+            {
+                if messages.len() == prev.count {
+                    return;
+                }
+                let tail = transcript::record_lines(&messages[prev.count..]);
+                if self.store.append_log(doc, prev.count, &tail) {
+                    if let Some(last_line) = tail.last() {
+                        self.record_saved_log(
+                            doc,
+                            Some(SavedLog {
+                                count: prev.count + tail.len(),
+                                first_line: prev.first_line,
+                                last_line: last_line.clone(),
+                            }),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        self.replace_conversation(doc, messages);
     }
 
     /// How full `doc`'s context window is, by the same estimate the
@@ -4960,7 +5067,7 @@ impl Chat {
             return;
         };
         self.show_context(doc, &messages);
-        self.queue(Save::Put(doc, Slot::Log, transcript::write(&messages)));
+        self.save_conversation(doc, &messages);
         let body = format!("{}\n{}", Owner::me().line(), serialize(&self.live));
         self.queue(Save::Put(doc, Slot::Live, body));
         self.conversations.insert(doc, messages);
@@ -4993,9 +5100,40 @@ impl Chat {
         // queued writes (it may still be on the writer's thread); another
         // session's pending save must not hold this read up.
         self.flush_writes_for(doc);
-        let text = self.store.read(doc, Slot::Log)?;
+        let text = self.store.read_log(doc)?;
+        let raw_lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         let records = transcript::parse(&text);
-        (!records.is_empty()).then(|| transcript::messages(&records))
+        if records.is_empty() {
+            return None;
+        }
+        let messages = transcript::messages(&records);
+        // Only seed the O(delta) append cursor when the log is plain 1:1 records
+        // (no skipped/unknown lines and no Rewrite/Seed snapshots).
+        let plain_1to1 = records.len() == raw_lines.len()
+            && records.len() == messages.len()
+            && !records.iter().any(|r| {
+                matches!(
+                    r,
+                    transcript::Record::Rewrite { .. } | transcript::Record::Seed { .. }
+                )
+            });
+        if plain_1to1 && let (Some(first), Some(last)) = (raw_lines.first(), raw_lines.last()) {
+            self.record_saved_log(
+                doc,
+                Some(SavedLog {
+                    count: messages.len(),
+                    first_line: (*first).to_string(),
+                    last_line: (*last).to_string(),
+                }),
+            );
+        } else {
+            self.record_saved_log(doc, None);
+        }
+        Some(messages)
     }
 
     /// Append to `doc` without leaving the session the user is looking at.
@@ -6251,7 +6389,7 @@ impl Chat {
             return;
         }
         self.show_context(doc, &messages);
-        self.save_conversation(doc, &messages);
+        self.replace_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
         let note = compaction_note(before, after, &by, trigger);
         let line = serialize(&[note]);
@@ -6907,7 +7045,7 @@ impl Chat {
                     messages
                 })
                 .unwrap_or_else(|| history(&self.client.view().transcript));
-            self.save_conversation(doc, &messages);
+            self.replace_conversation(doc, &messages);
             self.conversations.insert(doc, messages);
             self.failed = None;
             self.context.remove(&doc);
@@ -6954,7 +7092,8 @@ impl Chat {
         let _ = std::fs::remove_dir_all(self.agy_home(id));
         // Legacy cleanup: old file-backed subagents are removed too.
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
-        self.queue(Save::Remove(id, Slot::Log));
+        self.record_saved_log(id, None);
+        self.queue(Save::RemoveLog(id));
         self.queue(Save::Remove(id, Slot::Model));
         self.store.remove(id, Slot::Shared);
         self.store.remove_used(id);
@@ -9560,10 +9699,20 @@ impl Drop for Chat {
     }
 }
 
-/// One thing the store's writer thread does.
+/// Tracks the saved transcript prefix for O(delta) appends.
+#[derive(Clone)]
+struct SavedLog {
+    count: usize,
+    first_line: String,
+    last_line: String,
+}
+
+/// One thing the store's writer thread does (for synchronous `Store` impls).
 enum Save {
     Put(DocId, Slot, String),
     Remove(DocId, Slot),
+    PutLog(DocId, Vec<String>),
+    RemoveLog(DocId),
     /// Wait for everything queued before it to land, then say so.
     Flush(Sender<()>),
 }
@@ -9595,6 +9744,7 @@ fn spawn_writer(
                 }
             }
             let mut latest: HashMap<(DocId, Slot), Option<String>> = HashMap::new();
+            let mut latest_logs: HashMap<DocId, Option<Vec<String>>> = HashMap::new();
             let mut taken: HashMap<DocId, usize> = HashMap::new();
             for save in batch {
                 match save {
@@ -9606,6 +9756,14 @@ fn spawn_writer(
                         *taken.entry(doc).or_insert(0) += 1;
                         latest.insert((doc, slot), None);
                     }
+                    Save::PutLog(doc, lines) => {
+                        *taken.entry(doc).or_insert(0) += 1;
+                        latest_logs.insert(doc, Some(lines));
+                    }
+                    Save::RemoveLog(doc) => {
+                        *taken.entry(doc).or_insert(0) += 1;
+                        latest_logs.insert(doc, None);
+                    }
                     Save::Flush(_) => {}
                 };
             }
@@ -9613,6 +9771,12 @@ fn spawn_writer(
                 match text {
                     Some(text) => store.write(doc, slot, &text),
                     None => store.remove(doc, slot),
+                }
+            }
+            for (doc, lines) in latest_logs {
+                match lines {
+                    Some(lines) => store.write_log(doc, &lines),
+                    None => store.remove_log(doc),
                 }
             }
             // Landed: clear these before telling a waiter, so the waiter
@@ -11734,6 +11898,23 @@ mod motion_tests {
             }
             fn docs(&self, slot: super::Slot) -> Vec<super::DocId> {
                 self.inner.docs(slot)
+            }
+            fn read_log(&self, doc: super::DocId) -> Option<String> {
+                self.inner.read_log(doc)
+            }
+            fn write_log(&self, doc: super::DocId, lines: &[String]) {
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cv.wait(open).unwrap();
+                }
+                drop(open);
+                self.inner.write_log(doc, lines);
+            }
+            fn remove_log(&self, doc: super::DocId) {
+                self.inner.remove_log(doc);
+            }
+            fn log_docs(&self) -> Vec<super::DocId> {
+                self.inner.log_docs()
             }
         }
 
@@ -15080,8 +15261,8 @@ mod disk_storage {
         let doc = chat.viewed_doc();
         chat.append_to(doc, "a line of the session\n");
         // A saved conversation in the store, as a session that ran has.
-        let saved = transcript::write(&[shroom_harness::ai::Message::user("saved")]);
-        chat.store.write(doc, Slot::Log, &saved);
+        let saved = transcript::record_lines(&[shroom_harness::ai::Message::user("saved")]);
+        chat.store.write_log(doc, &saved);
         let work = temp("workdir");
         std::fs::create_dir_all(&work).unwrap();
         let real = std::fs::canonicalize(&work).unwrap();
@@ -15101,7 +15282,7 @@ mod disk_storage {
         );
         assert!(
             chat.store
-                .read(doc, Slot::Log)
+                .read_log(doc)
                 .is_some_and(|log| log.contains("saved")),
             "its conversation came along as log records"
         );

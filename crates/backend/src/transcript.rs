@@ -358,14 +358,28 @@ pub fn parse(text: &str) -> Vec<Record> {
         .collect()
 }
 
+/// Serialize a single message into one JSONL record line.
+pub fn record_line(message: &Message) -> Option<String> {
+    records(std::slice::from_ref(message))
+        .into_iter()
+        .next()
+        .and_then(|record| serde_json::to_string(&record).ok())
+}
+
+/// Serialize conversation messages into individual JSONL record lines.
+pub fn record_lines(messages: &[Message]) -> Vec<String> {
+    records(messages)
+        .into_iter()
+        .filter_map(|record| serde_json::to_string(&record).ok())
+        .collect()
+}
+
 /// The log's on-disk text: one JSON record per line.
 pub fn write(messages: &[Message]) -> String {
     let mut out = String::new();
-    for record in records(messages) {
-        if let Ok(line) = serde_json::to_string(&record) {
-            out.push_str(&line);
-            out.push('\n');
-        }
+    for line in record_lines(messages) {
+        out.push_str(&line);
+        out.push('\n');
     }
     out
 }
