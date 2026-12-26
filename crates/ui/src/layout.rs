@@ -637,9 +637,9 @@ pub struct Picture {
     pub col: usize,
     pub cols: usize,
     pub rows: usize,
-    /// A PNG of the image, in memory (from Mycelium/network state).
+    /// A PNG of the image, in memory.
     pub png: std::sync::Arc<Vec<u8>>,
-    /// Where the image lives (its content-addressed `mycelium://image/` path).
+    /// Where the image lives (its content-addressed `shroom://image/` path).
     pub path: std::path::PathBuf,
 }
 

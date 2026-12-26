@@ -168,9 +168,9 @@ impl Child {
 pub struct Agents {
     /// `dir/<scope>/<id>.json`; None = memory only.
     dir: Option<PathBuf>,
-    /// Mycelium-backed persistence: loads every saved JSON text for a scope.
+    /// Store-backed persistence: loads every saved JSON text for a scope.
     load_store: Option<Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>>,
-    /// Mycelium-backed persistence: saves one subagent's JSON text.
+    /// Store-backed persistence: saves one subagent's JSON text.
     save_store: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
     scopes: Mutex<HashMap<String, Vec<Arc<Child>>>>,
     events: Option<UnboundedSender<Event>>,
@@ -449,30 +449,30 @@ impl Agents {
         // lock then each child's state (as spawn does), so taking it under
         // state deadlocks on this child's own info().
         let siblings: Vec<Info> = self.children(scope).iter().map(|c| c.info()).collect();
-        let wake =
-            {
-                let mut state = child.state.lock().map_err(|_| "poisoned")?;
-                if let Ok(mut inbox) = child.inbox.lock() {
-                    inbox.push(message.to_string());
-                }
-                let wake = state.info.status != Status::Running;
-                if wake {
-                    if state.info.write {
-                        if let Some(writer) = siblings.iter().find(|i| {
-                            i.id != state.info.id && i.write && i.status == Status::Running
-                        }) {
-                            drain(&child.inbox);
-                            return Err(format!(
-                                "{} is changing files; one writer at a time",
-                                writer.id
-                            ));
-                        }
+        let wake = {
+            let mut state = child.state.lock().map_err(|_| "poisoned")?;
+            if let Ok(mut inbox) = child.inbox.lock() {
+                inbox.push(message.to_string());
+            }
+            let wake = state.info.status != Status::Running;
+            if wake {
+                if state.info.write {
+                    if let Some(writer) = siblings
+                        .iter()
+                        .find(|i| i.id != state.info.id && i.write && i.status == Status::Running)
+                    {
+                        drain(&child.inbox);
+                        return Err(format!(
+                            "{} is changing files; one writer at a time",
+                            writer.id
+                        ));
                     }
-                    state.info.status = Status::Running;
-                    state.cancel = CancellationToken::new();
                 }
-                wake
-            };
+                state.info.status = Status::Running;
+                state.cancel = CancellationToken::new();
+            }
+            wake
+        };
         if wake {
             child.bump();
             self.emit(Event::Changed {

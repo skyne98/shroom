@@ -130,9 +130,9 @@ pub struct Ext {
     /// The state of plugins that are not running (a build that did not load,
     /// or whose init failed), by file: the next build of it starts from it.
     stash: HashMap<PathBuf, Vec<u8>>,
-    /// Mycelium-backed plugins (id -> wasm bytes); None means a directory.
+    /// Store-backed plugins (id -> wasm bytes); None means a directory.
     memory: Option<HashMap<String, Vec<u8>>>,
-    /// Mycelium-backed saved states (id -> JSON bytes).
+    /// Store-backed saved states (id -> JSON bytes).
     memory_states: HashMap<String, Vec<u8>>,
     /// The skill catalog last handed to plugins, by the cwd it was
     /// scanned for and the roots' stamp: see Ext::catalog_for.
@@ -142,7 +142,7 @@ pub struct Ext {
         std::sync::Arc<Vec<skills::Skill>>,
     )>,
     skills_checked: Option<Instant>,
-    /// Where Mycelium-backed plugin state is written.
+    /// Where store-backed plugin state is written.
     state_sink: Option<Arc<dyn Fn(&str, &[u8]) + Send + Sync>>,
 }
 
@@ -178,7 +178,7 @@ impl Loaded {
         )
     }
 
-    /// Same from wasm bytes held in Mycelium state, keyed by plugin id.
+    /// Same from wasm bytes held in the store, keyed by plugin id.
     fn build_bytes(id: &str, bytes: &[u8], old: Option<&[u8]>) -> Option<Self> {
         let stamp = bytes_stamp(id, bytes);
         Self::instantiate(
@@ -320,7 +320,7 @@ impl Ext {
         Self::default()
     }
 
-    /// Plugins and their states held in Mycelium state: `entries` are
+    /// Plugins and their states held in the store: `entries` are
     /// (id, wasm bytes), `states` are (id, saved JSON).
     pub fn from_entries(entries: Vec<(String, Vec<u8>)>, states: Vec<(String, Vec<u8>)>) -> Self {
         let mut ext = Self::default();
@@ -332,12 +332,12 @@ impl Ext {
         ext
     }
 
-    /// Where state changes go when plugins are Mycelium-backed.
+    /// Where state changes go when plugins are store-backed.
     pub fn set_state_sink(&mut self, sink: Arc<dyn Fn(&str, &[u8]) + Send + Sync>) {
         self.state_sink = Some(sink);
     }
 
-    /// Replace the Mycelium-held wasm and saved states, reloading changes.
+    /// Replace the store-held wasm and saved states, reloading changes.
     pub fn sync_entries(
         &mut self,
         entries: Vec<(String, Vec<u8>)>,
@@ -491,7 +491,7 @@ impl Ext {
     }
 
     /// The state a plugin left behind: kept from a build that could not
-    /// start, else saved in Mycelium state or on disk.
+    /// start, else saved in the store or on disk.
     fn old_state(&mut self, path: &Path) -> Option<Vec<u8>> {
         if let Some(state) = self.stash.remove(path) {
             return Some(state);
@@ -967,7 +967,7 @@ impl Shared {
 
     /// The plugins, for one call (a poisoned lock still works: a panic in
     /// one call leaves the plugins as they were).
-    /// Swap in a freshly loaded Ext (Mycelium plugins changed remotely).
+    /// Swap in a freshly loaded Ext.
     pub fn replace(&self, next: Ext) {
         let mut inner = self.ext.lock().unwrap_or_else(|err| err.into_inner());
         *inner = next;

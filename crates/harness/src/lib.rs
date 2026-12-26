@@ -2,7 +2,7 @@
 //!
 //! Providers and their streams, the run loop, tool dispatch, compaction,
 //! subagents and the JavaScript sandbox — behind one crate, with no UI and no
-//! app inside it. Shroom is one app over this; a mycelium app that wants its
+//! app inside it. Shroom is one app over this; another app that wants its
 //! own agent can depend on exactly these three and never on shroom.
 //!
 //! The aliases keep each crate's own paths, so this is a boundary and not a

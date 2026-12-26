@@ -14,9 +14,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -460,8 +460,8 @@ fn run_daemon(key: &str, command: &str, timeout: Duration) -> Result<i32, String
     std::fs::create_dir_all(runtime_dir())
         .map_err(|e| format!("creating {}: {e}", runtime_dir().display()))?;
     let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)
-        .map_err(|e| format!("binding {}: {e}", sock.display()))?;
+    let listener =
+        UnixListener::bind(&sock).map_err(|e| format!("binding {}: {e}", sock.display()))?;
     let _ = std::fs::write(&pidfile, format!("{}\n", std::process::id()));
     let cleanup = |s: &mut Server| {
         s.shutdown();
@@ -515,12 +515,20 @@ fn run_daemon(key: &str, command: &str, timeout: Duration) -> Result<i32, String
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let _ = writeln!(writer, "{}", json!({"ok": false, "error": format!("bad request: {e}")}));
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({"ok": false, "error": format!("bad request: {e}")})
+                );
                 continue;
             }
         };
         if req.get("ping").and_then(Value::as_bool) == Some(true) {
-            let _ = writeln!(writer, "{}", json!({"ok": true, "status": "ready", "pid": std::process::id()}));
+            let _ = writeln!(
+                writer,
+                "{}",
+                json!({"ok": true, "status": "ready", "pid": std::process::id()})
+            );
             continue;
         }
         if req.get("shutdown").and_then(Value::as_bool) == Some(true) {
@@ -627,7 +635,15 @@ fn run() -> Result<i32, String> {
     let result = (|| -> Result<i32, String> {
         match cmd {
             Cmd::Tools => {
-                let res = do_request(cli.session, &mut server, &key, &command, "tools/list", json!({}), timeout)?;
+                let res = do_request(
+                    cli.session,
+                    &mut server,
+                    &key,
+                    &command,
+                    "tools/list",
+                    json!({}),
+                    timeout,
+                )?;
                 if cli.names {
                     if let Some(tools) = res.get("tools").and_then(Value::as_array) {
                         for t in tools {

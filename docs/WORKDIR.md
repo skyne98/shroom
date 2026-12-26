@@ -40,7 +40,7 @@ migrated to another checkout, or the session's focus moved to another repo.
 ## Names
 
 Sessions are named by a number per project (`<id>.doc`, `<id>.json`, `<id>.log`,
-and the rest of the slots in the project's Mycelium map), so the target project may
+and the rest of the slots in the project's disk store), so the target project may
 already have a session with the moved one's id. The moved
 session then takes the next free id and the app re-keys what it keeps per session
 (`Chat::rekey`), so a switch never overwrites anyone. The run that is still going

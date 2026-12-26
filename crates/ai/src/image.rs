@@ -58,15 +58,15 @@ pub fn set_memory_store() {
     );
 }
 
-/// Remember bytes under an image name (the part after `mycelium://image/`).
+/// Remember bytes under an image name (the part after `shroom://image/`).
 pub fn remember(name: &str, bytes: &[u8]) {
     if let Ok(mut memory) = MEMORY.lock() {
         memory.insert(name.to_string(), bytes.to_vec());
     }
 }
 
-/// Keep image bytes in the app's Mycelium state instead of files. `load`
-/// gets the content-addressed name (`<hash>.<ext>`), `save` writes it.
+/// Keep image bytes in the app's store instead of files. `load` gets the
+/// content-addressed name (`<hash>.<ext>`), `save` writes it.
 pub fn set_cloud_store(
     load: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
     save: impl Fn(&str, &[u8]) -> Result<(), String> + Send + Sync + 'static,
@@ -78,7 +78,8 @@ pub fn set_cloud_store(
 
 fn cloud_key(path: &Path) -> String {
     let text = path.to_string_lossy();
-    text.strip_prefix("mycelium://image/")
+    text.strip_prefix("shroom://image/")
+        .or_else(|| text.strip_prefix("mycelium://image/"))
         .map(str::to_string)
         .unwrap_or_else(|| {
             path.file_name()
@@ -87,7 +88,7 @@ fn cloud_key(path: &Path) -> String {
         })
 }
 
-/// Bytes of an image held in Mycelium state (or a legacy file).
+/// Bytes of an image held in the app store (or a legacy file).
 pub fn load_bytes(path: &Path) -> Option<Vec<u8>> {
     if let Ok(cloud) = CLOUD.read()
         && let Some((load, _)) = cloud.as_ref()
@@ -103,7 +104,7 @@ pub fn exists(path: &Path) -> bool {
 }
 
 /// A prepared image. Messages carry this (bytes inline, plus the
-/// content-addressed Mycelium path), never bytes only in a local file.
+/// content-addressed image path), never bytes only in a local file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     /// The prepared file in the image store: what is sent.
@@ -364,7 +365,7 @@ fn store_bytes(data: &[u8], mime: &str, store: &Path) -> Result<PathBuf, String>
         && let Some((_, save)) = cloud.as_ref()
     {
         save(&name, data)?;
-        return Ok(PathBuf::from(format!("mycelium://image/{name}")));
+        return Ok(PathBuf::from(format!("shroom://image/{name}")));
     }
     let path = store.join(name);
     if !path.exists() {

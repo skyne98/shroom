@@ -306,7 +306,7 @@ impl Catalog {
         self
     }
 
-    /// Like `with_local`, with the providers JSON held in memory/Mycelium.
+    /// Like `with_local`, with the providers JSON held in memory/disk store.
     pub fn with_local_bytes(self, bytes: Option<&[u8]>) -> Self {
         if let Some(local) = bytes.and_then(|bytes| Self::from_bytes(bytes).ok()) {
             self.write_entries().extend(local.entries().iter().cloned());

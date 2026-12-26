@@ -53,7 +53,7 @@ pub fn set_store(path: PathBuf) {
     }
 }
 
-/// Keep the login in the app's Mycelium state instead of a file.
+/// Keep the login in the app's disk store instead of a file.
 pub fn set_cloud_store(
     load: impl Fn() -> Option<String> + Send + Sync + 'static,
     save: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,

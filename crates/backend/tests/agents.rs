@@ -442,7 +442,10 @@ async fn waking_a_finished_writer_does_not_deadlock() {
         .spawn("s", "change a file", None, true, false, None, &spec)
         .unwrap();
     agents.stop("s", "a1").unwrap();
-    let done = agents.wait("s", "a1", Duration::from_secs(10)).await.unwrap();
+    let done = agents
+        .wait("s", "a1", Duration::from_secs(10))
+        .await
+        .unwrap();
     assert_ne!(done.status, Status::Running);
 
     let (a, s) = (agents.clone(), spec.clone());

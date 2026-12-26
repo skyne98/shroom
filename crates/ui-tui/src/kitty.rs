@@ -164,7 +164,7 @@ mod tests {
                 cols: 20,
                 rows: 8,
                 png: Arc::new(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec()),
-                path: std::path::PathBuf::from("mycelium://image/test.png"),
+                path: std::path::PathBuf::from("shroom://image/test.png"),
             },
             skip,
             visible: 8 - skip,

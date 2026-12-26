@@ -20,8 +20,8 @@ use shroom_harness::engine::agents::{
     DOCS as AGENT_DOCS, Event as AgentEvent, Info as AgentInfo, Spec, Status,
 };
 use shroom_harness::engine::{
-    Agent, Agents, CancellationToken, Compactor, Inbox, Run, Slot, Store, Summarizer,
-    Update as AgentUpdate, git, transcript,
+    Agent, Agents, AppStore, CancellationToken, Compactor, DiskStore, Inbox, LocalStore, Run, Slot,
+    Store, Summarizer, Update as AgentUpdate, git, transcript,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -349,12 +349,6 @@ struct Folding {
 
 /// Matches shown at once in the session picker.
 const PICKER_ROWS: usize = 8;
-/// How often a changing live run is streamed to other apps, and how often
-/// it says it is still alive while waiting on the model or a tool.
-const LIVE_SEND_EVERY: std::time::Duration = std::time::Duration::from_millis(80);
-const LIVE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
-/// A remote live tail whose heartbeats stopped this long ago is dropped.
-const REMOTE_LIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a passing notice stays: a done or a nudge, anything else.
 const NOTICE_SHORT: std::time::Duration = std::time::Duration::from_secs(3);
 const NOTICE_LONG: std::time::Duration = std::time::Duration::from_secs(8);
@@ -379,7 +373,7 @@ struct Job {
     /// The session's checkpoint folder and this prompt's mark: the files
     /// are snapshotted around the run (rewind).
     checkpoint: (PathBuf, git::Mark),
-    /// Persistent HOME for this session's agy process (`mycelium/agy/<project>/<doc>`),
+    /// Persistent HOME for this session's agy process (`agy/<project>/<doc>`),
     /// so restarts and idle evictions resume via `session/resume`.
     agy_home: PathBuf,
     /// What the plugins add to the `js` tool, with the docs that teach it.
@@ -584,7 +578,7 @@ const MAX_AUTO_RUNS: usize = 1000;
 impl Worker {
     /// The agent runs on its own thread with its own tokio runtime, so neither
     /// client's event loop ever blocks on the network or a tool.
-    fn spawn(compactor: Arc<Compactor>, app: shroom_mesh::AppStore, images: PathBuf) -> Self {
+    fn spawn(compactor: Arc<Compactor>, app: AppStore, images: PathBuf) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (outbox, msgs) = mpsc::channel::<Msg>();
         let doc_jobs = DocJobs::default();
@@ -739,10 +733,8 @@ impl Worker {
     }
 }
 
-/// Publish the models usable on this PC (with their thinking effort levels) so
-/// remote devices on the mesh (e.g. Vibro on a phone without local API keys)
-/// can show and select the exact PC model catalog and reasoning levels.
-fn publish_available_models(app: &shroom_mesh::AppStore, catalog: &Catalog) {
+/// Record the models usable on this PC (with their thinking effort levels).
+fn publish_available_models(app: &AppStore, catalog: &Catalog) {
     let list: Vec<serde_json::Value> = catalog
         .available()
         .into_iter()
@@ -770,11 +762,11 @@ fn publish_available_models(app: &shroom_mesh::AppStore, catalog: &Catalog) {
     }
 }
 
-/// models.dev list: Mycelium state at once, a fresh copy when it is stale.
-fn catalog_feed(app: shroom_mesh::AppStore) -> Receiver<Catalog> {
+/// models.dev list: disk store at once, a fresh copy when it is stale.
+fn catalog_feed(app: AppStore) -> Receiver<Catalog> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let with_extras = |catalog: Catalog, app: &shroom_mesh::AppStore| {
+        let with_extras = |catalog: Catalog, app: &AppStore| {
             let providers = app.get("providers");
             catalog
                 .with_local_bytes(providers.as_deref().map(str::as_bytes))
@@ -890,7 +882,7 @@ fn density_name(scale: i8) -> &'static str {
 }
 
 impl Settings {
-    fn load(app: &shroom_mesh::AppStore) -> Self {
+    fn load(app: &AppStore) -> Self {
         let saved = app
             .get("settings")
             .and_then(|text| serde_json::from_str::<Settings>(&text).ok());
@@ -907,8 +899,8 @@ impl Settings {
         })
     }
 
-    /// Writes to the app's Mycelium state; mesh sync publishes it.
-    fn save(&self, app: &shroom_mesh::AppStore) {
+    /// Writes to the app's disk store.
+    fn save(&self, app: &AppStore) {
         let Ok(text) = serde_json::to_string_pretty(self) else {
             return;
         };
@@ -1402,16 +1394,16 @@ fn percent_decode(text: &str) -> String {
 /// Title of the transcript row while compaction runs.
 const COMPACTING: &str = "compacting context…";
 
-/// API keys entered in the app live in Mycelium state (`keys` as a JSON
+/// API keys entered in the app live in the disk store (`keys` as a JSON
 /// object) and go into the environment, where every provider reads its key;
 /// a key already set in the environment wins.
-fn keys_map(app: &shroom_mesh::AppStore) -> HashMap<String, String> {
+fn keys_map(app: &AppStore) -> HashMap<String, String> {
     app.get("keys")
         .and_then(|text| serde_json::from_str::<HashMap<String, String>>(&text).ok())
         .unwrap_or_default()
 }
 
-fn load_keys(app: &shroom_mesh::AppStore) {
+fn load_keys(app: &AppStore) {
     for (name, value) in keys_map(app) {
         let set = std::env::var_os(&name).is_some_and(|old| !old.is_empty());
         if !name.is_empty() && !value.is_empty() && !set {
@@ -1422,8 +1414,8 @@ fn load_keys(app: &shroom_mesh::AppStore) {
     }
 }
 
-/// Keep `name=value` in Mycelium state and set it for this run.
-fn save_key(app: &shroom_mesh::AppStore, name: &str, value: &str) -> Result<(), String> {
+/// Keep `name=value` in the disk store and set it for this run.
+fn save_key(app: &AppStore, name: &str, value: &str) -> Result<(), String> {
     let mut keys = keys_map(app);
     keys.insert(name.to_string(), value.to_string());
     let text = serde_json::to_string(&keys).map_err(|err| err.to_string())?;
@@ -1434,11 +1426,11 @@ fn save_key(app: &shroom_mesh::AppStore, name: &str, value: &str) -> Result<(), 
     Ok(())
 }
 
-/// One-time import of legacy app files into Mycelium state, removing each
-/// old file only after its value is durably saved. Existing Mycelium values
+/// One-time import of legacy app files into the disk store, removing each
+/// old file only after its value is durably saved. Existing store values
 /// win. Legacy `images/` stay on disk (old transcripts point at them) and
 /// the old global `sessions/` logs are left alone: nothing reads them.
-fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
+fn migrate_app_files(app: &AppStore, dir: &std::path::Path) {
     let _ = std::fs::remove_file(dir.join("mesh.json"));
     let import_text = |file: &str, key: &str| {
         let path = dir.join(file);
@@ -1467,7 +1459,12 @@ fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
     }
     import_text("settings.json", "settings");
     import_text("limits.json", "limits");
-    import_text("providers.json", "providers");
+    // Keep providers.json on disk (Nix/home-manager may symlink it into the data dir).
+    if let Ok(text) = std::fs::read_to_string(dir.join("providers.json"))
+        && app.get("providers").is_none()
+    {
+        let _ = app.set_checked("providers", &text);
+    }
     import_text("models.json", "models");
     import_text("claude.json", "claude");
     for diagnostic in ["timing.log", "timing.log.1"] {
@@ -1518,7 +1515,7 @@ fn migrate_app_files(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
 /// write rewrote a whole-document snapshot (hundreds of MB). Put back any
 /// missing file under `images/`, drop those keys in one edit, and compact
 /// the map's history away.
-fn release_state_images(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
+fn release_state_images(app: &AppStore, dir: &std::path::Path) {
     let keys = app.keys_with_prefix("image/").unwrap_or_default();
     if keys.is_empty() {
         return;
@@ -1546,14 +1543,12 @@ fn release_state_images(app: &shroom_mesh::AppStore, dir: &std::path::Path) {
     if removable.is_empty() {
         return;
     }
-    if app.remove_many(&removable).is_ok() {
-        let _ = app.compact();
-    }
+    let _ = app.remove_many(&removable);
 }
 
 /// Import legacy file-backed subagents into app state, removing each file
 /// once its value is saved.
-fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
+fn migrate_agents(app: &AppStore, project: &std::path::Path) {
     let tag = project_tag(project);
     let agents = project.join("agents");
     let Ok(scopes) = std::fs::read_dir(&agents) else {
@@ -1592,18 +1587,26 @@ fn migrate_agents(app: &shroom_mesh::AppStore, project: &std::path::Path) {
     let _ = std::fs::remove_dir(&agents);
 }
 
-/// Build the extension host from Mycelium state (wasm under `ext/<id>.wasm`,
+/// Build the extension host from the disk store (wasm under `ext/<id>.wasm`,
 /// saved plugin state under `ext-state/<id>`), with saves going back there.
-fn ext_from_app(app: &shroom_mesh::AppStore) -> shroom_ext::Ext {
+fn ext_from_app(app: &AppStore) -> shroom_ext::Ext {
     use base64::Engine;
     let mut entries = Vec::new();
     let mut states = Vec::new();
     for key in app.keys_with_prefix("ext/").unwrap_or_default() {
         if let Some(name) = key.strip_prefix("ext/")
             && let Some(id) = name.strip_suffix(".wasm")
-            && let Some(text) = app.get(&key)
-            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text)
+            && let Some(raw) = app.get_bytes(&key)
         {
+            let bytes = if raw.starts_with(b"\0asm") {
+                raw
+            } else if let Ok(text) = std::str::from_utf8(&raw)
+                && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text)
+            {
+                decoded
+            } else {
+                raw
+            };
             entries.push((id.to_string(), bytes));
         }
     }
@@ -2689,176 +2692,20 @@ pub(crate) enum Command {
     Plugin(usize),
 }
 
-/// This app on the mesh: what it shares, and the thread that keeps it in
-/// step with the other apps.
-struct Sharing {
-    link: shroom_mesh::Link,
-    /// This device's name, the prefix of every session key it makes.
-    device: String,
-    /// The key each session has there, and back.
-    keys: HashMap<DocId, String>,
-    docs: HashMap<String, DocId>,
-}
-
-/// A long transcript is stored as chunks under `<id>.body.<n>`, with the
-/// small `.doc` record saying how many. A streaming answer then rewrites
-/// only its last chunk instead of the whole growing JSON document.
-const DOC_CHUNK: usize = 64 * 1024;
-/// Below this a document stays one JSON value, as before (and as older
-/// installs wrote it).
-const DOC_CHUNK_FROM: usize = 128 * 1024;
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredDoc {
-    id: DocId,
-    title: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    body_chunks: Option<usize>,
-}
-
-#[derive(Default)]
-struct SavedDoc {
-    chunked: bool,
-    hashes: Vec<u64>,
-}
-
-fn doc_hash(text: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in text.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-fn chunk_key(id: DocId, index: usize) -> String {
-    format!("{id}.body.{index}")
-}
-
-fn doc_chunks(body: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < body.len() {
-        let mut end = (start + DOC_CHUNK).min(body.len());
-        while end > start && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            break;
-        }
-        out.push(&body[start..end]);
-        start = end;
-    }
-    out
-}
-
-fn read_stored_doc(
-    store: &shroom_mesh::SessionStore,
-    id: DocId,
-) -> Result<Option<(shroom_core::Doc, SavedDoc)>, String> {
-    let Some(text) = store.read_checked(id, Slot::Document)? else {
-        return Ok(None);
-    };
-    let stored: StoredDoc = serde_json::from_str(&text).map_err(|err| err.to_string())?;
-    let mut doc = shroom_core::Doc {
-        id: stored.id,
-        title: stored.title,
-        body: stored.body,
-    };
-    let mut saved = SavedDoc::default();
-    if let Some(count) = stored.body_chunks {
-        doc.body.clear();
-        let mut hashes = Vec::with_capacity(count);
-        for index in 0..count {
-            let chunk = store
-                .read_key(&chunk_key(doc.id, index))
-                .unwrap_or_default();
-            hashes.push(doc_hash(&chunk));
-            doc.body.push_str(&chunk);
-        }
-        saved.chunked = true;
-        saved.hashes = hashes;
-    }
-    Ok(Some((doc, saved)))
-}
-
-fn remove_stored_doc(store: &shroom_mesh::SessionStore, id: DocId) -> Result<(), String> {
-    if let Ok(Some(text)) = store.read_checked(id, Slot::Document)
-        && let Ok(stored) = serde_json::from_str::<StoredDoc>(&text)
-        && let Some(count) = stored.body_chunks
-    {
-        for index in 0..count {
-            let _ = store.remove_key(&chunk_key(id, index));
-        }
-    }
-    store.remove_checked(id, Slot::Document)
-}
-
-/// The client's document backend on mycelium: one slot per session document.
+/// The client's document backend on the disk store: one atomic file per
+/// session document (`<doc>.doc`).
 struct Docs {
-    store: shroom_mesh::SessionStore,
-    saved: HashMap<DocId, SavedDoc>,
+    store: DiskStore,
 }
 
 impl Docs {
-    fn new(store: shroom_mesh::SessionStore) -> Self {
-        Self {
-            store,
-            saved: HashMap::new(),
-        }
+    fn new(store: DiskStore) -> Self {
+        Self { store }
     }
 
     fn save(&mut self, doc: &shroom_core::Doc) -> Result<(), String> {
-        let prev = self.saved.get(&doc.id);
-        if doc.body.len() < DOC_CHUNK_FROM {
-            let text = serde_json::to_string(doc).map_err(|err| err.to_string())?;
-            self.store.write_checked(doc.id, Slot::Document, &text)?;
-            if let Some(prev) = prev.filter(|prev| prev.chunked) {
-                for index in 0..prev.hashes.len() {
-                    let _ = self.store.remove_key(&chunk_key(doc.id, index));
-                }
-            }
-            self.saved.insert(
-                doc.id,
-                SavedDoc {
-                    chunked: false,
-                    hashes: Vec::new(),
-                },
-            );
-            return Ok(());
-        }
-        let chunks = doc_chunks(&doc.body);
-        let hashes: Vec<u64> = chunks.iter().map(|chunk| doc_hash(chunk)).collect();
-        let reusable = prev.filter(|prev| prev.chunked);
-        for (index, chunk) in chunks.iter().enumerate() {
-            let same = reusable.and_then(|prev| prev.hashes.get(index)) == Some(&hashes[index]);
-            if !same {
-                self.store.write_key(&chunk_key(doc.id, index), chunk)?;
-            }
-        }
-        if let Some(prev) = reusable {
-            for index in chunks.len()..prev.hashes.len() {
-                let _ = self.store.remove_key(&chunk_key(doc.id, index));
-            }
-        }
-        let stored = StoredDoc {
-            id: doc.id,
-            title: doc.title.clone(),
-            body: String::new(),
-            body_chunks: Some(chunks.len()),
-        };
-        let text = serde_json::to_string(&stored).map_err(|err| err.to_string())?;
-        self.store.write_checked(doc.id, Slot::Document, &text)?;
-        self.saved.insert(
-            doc.id,
-            SavedDoc {
-                chunked: true,
-                hashes,
-            },
-        );
-        Ok(())
+        let text = serde_json::to_string(doc).map_err(|err| err.to_string())?;
+        self.store.write_checked(doc.id, Slot::Document, &text)
     }
 }
 
@@ -2869,11 +2716,11 @@ impl shroom_client::Backend for Docs {
             Effect::Load => {
                 let mut docs = Vec::new();
                 for id in self.store.docs(Slot::Document) {
-                    match read_stored_doc(&self.store, id) {
-                        Ok(Some((doc, saved))) => {
-                            self.saved.insert(id, saved);
-                            docs.push(doc);
-                        }
+                    match self.store.read_checked(id, Slot::Document) {
+                        Ok(Some(text)) => match serde_json::from_str::<shroom_core::Doc>(&text) {
+                            Ok(doc) => docs.push(doc),
+                            Err(err) => eprintln!("shroom: skipping document {id}: {err}"),
+                        },
                         Ok(None) => {}
                         Err(err) => eprintln!("shroom: skipping document {id}: {err}"),
                     }
@@ -2885,13 +2732,10 @@ impl shroom_client::Backend for Docs {
                 Ok(()) => vec![Event::Saved(doc.id)],
                 Err(err) => vec![Event::Failed(err)],
             },
-            Effect::Drop(id) => {
-                self.saved.remove(&id);
-                match remove_stored_doc(&self.store, id) {
-                    Ok(()) => vec![Event::Dropped(id)],
-                    Err(err) => vec![Event::Failed(err)],
-                }
-            }
+            Effect::Drop(id) => match self.store.remove_checked(id, Slot::Document) {
+                Ok(()) => vec![Event::Dropped(id)],
+                Err(err) => vec![Event::Failed(err)],
+            },
         }
     }
 }
@@ -2928,43 +2772,25 @@ pub struct Chat {
     /// The answer in flight, and the session it belongs to.
     live: Vec<Segment>,
     live_doc: Option<DocId>,
-    /// Other apps' runs in flight, as they last streamed them (and when).
-    remote_live: HashMap<DocId, (String, std::time::Instant)>,
-    /// Bumped when `remote_live` changes, for the live layout cache.
-    remote_live_version: u64,
-    /// The last live snapshot this app published: session, version, when.
-    live_sent: Option<(DocId, u64, std::time::Instant)>,
     cancel: Option<CancellationToken>,
     /// The data directory: settings, keys, images, extensions.
     data_dir: PathBuf,
     /// This working directory's sessions, with their conversations,
     /// checkpoints and subagents (as in pi: sessions belong to a folder).
     project: PathBuf,
-    /// Where the conversations and the runs in flight are kept: mycelium
-    /// maps on the app's durable local node.
+    /// Where the conversations and the runs in flight are kept: atomic files
+    /// under `<data_dir>/store/projects/<project>/`.
     store: Arc<dyn Store>,
-    /// The durable local mycelium node every project store shares.
-    local: shroom_mesh::Local,
+    /// The durable local disk store every project store shares.
+    local: LocalStore,
     /// The store's writer thread, started on its first write (see
     /// [`spawn_writer`]).
     writes: std::sync::OnceLock<Sender<Save>>,
     /// Store writes queued or being written, per session: reading one
     /// session's record waits for its own writes, never for another's fsync.
     pending_writes: Arc<std::sync::Mutex<HashMap<DocId, usize>>>,
-    /// App-wide Mycelium state (settings, keys, extensions, images, model
-    /// picks per mesh key), replicated by the mesh link when configured.
-    app: shroom_mesh::AppStore,
-    /// The mesh, when this app shares its sessions with others: the same
-    /// session, open in another app, live.
-    mesh: Option<Sharing>,
-    /// Whether the mesh has been looked for (once).
-    mesh_tried: bool,
-    /// The real app opens itself as a Mycelium app on the tailnet; test
-    /// chats stay local unless they set their own mesh.
-    auto_mesh: bool,
-    /// A mesh location chosen by a test, standing in for tailnet discovery.
-    #[cfg(test)]
-    test_mesh: Option<shroom_mesh::Where>,
+    /// App-wide disk state (settings, keys, extensions, agents, limits).
+    app: AppStore,
     /// When this app last wrote each session (at dispatch): the picker's
     /// recency uses it until the async save lands and the file's own mtime
     /// catches up, so opening the list never waits for a fsync.
@@ -2972,17 +2798,6 @@ pub struct Chat {
     /// Exact conversations (with tool calls and results) since this start,
     /// per session; sessions not here are rebuilt from their stored text.
     conversations: HashMap<DocId, Vec<Message>>,
-    /// Model picks that arrived for a mesh session not materialized here yet.
-    pending_models: HashMap<String, String>,
-    /// Remote prompt IDs already accepted on this device (deduplication).
-    handled_remote_prompts: std::collections::HashSet<String>,
-    /// Remote prompts waiting for an in-flight turn on another session to end.
-    pending_remote_prompts:
-        std::collections::VecDeque<(DocId, String, Option<String>, Option<String>)>,
-    /// True while creating the local document for a session another device
-    /// announced, so the new document keeps that remote key instead of
-    /// minting and announcing a key of its own.
-    hearing_new: bool,
     /// Sessions that moved to another project under a new id (the target
     /// already had theirs), old id → new: messages from a run started
     /// before the move still name the old one.
@@ -3190,9 +3005,7 @@ impl Chat {
         let dir = shroom_harness::engine::Files::default_dir();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let project = dir.join("projects").join(project_key(&cwd));
-        let mut chat = Self::open_at(dir, project);
-        chat.auto_mesh = true;
-        chat
+        Self::open_at(dir, project)
     }
 
     /// [`Chat::open`] on another data directory, sessions kept in it (tests).
@@ -3209,24 +3022,12 @@ impl Chat {
     }
 
     fn open_at(dir: PathBuf, project: PathBuf) -> Self {
-        let local = shroom_mesh::Local::open(dir.join("mycelium"))
-            .expect("shroom: could not open the local mycelium store");
-        if local.local_get("device").is_none()
-            && let Ok(name) = std::fs::read_to_string(dir.join("device"))
-        {
-            let name = name.trim();
-            if !name.is_empty() {
-                let _ = local.local_set("device", name);
-            }
-            let _ = std::fs::remove_file(dir.join("device"));
-        }
+        let local = LocalStore::open(dir.join("store"))
+            .expect("shroom: could not open the local disk store");
         let app = local.app();
         release_state_images(&app, &dir);
         migrate_app_files(&app, &dir);
         migrate_agents(&app, &project);
-        if let Err(err) = shroom_mesh::migrate_project(&local, &project) {
-            eprintln!("shroom: could not migrate old session files: {err}");
-        }
         let ext = shroom_ext::Shared::new(ext_from_app(&app));
         let hooks: Box<dyn shroom_core::Hooks> = Box::new(ext.clone());
         let session_store = local.store(&project);
@@ -3277,23 +3078,11 @@ impl Chat {
             agent_live: HashMap::new(),
             live: Vec::new(),
             live_doc: None,
-            remote_live: HashMap::new(),
-            remote_live_version: 0,
-            live_sent: None,
             cancel: None,
             used_at: HashMap::new(),
             conversations: HashMap::new(),
-            pending_models: HashMap::new(),
-            handled_remote_prompts: std::collections::HashSet::new(),
-            pending_remote_prompts: std::collections::VecDeque::new(),
-            hearing_new: false,
             renamed: HashMap::new(),
             scope_docs: HashMap::new(),
-            mesh: None,
-            mesh_tried: false,
-            auto_mesh: false,
-            #[cfg(test)]
-            test_mesh: None,
             precompacted: HashMap::new(),
             account: None,
             account_read: None,
@@ -4435,8 +4224,6 @@ impl Chat {
     /// Drain agent output and catalog refreshes. True when the screen changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = self.expire_notice(std::time::Instant::now());
-        // What the other apps did to the sessions shared with them.
-        changed |= self.mesh_poll();
         // A preview finished: lay the transcript out again with it.
         if crate::thumbs::take_ready() {
             self.invalidate_layout();
@@ -4450,9 +4237,6 @@ impl Chat {
         while let Ok(catalog) = self.catalogs.try_recv() {
             self.catalog = catalog;
             publish_available_models(&self.app, &self.catalog);
-            if let Some(mesh) = self.mesh.as_ref() {
-                mesh.link.publish_state("available_models");
-            }
             changed = true;
         }
         if let Some(Ok(result)) = self.claude_done.as_ref().map(Receiver::try_recv) {
@@ -5000,7 +4784,6 @@ impl Chat {
         // call answered), so a continue picks up with full tool context.
         self.save_conversation(doc, &messages);
         self.conversations.insert(doc, messages);
-        self.mesh_meta(doc);
         if !late.is_empty() && !cancelled && self.client.app().selected().map(|d| d.id) == Some(doc)
         {
             // Whatever the user is typing now waits behind it.
@@ -5056,666 +4839,12 @@ impl Chat {
         }
     }
 
-    /// Start syncing with the mesh if this data directory asks for it. Never
-    /// blocks: the node, or the connection, is made on the sync thread, and
-    /// what is published before it is up waits there.
-    fn mesh_open(&mut self) {
-        if self.mesh.is_some() || self.mesh_tried {
-            return;
-        }
-        self.mesh_tried = true;
-        #[cfg(test)]
-        let test = self.test_mesh.take();
-        #[cfg(not(test))]
-        let test: Option<shroom_mesh::Where> = None;
-        let at = match test {
-            Some(at) => Some(at),
-            None if self.auto_mesh => Some(shroom_mesh::Where::Tailnet(
-                self.data_dir.join("mycelium").join("mesh"),
-            )),
-            None => None,
-        };
-        let Some(at) = at else {
-            return;
-        };
-        let device = self.local.device();
-        let project = self
-            .project
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("project")
-            .to_string();
-        // Sessions still waiting on the writer thread are not in the store
-        // yet, so include what the client has in memory as well.
-        let mut all_docs: std::collections::BTreeSet<DocId> =
-            self.client.app().docs().iter().map(|doc| doc.id).collect();
-        for slot in [
-            Slot::Document,
-            Slot::Live,
-            Slot::Log,
-            Slot::Model,
-            Slot::Shared,
-        ] {
-            all_docs.extend(self.store.docs(slot));
-        }
-        let mut keys = HashMap::new();
-        let mut docs = HashMap::new();
-        let mut initial = Vec::new();
-        for doc in all_docs {
-            let key = self
-                .store
-                .read(doc, Slot::Shared)
-                .map(|key| key.trim().to_string())
-                .filter(|key| !key.is_empty())
-                .unwrap_or_else(|| shroom_mesh::key_in(&device, &project, doc));
-            if self.store.read(doc, Slot::Shared).as_deref() != Some(key.as_str()) {
-                self.store.write(doc, Slot::Shared, &key);
-            }
-            keys.insert(doc, key.clone());
-            docs.insert(key.clone(), doc);
-            // Model pick: local wins; otherwise take the network's.
-            let model_key = format!("model:{key}");
-            if let Some(pick) = self.store.read(doc, Slot::Model) {
-                if self.app.get(&model_key).as_deref() != Some(pick.as_str()) {
-                    self.app.set(&model_key, &pick);
-                }
-            } else if let Some(pick) = self.app.get(&model_key) {
-                self.store.write(doc, Slot::Model, &pick);
-            }
-            let title = self
-                .document(doc)
-                .map(|document| document.title.clone())
-                .unwrap_or_default();
-            let body = self
-                .document(doc)
-                .map(|document| document.body.clone())
-                .filter(|body| !body.is_empty());
-            let records = self
-                .load_conversation(doc)
-                .map(|messages| transcript::records(&messages))
-                .filter(|records| !records.is_empty());
-            let meta = self.session_meta(doc, &title);
-            initial.push((key, title, body, records, meta));
-        }
-        let link =
-            shroom_mesh::Link::open_shared(at, docs.keys().cloned().collect(), self.app.clone());
-        self.mesh = Some(Sharing {
-            link,
-            device,
-            keys,
-            docs,
-        });
-        let project = self.project.display().to_string();
-        for (key, title, body, records, meta) in initial {
-            let Some(mesh) = self.mesh.as_ref() else {
-                break;
-            };
-            mesh.link.share(&key, &title, &project);
-            mesh.link.meta(&key, meta);
-            // Startup copies seed an empty stream, but never roll back one
-            // another app has already moved on.
-            if let Some(body) = body {
-                mesh.link.seed_body(&key, &body);
-            }
-            if let Some(records) = records {
-                mesh.link.seed_log(&key, &records);
-            }
-        }
-    }
-
-    /// Everything the mesh heard since the last frame, applied without
-    /// waiting. True when a session changed and the frame must be drawn
-    /// again.
-    fn mesh_poll(&mut self) -> bool {
-        self.mesh_open();
-        let mut changed = false;
-        let now = std::time::Instant::now();
-        let before = self.remote_live.len();
-        self.remote_live
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < REMOTE_LIVE_TIMEOUT);
-        if self.remote_live.len() != before {
-            self.remote_live_version = self.remote_live_version.wrapping_add(1);
-            changed = true;
-        }
-        let dirty = self.app.take_dirty();
-        if let Some(mesh) = self.mesh.as_ref() {
-            for key in dirty {
-                mesh.link.publish_state(&key);
-            }
-        }
-        while let Some(heard) = self.mesh.as_ref().and_then(|mesh| mesh.link.poll()) {
-            changed |= self.heard(heard);
-        }
-        self.mesh_live();
-        changed
-    }
-
-    /// One thing another app did to a shared session, in the terms this app
-    /// thinks in: a session, its transcript, its conversation.
-    fn heard(&mut self, heard: shroom_mesh::Heard) -> bool {
-        use shroom_mesh::Heard;
-        match heard {
-            Heard::Session { key, title, .. } => {
-                if let Some(doc) = self
-                    .mesh
-                    .as_ref()
-                    .and_then(|mesh| mesh.docs.get(&key).copied())
-                {
-                    // Renamed over there: take the name, without saying it
-                    // back (a rename is not published by the app).
-                    let renamed = self
-                        .document(doc)
-                        .is_some_and(|document| document.title != title && !title.is_empty());
-                    if renamed {
-                        self.dispatch(Action::RenameTo(doc, title));
-                    }
-                    return renamed;
-                }
-                // This device's own, deleted here since: not to come back.
-                let mine = self
-                    .mesh
-                    .as_ref()
-                    .is_some_and(|mesh| key.starts_with(&format!("{}.", mesh.device)));
-                if mine {
-                    return false;
-                }
-                // A session another device started: a document here too, so
-                // it reads, continues and can be answered in this app.
-                let before = self.client.app().selected().map(|document| document.id);
-                self.hearing_new = true;
-                self.dispatch(Action::New);
-                self.hearing_new = false;
-                let Some(doc) = self.client.app().selected().map(|document| document.id) else {
-                    return false;
-                };
-                self.dispatch(Action::Rename(title));
-                if let Some(before) = before {
-                    self.dispatch(Action::Select(before));
-                }
-                self.store.write(doc, Slot::Shared, &key);
-                if let Some(mesh) = self.mesh.as_mut() {
-                    mesh.keys.insert(doc, key.clone());
-                    mesh.docs.insert(key.clone(), doc);
-                }
-                if let Some(pick) = self.pending_models.remove(&key) {
-                    self.store.write(doc, Slot::Model, &pick);
-                    if self.client.app().selected().map(|d| d.id) == Some(doc) {
-                        self.restore_model(doc);
-                    }
-                }
-                true
-            }
-            Heard::Body { key, text } => {
-                let Some(doc) = self
-                    .mesh
-                    .as_ref()
-                    .and_then(|mesh| mesh.docs.get(&key).copied())
-                else {
-                    return false;
-                };
-                let Some(body) = self.document(doc).map(|document| document.body.clone()) else {
-                    return false;
-                };
-                if body == text {
-                    return false;
-                }
-                // What grew, appended; anything else is a rewind or a
-                // rewrite, and the whole transcript replaces this one.
-                match text.strip_prefix(&body) {
-                    Some(more) if !more.is_empty() => {
-                        self.dispatch(Action::AppendTo(doc, more.to_string()));
-                    }
-                    _ => {
-                        if !body.is_empty() {
-                            self.dispatch(Action::TruncateTo(doc, 0));
-                        }
-                        if !text.is_empty() {
-                            self.dispatch(Action::AppendTo(doc, text));
-                        }
-                    }
-                }
-                true
-            }
-            Heard::Log { key, records } => {
-                let Some(doc) = self
-                    .mesh
-                    .as_ref()
-                    .and_then(|mesh| mesh.docs.get(&key).copied())
-                else {
-                    return false;
-                };
-                // A turn running here owns the conversation until it saves
-                // it: the next change carries this one anyway.
-                if self.live_doc == Some(doc) {
-                    return false;
-                }
-                let messages = transcript::messages(&records);
-                let known = self
-                    .conversations
-                    .get(&doc)
-                    .cloned()
-                    .or_else(|| self.load_conversation(doc));
-                if known.as_ref() == Some(&messages) {
-                    return false;
-                }
-                self.queue(Save::Put(doc, Slot::Log, transcript::write(&messages)));
-                self.conversations.insert(doc, messages);
-                true
-            }
-            Heard::Live { key, text } => {
-                let Some(doc) = self
-                    .mesh
-                    .as_ref()
-                    .and_then(|mesh| mesh.docs.get(&key).copied())
-                else {
-                    return false;
-                };
-                // A run here owns the screen until it finishes; the other
-                // app's tail would be drawn under ours.
-                if self.live_doc == Some(doc) {
-                    return false;
-                }
-                if text.is_empty() {
-                    let had = self.remote_live.remove(&doc).is_some();
-                    if had {
-                        self.remote_live_version = self.remote_live_version.wrapping_add(1);
-                    }
-                    return had;
-                }
-                let changed = self
-                    .remote_live
-                    .get(&doc)
-                    .is_none_or(|(old, _)| old != &text);
-                if changed {
-                    self.remote_live_version = self.remote_live_version.wrapping_add(1);
-                }
-                self.remote_live
-                    .insert(doc, (text, std::time::Instant::now()));
-                changed
-            }
-            Heard::State { key, value } => self.heard_state(&key, value),
-            Heard::Prompt {
-                key,
-                id,
-                text,
-                model,
-                effort,
-            } => self.heard_remote_prompt(&key, id, text, model, effort),
-            Heard::Abort { key } => self.heard_remote_abort(&key),
-            Heard::Meta { .. } | Heard::Status { .. } => false,
-        }
-    }
-
-    /// Execute a prompt sent by another device (e.g. Vibro on a phone) for a
-    /// session owned by this PC, keeping tool execution and files local here.
-    fn heard_remote_prompt(
-        &mut self,
-        key: &str,
-        id: String,
-        text: String,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> bool {
-        let Some((doc, owner)) = self.mesh.as_ref().and_then(|mesh| {
-            mesh.docs
-                .get(key)
-                .copied()
-                .map(|d| (d, mesh.device.clone()))
-        }) else {
-            return false;
-        };
-        if shroom_mesh::session_owner(key) != Some(owner.as_str()) {
-            return false;
-        }
-        if !id.is_empty() && !self.handled_remote_prompts.insert(id) {
-            return false;
-        }
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            return false;
-        }
-        if self.clock.generating() {
-            if self.live_doc == Some(doc)
-                && let Some(inbox) = &self.steer
-            {
-                if let Ok(mut queue) = inbox.lock() {
-                    queue.push(text);
-                }
-                return true;
-            }
-            self.pending_remote_prompts
-                .push_back((doc, text, model, effort));
-            return true;
-        }
-        self.run_remote_prompt(doc, text, model, effort)
-    }
-
-    fn run_remote_prompt(
-        &mut self,
-        doc: DocId,
-        prompt: String,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> bool {
-        let mut messages = match self.conversations.get(&doc) {
-            Some(messages) => messages.clone(),
-            None => self.load_conversation(doc).unwrap_or_else(|| {
-                let lines: Vec<String> = self
-                    .document(doc)
-                    .map(|d| d.body.lines().map(str::to_string).collect())
-                    .unwrap_or_default();
-                history(&lines)
-            }),
-        };
-        self.take_precompacted(doc, &mut messages);
-        let turn = format!(
-            "{}{}",
-            crate::clock_line(std::time::SystemTime::now()),
-            crate::user_turn(&prompt)
-        );
-        let body_len = self.body_len(doc);
-        let mark = git::Mark::new(&prompt, body_len, messages.len());
-        messages.push(Message::user(prompt));
-        self.append_to(doc, &turn);
-        if let Some(document) = self.document(doc)
-            && is_default_title(&document.title)
-            && let Some(name) = first_prompt(&document.body)
-        {
-            self.dispatch(Action::RenameTo(doc, name));
-        }
-        let prev_model = self.settings.model.clone();
-        let prev_effort = self.settings.effort;
-        let selected_same = self.client.app().selected().map(|d| d.id) == Some(doc);
-        if let Some(m) = model.filter(|m| !m.is_empty() && self.catalog.find(m).is_some()) {
-            self.settings.model = m;
-        } else if !selected_same
-            && let Some(saved) = self.store.read(doc, Slot::Model)
-            && let Ok(pick) = serde_json::from_str::<serde_json::Value>(&saved)
-            && let Some(m) = pick.get("model").and_then(|v| v.as_str())
-        {
-            self.settings.model = m.to_string();
-        }
-        if let Some(eff) = effort.as_deref().and_then(Effort::parse) {
-            self.settings.effort = Some(eff);
-        }
-        self.failed = None;
-        let launched = self.launch(doc, messages, mark);
-        if !selected_same {
-            self.settings.model = prev_model;
-            self.settings.effort = prev_effort;
-        }
-        launched
-    }
-
-    fn heard_remote_abort(&mut self, key: &str) -> bool {
-        let Some((doc, owner)) = self.mesh.as_ref().and_then(|mesh| {
-            mesh.docs
-                .get(key)
-                .copied()
-                .map(|d| (d, mesh.device.clone()))
-        }) else {
-            return false;
-        };
-        if shroom_mesh::session_owner(key) != Some(owner.as_str()) {
-            return false;
-        }
-        if self.live_doc == Some(doc)
-            && let Some(cancel) = &self.cancel
-        {
-            cancel.cancel();
-            return true;
-        }
-        false
-    }
-
-    /// Another device changed app-wide state: apply it to the running app.
-    fn heard_state(&mut self, key: &str, value: Option<String>) -> bool {
-        if key == "settings" {
-            if let Some(text) = value
-                && let Ok(saved) = serde_json::from_str::<Settings>(&text)
-            {
-                self.settings = saved;
-                self.invalidate_layout();
-                return true;
-            }
-            return false;
-        }
-        if key == "keys" {
-            load_keys(&self.app);
-            return false;
-        }
-        if key == "limits" {
-            if let Some(text) = value
-                && let Ok(limits) = serde_json::from_str::<HashMap<String, u64>>(&text)
-            {
-                self.compactor.replace_limits(limits);
-            }
-            return false;
-        }
-        if let Some(name) = key.strip_prefix("image/") {
-            if let Some(bytes) = self.app.get_bytes(key) {
-                shroom_harness::ai::image::remember(name, &bytes);
-            }
-            self.invalidate_layout();
-            return true;
-        }
-        if key.starts_with("ext/") || key.starts_with("ext-state/") {
-            self.ext.replace(ext_from_app(&self.app));
-            return true;
-        }
-        if let Some(mesh_key) = key.strip_prefix("model:") {
-            let known = self
-                .mesh
-                .as_ref()
-                .and_then(|mesh| mesh.docs.get(mesh_key).copied());
-            let Some(doc) = known else {
-                match value {
-                    Some(text) => {
-                        self.pending_models.insert(mesh_key.to_string(), text);
-                    }
-                    None => {
-                        self.pending_models.remove(mesh_key);
-                    }
-                }
-                return false;
-            };
-            match value {
-                Some(text) => {
-                    self.store.write(doc, Slot::Model, &text);
-                    if self.client.app().selected().map(|d| d.id) == Some(doc) {
-                        self.restore_model(doc);
-                    }
-                    true
-                }
-                None => {
-                    self.store.remove(doc, Slot::Model);
-                    true
-                }
-            }
-        } else {
-            false
-        }
-    }
-
     /// This session's document, if it is in the list.
     fn document(&self, id: DocId) -> Option<&shroom_core::Doc> {
         self.client.app().docs().iter().find(|doc| doc.id == id)
     }
 
-    /// The key this session has on the mesh, sharing it now if it is new.
-    fn mesh_key(&mut self, doc: DocId) -> Option<String> {
-        if let Some(key) = self.mesh.as_ref()?.keys.get(&doc) {
-            return Some(key.clone());
-        }
-        let device = self.mesh.as_ref()?.device.clone();
-        let project = self
-            .project
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("project")
-            .to_string();
-        let key = shroom_mesh::key_in(&device, &project, doc);
-        let title = self
-            .document(doc)
-            .map(|document| document.title.clone())
-            .unwrap_or_default();
-        let project = self.project.display().to_string();
-        let body = self
-            .document(doc)
-            .map(|document| document.body.clone())
-            .filter(|body| !body.is_empty());
-        let records = self
-            .load_conversation(doc)
-            .map(|messages| transcript::records(&messages))
-            .filter(|records| !records.is_empty());
-        self.store.write(doc, Slot::Shared, &key);
-        let model_key = format!("model:{key}");
-        if let Some(pick) = self.store.read(doc, Slot::Model) {
-            if self.app.get(&model_key).as_deref() != Some(pick.as_str()) {
-                self.app.set(&model_key, &pick);
-            }
-        } else if let Some(pick) = self.app.get(&model_key) {
-            self.store.write(doc, Slot::Model, &pick);
-        }
-        let mesh = self.mesh.as_mut()?;
-        mesh.keys.insert(doc, key.clone());
-        mesh.docs.insert(key.clone(), doc);
-        mesh.link.share(&key, &title, &project);
-        // A session shared after it already has text gets that text now,
-        // unless the shared stream already moved past this startup copy.
-        if let Some(body) = body {
-            mesh.link.seed_body(&key, &body);
-        }
-        if let Some(records) = records {
-            mesh.link.seed_log(&key, &records);
-        }
-        Some(key)
-    }
-
-    /// Stream this app's live run to the other windows, coalesced while it
-    /// changes and heartbeated while it waits; clear it when the run ends.
-    fn mesh_live(&mut self) {
-        let now = std::time::Instant::now();
-        match self.live_doc {
-            Some(doc) => {
-                if let Some((old, _, _)) = self.live_sent
-                    && old != doc
-                {
-                    self.publish_live(old, "");
-                    self.live_sent = None;
-                }
-                let due = match &self.live_sent {
-                    Some((sent, version, at)) => {
-                        *sent == doc
-                            && ((*version != self.live_version && at.elapsed() >= LIVE_SEND_EVERY)
-                                || at.elapsed() >= LIVE_HEARTBEAT)
-                    }
-                    None => true,
-                };
-                if !due {
-                    return;
-                }
-                let text = serialize(&self.live);
-                if text.is_empty() && self.live_sent.is_none() {
-                    return;
-                }
-                if self.publish_live(doc, &text) {
-                    self.live_sent = Some((doc, self.live_version, now));
-                }
-            }
-            None => {
-                if let Some((doc, _, _)) = self.live_sent.take() {
-                    self.publish_live(doc, "");
-                }
-            }
-        }
-    }
-
-    fn publish_live(&mut self, doc: DocId, text: &str) -> bool {
-        let Some(key) = self.mesh_key(doc) else {
-            return false;
-        };
-        let Some(mesh) = self.mesh.as_ref() else {
-            return false;
-        };
-        mesh.link.live(&key, text);
-        true
-    }
-
-    /// Publish a session's transcript as it now reads. Called after every
-    /// local change; the sync thread appends only what the stream lacks.
-    fn mesh_body(&mut self, doc: DocId) {
-        if self.mesh.is_none() {
-            return;
-        }
-        let Some(key) = self.mesh_key(doc) else {
-            return;
-        };
-        let Some(body) = self.document(doc).map(|document| document.body.clone()) else {
-            return;
-        };
-        if let Some(mesh) = self.mesh.as_ref() {
-            mesh.link.body(&key, &body);
-        }
-    }
-
-    fn session_meta(&self, doc: DocId, title: &str) -> shroom_mesh::SessionMeta {
-        let updated_ms = self
-            .used_at
-            .get(&doc)
-            .copied()
-            .or_else(|| self.store.used(doc))
-            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
-        let model = self
-            .store
-            .read(doc, Slot::Model)
-            .and_then(|text| serde_json::from_str::<SessionModel>(&text).ok())
-            .map(|pick| pick.model);
-        shroom_mesh::SessionMeta {
-            title: title.to_string(),
-            project: self.project.display().to_string(),
-            updated_ms,
-            running: self.live_doc == Some(doc),
-            model,
-        }
-    }
-
-    fn mesh_meta(&self, doc: DocId) {
-        let Some(mesh) = self.mesh.as_ref() else {
-            return;
-        };
-        let Some(key) = mesh.keys.get(&doc) else {
-            return;
-        };
-        let title = self
-            .document(doc)
-            .map(|document| document.title.clone())
-            .unwrap_or_default();
-        mesh.link.meta(key, self.session_meta(doc, &title));
-    }
-
-    /// Say which session this is again: its title, and its project.
-    fn mesh_announce(&mut self, doc: DocId) {
-        let Some(key) = self
-            .mesh
-            .as_ref()
-            .and_then(|mesh| mesh.keys.get(&doc).cloned())
-        else {
-            return;
-        };
-        let title = self
-            .document(doc)
-            .map(|document| document.title.clone())
-            .unwrap_or_default();
-        let project = self.project.display().to_string();
-        if let Some(mesh) = self.mesh.as_ref() {
-            mesh.link.share(&key, &title, &project);
-        }
-    }
-
-    /// Save `doc`'s exact conversation, as the records `mycelium-agents`
-    /// writes too: one line per prompt, answer or tool result.
+    /// Save `doc`'s exact conversation as JSONL transcript records.
     /// The store's writer thread, started on the first write. Every store
     /// write is a `write_durably` (fsync, rename, directory fsync), and on
     /// the event loop those froze the window for as long as the disk took:
@@ -5791,13 +4920,6 @@ impl Chat {
 
     fn save_conversation(&self, doc: DocId, messages: &[Message]) {
         self.queue(Save::Put(doc, Slot::Log, transcript::write(messages)));
-        // Shared: the other apps read the same records. The sync thread
-        // appends what the log already has, or says what replaced it.
-        if let Some(mesh) = self.mesh.as_ref()
-            && let Some(key) = mesh.keys.get(&doc)
-        {
-            mesh.link.log(key, &transcript::records(messages));
-        }
     }
 
     /// How full `doc`'s context window is, by the same estimate the
@@ -6260,21 +5382,7 @@ impl Chat {
             }
             self.restore_model(doc);
         }
-        if let Some(doc) = after {
-            if changing {
-                self.mesh_body(doc);
-            }
-            if renaming {
-                self.mesh_announce(doc);
-            }
-            if fresh && !self.hearing_new {
-                let _ = self.mesh_key(doc);
-                self.mesh_announce(doc);
-            }
-            if changing || renaming || (fresh && !self.hearing_new) {
-                self.mesh_meta(doc);
-            }
-        }
+        let _ = (after, changing, renaming, fresh);
     }
 
     /// Save the picked model and thinking: as the default for new sessions,
@@ -6294,11 +5402,7 @@ impl Chat {
         let Ok(text) = serde_json::to_string(&pick) else {
             return;
         };
-        self.queue(Save::Put(doc, Slot::Model, text.clone()));
-        if let Some(key) = self.mesh.as_ref().and_then(|mesh| mesh.keys.get(&doc)) {
-            self.app.set(&format!("model:{key}"), &text);
-            self.mesh_meta(doc);
-        }
+        self.queue(Save::Put(doc, Slot::Model, text));
     }
 
     /// Switch to the model and thinking session `doc` last used, if it saved
@@ -7632,7 +6736,6 @@ impl Chat {
 
     fn agy_home(&self, doc: DocId) -> PathBuf {
         self.data_dir
-            .join("mycelium")
             .join("agy")
             .join(self.project_tag())
             .join(doc.to_string())
@@ -7641,7 +6744,6 @@ impl Chat {
     /// Where session `doc`'s rewind marks and file snapshots are kept.
     fn checkpoints(&self, doc: DocId) -> PathBuf {
         self.data_dir
-            .join("mycelium")
             .join("checkpoints")
             .join(self.project_tag())
             .join(doc.to_string())
@@ -7840,16 +6942,8 @@ impl Chat {
         let _ = std::fs::remove_dir_all(self.project.join("agents").join(id.to_string()));
         self.queue(Save::Remove(id, Slot::Log));
         self.queue(Save::Remove(id, Slot::Model));
-        // Unshared: the other apps keep their copy, this one asks for none.
         self.store.remove(id, Slot::Shared);
         self.store.remove_used(id);
-        if let Some(mesh) = self.mesh.as_mut()
-            && let Some(key) = mesh.keys.remove(&id)
-        {
-            self.app.remove(&format!("model:{key}"));
-            self.pending_models.remove(&key);
-            mesh.docs.remove(&key);
-        }
         self.dispatch(Action::Close(id));
         if self.client.app().selected().is_none() {
             self.dispatch(Action::New);
@@ -7872,17 +6966,11 @@ impl Chat {
             return;
         }
         let target = self.data_dir.join("projects").join(&key);
-        if let Err(err) = shroom_mesh::migrate_project(&self.local, &target) {
-            eprintln!("shroom: could not migrate target project files: {err}");
-        }
         let doc = self
             .live_doc
             .or_else(|| self.client.app().selected().map(|doc| doc.id));
         let moved = doc.map(|doc| self.move_session(doc, &target));
         self.project = target;
-        if let Err(err) = shroom_mesh::migrate_project(&self.local, &self.project) {
-            eprintln!("shroom: could not migrate project files: {err}");
-        }
         let session_store = self.local.store(&self.project);
         self.store = Arc::new(session_store.clone());
         self.client.rebind(Docs::new(session_store));
@@ -7902,19 +6990,10 @@ impl Chat {
         self.client.flush();
 
         self.flush_writes();
-        if let Err(err) = shroom_mesh::migrate_project(&self.local, &self.project) {
-            eprintln!("shroom: could not migrate old project files: {err}");
-        }
         let target_store = self.local.store(target);
         let current_store = self.local.store(&self.project);
         let id = self.free_id(&target_store, doc);
-        if let Ok(Some((mut moved_doc, _))) = read_stored_doc(&current_store, doc) {
-            moved_doc.id = id;
-            if let Ok(text) = serde_json::to_string(&moved_doc) {
-                let _ = target_store.write_checked(id, Slot::Document, &text);
-            }
-            let _ = remove_stored_doc(&current_store, doc);
-        } else if let Some(text) = current_store.read(doc, Slot::Document) {
+        if let Some(text) = current_store.read(doc, Slot::Document) {
             // The document carries its id: a moved session says where it is.
             let updated = match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(mut value) => {
@@ -7949,7 +7028,7 @@ impl Chat {
 
     /// `doc`'s id in `store`: its own when nothing there has it, else the
     /// next id no session there uses.
-    fn free_id(&self, store: &shroom_mesh::SessionStore, doc: DocId) -> DocId {
+    fn free_id(&self, store: &DiskStore, doc: DocId) -> DocId {
         let taken = |id: DocId| {
             [
                 Slot::Document,
@@ -8007,16 +7086,6 @@ impl Chat {
             && panel.as_ref().is_some_and(|(doc, _, _)| *doc == from)
         {
             *panel = None;
-        }
-        if let Some(mesh) = self.mesh.as_mut() {
-            if let Some(key) = mesh.keys.remove(&from) {
-                mesh.keys.insert(to, key);
-            }
-            for doc in mesh.docs.values_mut() {
-                if *doc == from {
-                    *doc = to;
-                }
-            }
         }
         for doc in self.scope_docs.values_mut() {
             if *doc == from {
@@ -8622,7 +7691,6 @@ impl Chat {
         self.usage = Usage::default();
         self.call_usage = Usage::default();
         self.clock.start();
-        self.mesh_meta(doc);
         true
     }
 
@@ -8699,12 +7767,6 @@ impl Chat {
                 return;
             }
             self.job_note(doc);
-        }
-        while !self.clock.generating() {
-            let Some((doc, prompt, model, effort)) = self.pending_remote_prompts.pop_front() else {
-                break;
-            };
-            self.run_remote_prompt(doc, prompt, model, effort);
         }
     }
 
@@ -9067,9 +8129,7 @@ impl Chat {
         let mut tail = Laid::default();
         let viewed = self.client.app().selected().map(|doc| doc.id);
         let answering = self.clock.running_secs().is_some() && viewed == self.live_doc;
-        let remote_viewing =
-            !answering && viewed.is_some_and(|doc| self.remote_live.contains_key(&doc));
-        if answering || remote_viewing {
+        if answering {
             // The answer in flight folds what is done and shows what is
             // happening now; ctrl+o shows all of it. A prompt typed while it
             // worked is a prompt band, as it will be once stored.
@@ -9086,16 +8146,12 @@ impl Chat {
             // runs, its elapsed second: no serialize-and-hash of the whole
             // run per frame. A remote tail has its own version and no local
             // ticking clock (its snapshots already carry the elapsed times).
-            let key = if answering {
-                let tick = if ticking(&self.live) {
-                    self.clock.running_secs().map_or(0, |secs| secs as u64)
-                } else {
-                    0
-                };
-                (true, self.live_version, view.transcript.len(), tick)
+            let tick = if ticking(&self.live) {
+                self.clock.running_secs().map_or(0, |secs| secs as u64)
             } else {
-                (false, self.remote_live_version, view.transcript.len(), 0)
+                0
             };
+            let key = (answering, self.live_version, view.transcript.len(), tick);
             tail = if self.folding.is_none()
                 && let Some((cached_key, cached_width, cached_fold, laid)) = &self.live_cache
                 && *cached_key == key
@@ -9104,14 +8160,7 @@ impl Chat {
             {
                 laid.clone()
             } else {
-                let text = if answering {
-                    serialize(&self.live)
-                } else {
-                    viewed
-                        .and_then(|doc| self.remote_live.get(&doc))
-                        .map(|(text, _)| text.clone())
-                        .unwrap_or_default()
-                };
+                let text = serialize(&self.live);
                 let laid = layout::live_rows(&text, width, copy, fold);
                 if self.folding.is_none() {
                     self.live_cache = Some((key, width, self.fold_version, laid.clone()));
@@ -10535,6 +9584,7 @@ impl Drop for Chat {
     /// Queued file work (log, settings, picks, deletions) lands too.
     fn drop(&mut self) {
         self.flush_writes();
+        self.local.flush();
     }
 }
 
@@ -10627,7 +9677,7 @@ mod tests {
         std::fs::write(dir.join("images/old.png"), b"png").unwrap();
         std::fs::write(dir.join("sessions/a.jsonl"), b"log").unwrap();
         std::fs::write(dir.join("settings.json"), b"{\"a\":1}").unwrap();
-        let local = shroom_mesh::Local::open(dir.join("mycelium")).unwrap();
+        let local = super::LocalStore::open(dir.join("store")).unwrap();
         let app = local.app();
         // An image that only exists in app state is put back before its key goes.
         app.set_bytes("image/only.png", b"bytes");
@@ -11803,7 +10853,7 @@ mod tests {
             "symbols explained"
         );
         chat.key(super::Key::Esc, super::Mods::default());
-        // ctrl+k: the key field, shown as dots, saved to Mycelium state.
+        // ctrl+k: the key field, shown as dots, saved to the disk store.
         let ctrl = super::Mods {
             ctrl: true,
             ..super::Mods::default()
@@ -14006,13 +13056,17 @@ mod key_tests {
         let (chat, dir) = chat();
         drop(chat);
         let (a, b) = (dir.join("projects/a"), dir.join("projects/b"));
-        std::fs::create_dir_all(&a).unwrap();
+        let local = super::LocalStore::open(dir.join("store")).unwrap();
         let body = serde_json::to_string(&crate::user_turn("only in a")).unwrap();
-        std::fs::write(
-            a.join("5.json"),
-            format!(r#"{{"id":5,"title":"alpha","body":{body}}}"#),
-        )
-        .unwrap();
+        local
+            .store(&a)
+            .write_checked(
+                5,
+                super::Slot::Document,
+                &format!(r#"{{"id":5,"title":"alpha","body":{body}}}"#),
+            )
+            .unwrap();
+        drop(local);
         let titles = |chat: &Chat| -> Vec<String> {
             chat.client
                 .app()
@@ -14394,14 +13448,14 @@ mod key_tests {
     #[test]
     fn a_list_opened_at_start_stays_open_and_shows_rows() {
         let (chat, dir) = chat();
-        drop(chat);
         for i in 1..=12 {
-            std::fs::write(
-                dir.join(format!("{i}.json")),
-                format!(r#"{{"id":{i},"title":"session {i}","body":"❯ hi\n"}}"#),
-            )
-            .unwrap();
+            chat.store.write(
+                i,
+                super::Slot::Document,
+                &format!(r#"{{"id":{i},"title":"session {i}","body":"❯ hi\n"}}"#),
+            );
         }
+        drop(chat);
         let mut chat = Chat::open_in(dir.clone()).with_reduced_motion(true);
         chat.open_picker();
         let frame = chat.frame(120, 30);
@@ -14701,21 +13755,22 @@ mod key_tests {
         let (chat, dir) = chat();
         drop(chat);
         let body = format!("{}● an answer\n", crate::user_turn("why is the build slow"));
-        std::fs::write(
-            dir.join("7.json"),
-            format!(
-                r#"{{"id":7,"title":"untitled-7","body":{}}}"#,
-                serde_json::to_string(&body).unwrap()
-            ),
-        )
-        .unwrap();
-        let three_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
-        std::fs::File::options()
-            .write(true)
-            .open(dir.join("7.json"))
-            .unwrap()
-            .set_modified(three_days)
+        let local = super::LocalStore::open(dir.join("store")).unwrap();
+        let store = local.store(&dir);
+        store
+            .write_checked(
+                7,
+                super::Slot::Document,
+                &format!(
+                    r#"{{"id":7,"title":"untitled-7","body":{}}}"#,
+                    serde_json::to_string(&body).unwrap()
+                ),
+            )
             .unwrap();
+        let three_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        super::Store::set_used(&store, 7, three_days);
+        drop(store);
+        drop(local);
         let mut chat = Chat::open_in(dir.clone());
         let doc = chat
             .client
@@ -15996,450 +15051,28 @@ mod editing_key_tests {
 }
 
 #[cfg(test)]
-mod mesh {
+mod disk_storage {
     use super::*;
-    use std::time::{Duration, Instant};
-
-    pub(super) fn free_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
-    /// Both apps' frames, over and over, until `done` or the wait runs out.
-    pub(super) fn settle(a: &mut Chat, b: &mut Chat, done: impl Fn(&Chat, &Chat) -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            a.poll();
-            b.poll();
-            if done(a, b) {
-                return true;
-            }
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    pub(super) fn titled(chat: &Chat, title: &str) -> Option<DocId> {
-        chat.client
-            .app()
-            .docs()
-            .iter()
-            .find(|doc| doc.title == title)
-            .map(|doc| doc.id)
-    }
-
-    fn body(chat: &Chat, doc: DocId) -> String {
-        chat.document(doc)
-            .map(|doc| doc.body.clone())
-            .unwrap_or_default()
-    }
-
-    /// Two apps, one node, one session: what one writes the other reads —
-    /// its transcript, its title, its conversation — and writes back.
-    #[test]
-    fn a_session_in_one_app_is_the_same_session_in_the_other() {
-        let root = std::env::temp_dir().join(format!("shroom-mesh-chat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (here, there) = (root.join("here"), root.join("there"));
-        std::fs::create_dir_all(&here).unwrap();
-        std::fs::create_dir_all(&there).unwrap();
-        // One serves, the other joins the same node; tests inject the
-        // loopback location in place of Tailscale discovery.
-        let port = free_port();
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let mut a = Chat::open_in(here.clone());
-        a.test_mesh = Some(shroom_mesh::Where::Serve(
-            addr,
-            here.join("mycelium").join("mesh"),
-        ));
-        let mut b = Chat::open_in(there.clone());
-        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
-        a.poll();
-        b.poll();
-
-        // What a writes, b first learns of as a session...
-        let doc = a.viewed_doc();
-        a.dispatch(Action::Rename("first session".into()));
-        a.dispatch(Action::Append("what is here?\n\n".into()));
-        assert!(
-            settle(&mut a, &mut b, |_, b| titled(b, "first session").is_some()),
-            "the session never arrived"
-        );
-        let shared = titled(&b, "first session").unwrap();
-        assert_ne!(shared, doc, "a document of its own, not a copy of ours");
-        assert!(
-            settle(&mut a, &mut b, |_, b| body(b, shared)
-                == "what is here?\n\n"),
-            "its transcript did not follow: {:?}",
-            body(&b, shared)
-        );
-
-        // ...then, word by word.
-        a.dispatch(Action::Append("an answer.\n\n".into()));
-        assert!(
-            settle(&mut a, &mut b, |_, b| body(b, shared)
-                == "what is here?\n\nan answer.\n\n"),
-            "an append did not follow: {:?}",
-            body(&b, shared)
-        );
-
-        // The conversation the model sees is the same on both sides.
-        let messages = vec![Message::user("what is here?")];
-        a.save_conversation(doc, &messages);
-        assert!(
-            settle(&mut a, &mut b, |_, b| b.load_conversation(shared).as_ref()
-                == Some(&messages)),
-            "the conversation did not follow: {:?}",
-            b.load_conversation(shared)
-        );
-
-        // And back the other way: b answers in the same session.
-        b.dispatch(Action::Select(shared));
-        b.dispatch(Action::Append("an answer from there.\n\n".into()));
-        assert!(
-            settle(&mut a, &mut b, |a, _| body(a, doc)
-                .ends_with("an answer from there.\n\n")),
-            "the answer did not come back: {:?}",
-            body(&a, doc)
-        );
-
-        // A rewind cuts both, not just the one that rewound.
-        b.dispatch(Action::Truncate(0));
-        assert!(
-            settle(&mut a, &mut b, |a, _| body(a, doc).is_empty()),
-            "a rewind did not reach the other app: {:?}",
-            body(&a, doc)
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
-    fn two_apps_resuming_the_same_session_stay_in_step() {
-        let root = std::env::temp_dir().join(format!("shroom-mesh-samedir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let port = free_port();
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let shared_doc;
-        {
-            let mut seed = Chat::open_in(root.clone());
-            let doc = seed.viewed_doc();
-            seed.dispatch(Action::Rename("shared session".into()));
-            seed.dispatch(Action::Append("what is here?\n\nan answer.\n\n".into()));
-            seed.poll();
-            seed.flush_writes_for(doc);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            shared_doc = doc;
-        }
-        // Both apps open the same session out of the same data directory:
-        // they have the same document and the same shared key.
-        let mut a = Chat::open_in(root.clone()).session(shared_doc);
-        a.test_mesh = Some(shroom_mesh::Where::Serve(
-            addr,
-            root.join("mycelium").join("mesh"),
-        ));
-        let mut b = Chat::open_in(root.clone()).session(shared_doc);
-        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
-        a.poll();
-        // A writes before B's startup body reaches the mesh: B's old copy
-        // must not roll A's new text back.
-        a.dispatch(Action::Append("hello from a\n\n".into()));
-        b.poll();
-        let expected = "what is here?\n\nan answer.\n\nhello from a\n\n";
-        assert!(
-            settle(&mut a, &mut b, |a, b| body(a, shared_doc) == expected
-                && body(b, shared_doc) == expected),
-            "startup copies did not converge: a={:?} b={:?}",
-            body(&a, shared_doc),
-            body(&b, shared_doc)
-        );
-        // And live text goes both ways afterwards.
-        b.dispatch(Action::Append("reply from b\n\n".into()));
-        assert!(
-            settle(&mut a, &mut b, |a, _| body(a, shared_doc)
-                .ends_with("reply from b\n\n")),
-            "reply from b did not reach a: {:?}",
-            body(&a, shared_doc)
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn two_apps_see_live_thinking_and_tool_calls_before_the_run_ends() {
-        let root = std::env::temp_dir().join(format!("shroom-mesh-live-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let port = free_port();
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let shared_doc;
-        {
-            let mut seed = Chat::open_in(root.clone());
-            let doc = seed.viewed_doc();
-            seed.dispatch(Action::Rename("live session".into()));
-            seed.dispatch(Action::Append("what is here?\n\n".into()));
-            seed.poll();
-            seed.flush_writes_for(doc);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            shared_doc = doc;
-        }
-        let mut a = Chat::open_in(root.clone()).session(shared_doc);
-        a.test_mesh = Some(shroom_mesh::Where::Serve(
-            addr,
-            root.join("mycelium").join("mesh"),
-        ));
-        let mut b = Chat::open_in(root.clone()).session(shared_doc);
-        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
-        a.poll();
-        b.poll();
-        // Make sure the session's key and the live subscription are in place.
-        a.dispatch(Action::Append("ready\n\n".into()));
-        assert!(
-            settle(&mut a, &mut b, |_, b| body(b, shared_doc)
-                .ends_with("ready\n\n")),
-            "session did not settle before the live test"
-        );
-
-        // A run is streaming: thinking first, then a running tool call.
-        a.live_doc = Some(shared_doc);
-        a.live = vec![
-            Segment::Thinking("looking at the files".into()),
-            Segment::Program {
-                title: "read config".into(),
-                calls: vec![(
-                    shroom_harness::js::Call {
-                        id: 7,
-                        running: true,
-                        verb: "read".into(),
-                        target: "Cargo.toml".into(),
-                        info: "running".into(),
-                        ok: false,
-                        output: String::new(),
-                    },
-                    std::time::Instant::now(),
-                )],
-                summary: None,
-            },
-        ];
-        a.live_version = a.live_version.wrapping_add(1);
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.remote_live.get(&shared_doc).is_some_and(|(text, _)| {
-                    text.contains("looking at the files")
-                        && text.contains("Cargo.toml")
-                        && text.contains("running")
-                })
-            }),
-            "live thinking/tool call did not reach the other window: {:?}",
-            b.remote_live.get(&shared_doc)
-        );
-
-        // More thinking arrives while the run is still in flight.
-        a.live[0] = Segment::Thinking("looking at the files\nnext line".into());
-        a.live_version = a.live_version.wrapping_add(1);
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.remote_live
-                    .get(&shared_doc)
-                    .is_some_and(|(text, _)| text.contains("next line"))
-            }),
-            "live thinking update did not stream: {:?}",
-            b.remote_live.get(&shared_doc)
-        );
-
-        // Ending the run clears the ephemeral tail on the other window.
-        a.live_doc = None;
-        a.live.clear();
-        a.live_version = a.live_version.wrapping_add(1);
-        assert!(
-            settle(&mut a, &mut b, |_, b| !b
-                .remote_live
-                .contains_key(&shared_doc)),
-            "live tail stayed after the run ended: {:?}",
-            b.remote_live.get(&shared_doc)
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-#[cfg(test)]
-mod workdir {
-    use super::mesh::{free_port, settle, titled};
-    use super::*;
-    use shroom_core::Hooks;
-
-    const DEMO_PLUGIN: &str = r#"
-(module
-  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
-  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
-  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
-  (memory 2)
-  (data (i32.const 1024) "[{\"name\":\"demo\",\"about\":\"Open a card\"}]\00")
-  (data (i32.const 2048) "{\"title\":\"demo\",\"lines\":[\"hello\"]}\00")
-  (func $say (param $from i32) (result i32)
-    (local $out i64) (local $i i32) (local $len i32)
-    (block $end
-      (loop $scan
-        (br_if $end (i32.eqz (i32.load8_u (i32.add (local.get $from) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $scan)))
-    (local.set $len (local.get $i))
-    (local.set $out (call $alloc (i64.extend_i32_u (local.get $len))))
-    (local.set $i (i32.const 0))
-    (block $copied
-      (loop $copy
-        (br_if $copied (i32.ge_u (local.get $i) (local.get $len)))
-        (call $store_u8
-          (i64.add (local.get $out) (i64.extend_i32_u (local.get $i)))
-          (i32.load8_u (i32.add (local.get $from) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $copy)))
-    (call $output_set (local.get $out) (i64.extend_i32_u (local.get $len)))
-    (i32.const 0))
-  (func (export "shroom_commands") (result i32) (call $say (i32.const 1024)))
-  (func (export "shroom_command") (result i32) (call $say (i32.const 2048)))
-)
-"#;
-
-    /// Everything the app keeps is shared over the mesh: settings, keys,
-    /// every session, each session's model pick, plugin wasm and images.
-    #[test]
-    fn app_state_extensions_and_all_sessions_follow_the_mesh() {
-        let root = std::env::temp_dir().join(format!("shroom-mesh-state-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (here, there) = (root.join("here"), root.join("there"));
-        std::fs::create_dir_all(&here).unwrap();
-        std::fs::create_dir_all(&there).unwrap();
-        let port = free_port();
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let mut a = Chat::open_in(here.clone());
-        a.test_mesh = Some(shroom_mesh::Where::Serve(
-            addr,
-            here.join("mycelium").join("mesh"),
-        ));
-        // Two sessions exist before the mesh opens: both must be shared.
-        a.dispatch(Action::Rename("first".into()));
-        a.dispatch(Action::New);
-        a.dispatch(Action::Rename("second".into()));
-        let mut b = Chat::open_in(there.clone());
-        b.test_mesh = Some(shroom_mesh::Where::Join(addr));
-        a.poll();
-        b.poll();
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                titled(b, "first").is_some() && titled(b, "second").is_some()
-            }),
-            "all existing sessions are shared automatically"
-        );
-        // A session made later is shared too.
-        a.dispatch(Action::New);
-        a.dispatch(Action::Rename("third".into()));
-        assert!(
-            settle(&mut a, &mut b, |_, b| titled(b, "third").is_some()),
-            "new sessions are shared automatically"
-        );
-
-        // Settings and keys.
-        a.settings.model = "mesh/model".into();
-        a.settings.save(&a.app);
-        let key_name = format!("SHROOM_TEST_KEY_{}", std::process::id());
-        super::save_key(&a.app, &key_name, "secret").unwrap();
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.settings.model == "mesh/model"
-                    && super::keys_map(&b.app).get(&key_name).map(String::as_str) == Some("secret")
-            }),
-            "settings and keys follow"
-        );
-        // SAFETY: unique test-only variable.
-        unsafe { std::env::remove_var(&key_name) };
-
-        // A session's model pick.
-        let first = titled(&a, "first").unwrap();
-        let first_b = titled(&b, "first").unwrap();
-        a.dispatch(Action::Select(first));
-        a.settings.model = "picked/model".into();
-        a.remember_model();
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.store
-                    .read(first_b, Slot::Model)
-                    .is_some_and(|text| text.contains("picked/model"))
-            }),
-            "the model pick follows its session"
-        );
-
-        // Extensions (wasm in app state) load on the other device.
-        let wasm = wat::parse_str(DEMO_PLUGIN).unwrap();
-        a.app.set_bytes("ext/demo.wasm", &wasm);
-        assert!(
-            settle(&mut a, &mut b, |_, b| {
-                b.ext.lock().commands().iter().any(|c| c.name == "demo")
-            }),
-            "the extension follows"
-        );
-        // Plugin state written by the other device follows too.
-        let state = b"{\"count\": 2}";
-        b.app
-            .set("ext-state/demo", std::str::from_utf8(state).unwrap());
-        assert!(
-            settle(&mut a, &mut b, |_, a| {
-                a.app.get("ext-state/demo").as_deref() == Some("{\"count\": 2}")
-            }),
-            "extension state follows"
-        );
-
-        // Images stay files under the app's images dir, not in shared state.
-        let mut png = Vec::new();
-        ::image::DynamicImage::ImageRgb8(::image::RgbImage::from_pixel(
-            4,
-            3,
-            ::image::Rgb([255, 0, 0]),
-        ))
-        .write_to(
-            &mut std::io::Cursor::new(&mut png),
-            ::image::ImageFormat::Png,
-        )
-        .unwrap();
-        a.attach_image(png.clone(), "clipboard");
-        a.settle_attachments(std::time::Duration::from_secs(5));
-        let file = a.attachments()[0].file.clone().expect("original saved");
-        assert_eq!(std::fs::read(&file).unwrap(), png);
-        assert!(
-            a.app.keys_with_prefix("image/").unwrap().is_empty(),
-            "images stay out of the shared app map"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_long_transcript_is_saved_in_chunks_and_reloads() {
+    fn a_long_transcript_saves_and_reloads_directly() {
         let (mut chat, dir) = super::motion_tests::chat_in_dir();
         let doc = chat.viewed_doc();
-        let body = "❯ chunked line of a growing session\n".repeat(6000);
+        let body = "❯ line of a growing session\n".repeat(6000);
         assert!(body.len() > 128 * 1024);
         chat.append_to(doc, &body);
         chat.client.flush();
-        let stored = chat.store.read(doc, Slot::Document).unwrap();
-        assert!(
-            stored.len() < 1024,
-            "the document record stays small: {} bytes",
-            stored.len()
-        );
-        assert!(!stored.contains("chunked line"), "body lives in chunks");
+        chat.local.flush();
 
         let reopened = Chat::open_in(dir.clone());
         let docs = reopened.client.app().docs();
         let loaded = docs.iter().find(|d| d.id == doc).expect("document");
-        assert_eq!(loaded.body, body, "the chunks rebuild the whole transcript");
+        assert_eq!(loaded.body, body);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn chunked_transcripts_survive_append_rename_and_reload() {
+    fn long_transcripts_survive_append_rename_and_reload() {
         let (mut chat, dir) = super::motion_tests::chat_in_dir();
         let doc = chat.viewed_doc();
         let first = "first line\n".repeat(12_000);
@@ -16448,6 +15081,7 @@ mod workdir {
         chat.dispatch(Action::Rename("renamed".into()));
         chat.append_to(doc, "tail\n");
         chat.client.flush();
+        chat.local.flush();
         let reopened = Chat::open_in(dir.clone());
         let docs = reopened.client.app().docs();
         let loaded = docs.iter().find(|d| d.id == doc).expect("document");
@@ -16473,10 +15107,9 @@ mod workdir {
         let (mut chat, dir) = super::motion_tests::chat_in_dir();
         let doc = chat.viewed_doc();
         chat.append_to(doc, "a line of the session\n");
-        // A saved conversation next to it, as a session that ran has.
-        std::fs::create_dir_all(dir.join("conversations")).unwrap();
-        let saved = serde_json::to_string(&[shroom_harness::ai::Message::user("saved")]).unwrap();
-        std::fs::write(dir.join("conversations").join(format!("{doc}.json")), saved).unwrap();
+        // A saved conversation in the store, as a session that ran has.
+        let saved = transcript::write(&[shroom_harness::ai::Message::user("saved")]);
+        chat.store.write(doc, Slot::Log, &saved);
         let work = temp("workdir");
         std::fs::create_dir_all(&work).unwrap();
         let real = std::fs::canonicalize(&work).unwrap();
@@ -16521,9 +15154,11 @@ mod workdir {
         std::fs::create_dir_all(&work).unwrap();
         let real = std::fs::canonicalize(&work).unwrap();
         let project = dir.join("projects").join(project_key(&real));
-        std::fs::create_dir_all(project.join("conversations")).unwrap();
+        let target_store = chat.local.store(&project);
         let theirs = serde_json::json!({ "id": doc, "title": "theirs", "body": "other\n" });
-        std::fs::write(project.join(format!("{doc}.json")), theirs.to_string()).unwrap();
+        target_store
+            .write_checked(doc, Slot::Document, &theirs.to_string())
+            .unwrap();
         let before = std::env::current_dir().unwrap();
         chat.apply(AgentUpdate::Cwd(real.clone()));
         let moved = chat.viewed_doc();

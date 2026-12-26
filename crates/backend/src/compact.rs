@@ -147,7 +147,7 @@ impl Compactor {
         }
     }
 
-    /// Learned limits kept by the app (Mycelium state, no file).
+    /// Learned limits kept by the app (disk store).
     pub fn with_state(
         limits: HashMap<String, u64>,
         save: impl Fn(&HashMap<String, u64>) + Send + Sync + 'static,

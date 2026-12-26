@@ -28,9 +28,6 @@
   oniguruma,
   git,
   bash,
-  # The mycelium source tree: the crates beside this checkout that the mesh
-  # store builds on. Only as a path for cargo; never installed.
-  mycelium,
 }:
 
 let
@@ -104,12 +101,6 @@ let
   # not reuse the dependencies it was handed.
   common = {
     inherit src;
-    # cargo resolves the mesh crates as ../mycelium/crates from the
-    # workspace root, the way a local checkout sits beside this one.
-    postUnpack = ''
-      mkdir -p ./mycelium
-      ln -sfn ${mycelium} ./mycelium/crates
-    '';
     pname = "shroom";
     version = "0.1.0";
     strictDeps = true;
