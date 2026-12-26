@@ -142,9 +142,19 @@ pub fn markdown(source: &str) -> Vec<Block> {
     render(source, 48)
 }
 
-/// `width` sizes horizontal rules.
+/// `width` sizes horizontal rules. Inline `(url)` suffixes are hidden by
+/// default; pass `show_urls: true` to render them alongside link text.
 pub fn render(source: &str, width: usize) -> Vec<Block> {
-    let mut state = State::default();
+    render_with_urls(source, width, false)
+}
+
+/// Like [`render`], optionally appending ` (url)` after link labels whose text
+/// differs from the destination.
+pub fn render_with_urls(source: &str, width: usize, show_urls: bool) -> Vec<Block> {
+    let mut state = State {
+        show_urls,
+        ..State::default()
+    };
     let parser = Parser::new_ext(
         source,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
@@ -175,6 +185,8 @@ struct State {
     italic: usize,
     strike: usize,
     code: bool,
+    /// Whether to append ` (url)` after markdown links whose label differs from the URL.
+    show_urls: bool,
     /// Active markdown link: (normalized destination URL, accumulated label text).
     link: Option<(String, String)>,
     cells: Vec<CellText>,
@@ -417,7 +429,7 @@ impl State {
                     let trimmed = link_text.trim();
                     if trimmed.is_empty() {
                         self.push_with_url(Ink::Plain, &url, Some(&url));
-                    } else {
+                    } else if self.show_urls {
                         let same = trimmed == url
                             || trimmed.trim_end_matches('/') == url.trim_end_matches('/')
                             || trimmed.contains(&url);
@@ -994,6 +1006,14 @@ let x = 1;
         assert!(
             lines
                 .iter()
+                .all(|line| !line.contains("(https://example.com)"))
+        );
+        assert!(blocks.iter().flat_map(|b| &b.spans).any(|span| {
+            span.text == "link" && span.url.as_deref() == Some("https://example.com")
+        }));
+        assert!(
+            text(&super::render_with_urls(source, 48, true))
+                .iter()
                 .any(|line| line.contains("(https://example.com)"))
         );
         let nested = blocks
@@ -1048,15 +1068,30 @@ let x = 1;
     }
 
     #[test]
-    fn markdown_link_fallback_excludes_parens_from_url_span() {
-        let blocks = super::render("Read [docs](https://example.com/docs).", 80);
-        let linked: Vec<(&str, Option<&str>)> = blocks[0]
+    fn markdown_link_hides_url_by_default_and_shows_when_requested() {
+        let hidden = super::render("Read [docs](https://example.com/docs).", 80);
+        let hidden_spans: Vec<(&str, Option<&str>)> = hidden[0]
             .spans
             .iter()
             .map(|s| (s.text.as_str(), s.url.as_deref()))
             .collect();
         assert_eq!(
-            linked,
+            hidden_spans,
+            vec![
+                ("Read ", None),
+                ("docs", Some("https://example.com/docs")),
+                (".", None),
+            ]
+        );
+
+        let shown = super::render_with_urls("Read [docs](https://example.com/docs).", 80, true);
+        let shown_spans: Vec<(&str, Option<&str>)> = shown[0]
+            .spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.url.as_deref()))
+            .collect();
+        assert_eq!(
+            shown_spans,
             vec![
                 ("Read ", None),
                 ("docs", Some("https://example.com/docs")),

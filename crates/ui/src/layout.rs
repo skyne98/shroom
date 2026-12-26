@@ -1064,6 +1064,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 true,
                 false,
                 None,
+                fold.all,
             );
             anchor(&mut laid, fold.base + blocks[at].0, top);
             at += 1;
@@ -1121,6 +1122,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                     true,
                     false,
                     Some(fold),
+                    fold.all,
                 );
                 anchor(&mut laid, key, body);
                 summary = false;
@@ -1146,6 +1148,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 true,
                 false,
                 None,
+                fold.all,
             );
         }
         if let Some(block) = current {
@@ -1159,6 +1162,7 @@ pub fn turn_rows(lines: &[Line], width: usize, copy: Option<&str>, fold: Fold, l
                 false,
                 true,
                 Some(fold),
+                fold.all,
             );
         }
         at = end;
@@ -1185,6 +1189,7 @@ fn step_body(lines: &[Line], step: (usize, usize, Role), width: usize, fold: Fol
             true,
             false,
             Some(fold),
+            fold.all,
         );
         return laid;
     }
@@ -1301,6 +1306,7 @@ fn block_rows(
     show: bool,
     now: bool,
     outputs: Option<Fold>,
+    show_urls: bool,
 ) {
     let group = &lines[start..end];
     // Programs stack tight, and so do agents; an agent after a program
@@ -1362,7 +1368,12 @@ fn block_rows(
         }
         _ => {
             let text: Vec<&str> = group.iter().map(|line| line.text.as_str()).collect();
-            laid.extend(answer_rows(&text.join("\n"), width, copy));
+            laid.extend(answer_rows_with_urls(
+                &text.join("\n"),
+                width,
+                copy,
+                show_urls,
+            ));
         }
     }
     *previous = Some(role);
@@ -2102,9 +2113,13 @@ fn numbered_lead(block: &markdown::Block) -> Option<usize> {
 
 /// One assistant answer: `● ` marker on the first row, markdown blocks below.
 pub fn answer_rows(text: &str, width: usize, copy: Option<&str>) -> Laid {
+    answer_rows_with_urls(text, width, copy, false)
+}
+
+fn answer_rows_with_urls(text: &str, width: usize, copy: Option<&str>, show_urls: bool) -> Laid {
     // Prose keeps a reading measure; code, tables and rules use the width.
     let prose = width.min(prose_width().max(24));
-    let blocks = markdown::render(text, width.saturating_sub(4).max(8));
+    let blocks = markdown::render_with_urls(text, width.saturating_sub(4).max(8), show_urls);
     let mut laid = Laid::default();
     let rows = &mut laid.rows;
     let mut index = 0;
@@ -3307,5 +3322,30 @@ mod tests {
             .map(|run| run.text.as_str())
             .collect();
         assert_eq!(joined, url);
+    }
+
+    #[test]
+    fn transcript_rows_show_link_urls_only_when_fold_all() {
+        let url = "file:///home/fox/Project/shroom/crates/ui/src/lib.rs";
+        let body = vec![
+            format!("{}files", crate::USER),
+            format!("Edited [lib.rs]({url})."),
+        ];
+
+        let folded = transcript_rows(&body, 80, None, Fold::default());
+        let folded_text = texts(&folded.rows).join("\n");
+        assert!(folded_text.contains("lib.rs"), "{folded_text}");
+        assert!(!folded_text.contains(url), "{folded_text}");
+        assert!(
+            folded
+                .rows
+                .iter()
+                .flat_map(|r| r.iter())
+                .any(|run| run.text == "lib.rs" && run.link.as_deref() == Some(url))
+        );
+
+        let expanded = transcript_rows(&body, 80, None, Fold::all());
+        let expanded_text = texts(&expanded.rows).join("\n");
+        assert!(expanded_text.contains(url), "{expanded_text}");
     }
 }

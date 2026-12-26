@@ -105,7 +105,7 @@ pub static ALL: &[Spec] = &[
         name: "reasoning",
         aliases: &["details"],
         args: None,
-        about: "Show or fold reasoning and tool calls",
+        about: "Show or fold reasoning, tool calls and links",
         key: "ctrl+o",
         run: Command::ToggleThinking,
     },

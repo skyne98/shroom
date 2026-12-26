@@ -5409,9 +5409,9 @@ impl Chat {
         // The switch wins: steps opened or closed by hand follow it again.
         self.unfolded.clear();
         self.notice = Some(if self.settings.details {
-            "✓ showing all reasoning and tool calls · ctrl+o folds them".into()
+            "✓ showing all reasoning, tool calls and links · ctrl+o folds them".into()
         } else {
-            "✓ finished work folded · ctrl+o shows it".into()
+            "✓ finished work and links folded · ctrl+o shows them".into()
         });
         self.settings.save(&self.app);
         self.invalidate_layout();
@@ -6500,7 +6500,7 @@ impl Chat {
         } else {
             "Show"
         };
-        let about = format!("{reasoning} reasoning and tool calls");
+        let about = format!("{reasoning} reasoning, tool calls and links");
         Self::palette_row_about(Command::ToggleThinking, &about)
     }
 
@@ -6609,7 +6609,7 @@ impl Chat {
             ("Rename this session", "f2"),
             ("Switch model", "ctrl+l"),
             ("Thinking level", "shift+tab"),
-            ("Show or fold reasoning and tool calls", "ctrl+o"),
+            ("Show or fold reasoning, tool calls and links", "ctrl+o"),
             ("Enter an API key", "ctrl+k"),
             ("Show or hide the sidebar (window)", "ctrl+b"),
             ("Copy the last code block", "ctrl+y"),
@@ -10363,6 +10363,71 @@ mod tests {
         chat.click(first_url_row, 4, 3, super::Mods::default());
         let copied = chat.selected_text().expect("selected text");
         assert!(copied.contains(url), "expected unbroken URL in {copied:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_o_toggles_inline_link_urls() {
+        let url = "file:///home/fox/Project/shroom/crates/ui/src/lib.rs";
+        let body = format!(
+            "{}{}",
+            crate::user_turn("files"),
+            super::serialize(&[super::Segment::Text(format!("Edited [lib.rs]({url})."))])
+        );
+        let (chat, dir) = super::motion_tests::chat_in_dir();
+        let mut chat = chat.with_reduced_motion(true);
+        chat.dispatch(shroom_core::Action::Append(body));
+
+        let row_text = |frame: &super::Frame| -> String {
+            frame
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let before = chat.frame(100, 24);
+        let before_text = row_text(&before);
+        assert!(before_text.contains("lib.rs"), "{before_text}");
+        assert!(!before_text.contains("file:///"), "{before_text}");
+        assert!(
+            before
+                .rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|run| run.text == "lib.rs" && run.link.as_deref() == Some(url))
+        );
+
+        chat.key(
+            super::Key::Char('o'),
+            super::Mods {
+                ctrl: true,
+                ..super::Mods::default()
+            },
+        );
+        let expanded = chat.frame(100, 24);
+        let expanded_text = row_text(&expanded);
+        assert!(expanded_text.contains(url), "{expanded_text}");
+
+        chat.key(
+            super::Key::Char('o'),
+            super::Mods {
+                ctrl: true,
+                ..super::Mods::default()
+            },
+        );
+        let after = chat.frame(100, 24);
+        let after_text = row_text(&after);
+        assert!(after_text.contains("lib.rs"), "{after_text}");
+        assert!(!after_text.contains("file:///"), "{after_text}");
+        assert!(
+            after
+                .rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|run| run.text == "lib.rs" && run.link.as_deref() == Some(url))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
